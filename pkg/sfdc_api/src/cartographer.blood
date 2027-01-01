@@ -148,3 +148,43 @@ pub fn core_crm_weight(name: str) -> u64 {
         _ => 0,
     }
 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GlobalObjectMeta {
+    pub name: str,
+    pub label: Option<str> = .None,
+    pub label_plural: Option<str> = .None,
+    pub custom: bool = false,
+    pub queryable: bool = false,
+    pub layoutable: bool = false,
+}
+
+/// Parse `GET sobjects` global describe metadata (`name`, `label`, `labelPlural`, `custom`, `queryable`, `layoutable`).
+pub fn parse_global_objects(body: str) -> Option<Vec<GlobalObjectMeta>> {
+    let .Ok(root) = try std.json.Value.parse(body) else { return .None }
+    let .Some(list_v) = root.get_view("sobjects") else { return .None }
+    let .List { items } = list_v else { return .None }
+    let out = Vec.new<GlobalObjectMeta>()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let .Some(nv) = item.get_view("name") else { continue }
+        let .Str(name) = nv else { continue }
+        if !rest_name(name) { continue }
+        let label: Option<str> = if item.get_view("label") is .Some(lv) && lv is .Str(ls) && !ls.is_empty() {
+            .Some(ls.clone())
+        } else {
+            .None
+        }
+        let label_plural: Option<str> = if item.get_view("labelPlural") is .Some(pv) && pv is .Str(ps) && !ps.is_empty() {
+            .Some(ps.clone())
+        } else {
+            .None
+        }
+        let custom = (item.get("custom") ?? .Null) == .Bool(true)
+        let queryable = (item.get("queryable") ?? .Null) == .Bool(true)
+        let layoutable = (item.get("layoutable") ?? .Null) == .Bool(true)
+        out.push(GlobalObjectMeta { name: name.clone(), label, label_plural, custom, queryable, layoutable })
+    }
+    .Some(out)
+}

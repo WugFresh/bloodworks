@@ -56,12 +56,8 @@ pub fn decode_valid_for_map(
         if !item.active { continue }
         let .Some(vf) = item.valid_for else { continue }
         if vf.is_empty() { continue }
-        let .Ok(mask) = try std.enc.base64_decode_vec(std.bytes.of_str(vf), .Standard) else { continue }
         for k in 0..controller_values.len() {
-            let byte_idx = k / 8
-            if byte_idx >= mask.len() { break }
-            let bit_mask: u8 = (128u64 >> (k % 8)).to_u8()
-            if (mask[byte_idx] & bit_mask) != 0 {
+            if sfdc_project.valid_for_matches(vf, k) {
                 let ctrl_val = controller_values[k].clone()
                 let bucket = out.lookup(ctrl_val) ?? []
                 bucket.push(item.value.clone())

@@ -79,13 +79,16 @@ priv fn split_opt_eq(arg: str) -> Option<(str, str)> {
 
 priv fn build_carrier(switches: [str], options: Map<str, str>) -> Option<wug_cli.Invocation> {
     let fmt_args = Vec.new<str>()
-    fmt_args.push("help")
-    for f in ["--compact", "--json", "--jsonl"] {
+    fmt_args.push("q")
+    for f in ["--compact", "--json", "--jsonl", "--csv", "--tsv"] {
         if slice_has(switches, f) { fmt_args.push(f.clone()) }
     }
     if slice_has(switches, "--ascii") { fmt_args.push("--ascii") }
-    if slice_has(switches, "--allow-truncated") || options.contains("--limit") {
-        fmt_args.push("--allow-truncated")
+    if slice_has(switches, "--csv-safe") { fmt_args.push("--csv-safe") }
+    if slice_has(switches, "--allow-truncated") { fmt_args.push("--allow-truncated") }
+    if options.lookup("--limit") is .Some(lim) {
+        fmt_args.push("--limit")
+        fmt_args.push(lim)
     }
     wug_cli.parse(fmt_args)
 }
@@ -205,7 +208,7 @@ priv fn validate_help_flags(spec: wug_cli.CommandSpec, pre_args: [str], post_arg
         if spec.switches.contains(tok) {
             if !seen_sw.insert(tok.clone()) { return .None }
             if tok == "--ascii" { ascii = true }
-            if tok == "--compact" || tok == "--json" || tok == "--jsonl" {
+            if tok == "--compact" || tok == "--json" || tok == "--jsonl" || tok == "--csv" || tok == "--tsv" {
                 if !fmt.is_empty() { return .None }
                 fmt = tok.clone()
             }
@@ -231,7 +234,7 @@ priv fn validate_help_flags(spec: wug_cli.CommandSpec, pre_args: [str], post_arg
             if spec.switches.contains(norm) {
                 if !seen_sw.insert(norm.clone()) { return .None }
                 if norm == "--ascii" { ascii = true }
-                if norm == "--compact" || norm == "--json" || norm == "--jsonl" {
+                if norm == "--compact" || norm == "--json" || norm == "--jsonl" || norm == "--csv" || norm == "--tsv" {
                     if !fmt.is_empty() { return .None }
                     fmt = norm
                 }
@@ -264,21 +267,6 @@ priv fn emit_subcommand_help(spec: wug_cli.CommandSpec, fmt: str, ascii: bool) -
     .Help(render_extended_help_text(spec, ascii))
 }
 
-priv fn match_spec_longest(specs: [wug_cli.CommandSpec], args: [str]) -> Option<u64> {
-    for words in [3u64, 2u64, 1u64] {
-        for idx in 0..specs.len() {
-            let parts = specs[idx].name.split(" ")
-            if parts.len() != words || parts.len() > args.len() { continue }
-            let ok_match = true
-            for j in 0..parts.len() {
-                if parts[j] != args[j] { ok_match = false }
-            }
-            if ok_match { return .Some(idx) }
-        }
-    }
-    .None
-}
-
 fn parse_cli_action(args: [str]) -> Option<CliAction> {
     if args.is_empty() { return .None }
     if (try wug_vault.reject_secret_args(args)).is_err() { return .None }
@@ -304,6 +292,7 @@ fn parse_cli_action(args: [str]) -> Option<CliAction> {
         }
         let norm = short_flag_alias(arg, [])
         let is_sw = norm == "--compact" || norm == "--json" || norm == "--jsonl"
+            || norm == "--csv" || norm == "--tsv" || norm == "--csv-safe"
             || norm == "--ascii" || norm == "--allow-truncated"
             || norm == "--token-stdin" || norm == "--refresh"
         if is_sw {
@@ -360,7 +349,7 @@ fn parse_cli_action(args: [str]) -> Option<CliAction> {
         }
         return .None
     }
-    let idx = match_spec_longest(specs, args[pos..args.len()])?
+    let idx = wug_cli.match_longest_command(specs, args[pos..args.len()])?
     let word_count = specs[idx].name.split(" ").len()
     let rest = args[pos + word_count .. args.len()]
     let tail_has_help = false
@@ -378,7 +367,7 @@ fn parse_cli_action(args: [str]) -> Option<CliAction> {
 fn mcp_has_cli_only_stream_flag(command: str, args: [str]) -> bool {
     if command != "q" { return false }
     for arg in args {
-        if arg == "--all" || arg == "--out" || arg == "--csv" || arg == "--tsv"
+        if arg == "--all" || arg == "--out" || arg == "--csv" || arg == "--tsv" || arg == "--csv-safe"
             || arg.starts_with("--out=") {
             return true
         }
@@ -390,41 +379,17 @@ fn parse_mcp_tool(tool: str, command: str, args: [str]) -> Option<wug_cli.Invoca
     if (try wug_vault.reject_secret_args(args)).is_err() { return .None }
     if mcp_has_cli_only_stream_flag(command, args) { return .None }
     for arg in args {
-        if arg == "--token-stdin" || arg == "--stdin" || arg == "--config" || arg == "--file"
-            || arg == "--target-org" || arg == "-o" || arg == "-f" || arg == "-a"
-            || arg == "-h" || arg == "--help" || arg == "--"
-            || arg.starts_with("--config=") || arg.starts_with("--target-org=")
-            || arg.starts_with("--file=") || arg.starts_with("-o=") || arg.starts_with("-f=") {
-            return .None
-        }
+        if arg == "-a" { return .None }
     }
-    for spec in extended_command_specs() {
-        if spec.name == command {
-            let .Some(assigned) = spec.tool else { return .None }
-            if assigned != tool { return .None }
-            let switches = Vec.new<str>()
-            let options = Map.new<str, str>()
-            let operands = Vec.new<str>()
-            loop (i: u64 = 0) {
-                if i == args.len() { break }
-                let arg = args[i]
-                if spec.switches.contains(arg) {
-                    if switches.contains(arg) { return .None }
-                    switches.push(arg.clone())
-                } else if spec.options.contains(arg) {
-                    if i + 1 >= args.len() || options.contains(arg) { return .None }
-                    let val = args[i + 1]
-                    if val.is_empty() || val.starts_with("-") { return .None }
-                    options.insert(arg.clone(), val.clone())
-                    continue(i + 2)
-                } else {
-                    if arg.is_empty() || arg.starts_with("-") { return .None }
-                    operands.push(arg.clone())
-                }
-                continue(i + 1)
+    let specs = extended_command_specs()
+    if command == "apex test" && slice_has(args, "--job") {
+        if slice_has(args, "--tests") { return .None }
+        for spec in mut specs {
+            if spec.name == "apex test" {
+                spec.effect = .Read
+                spec.variadic = false
             }
-            return finalize_invocation(spec.clone(), move operands, move switches, move options)
         }
     }
-    .None
+    wug_cli.parse_tool_with(specs, tool, command, args)
 }

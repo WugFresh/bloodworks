@@ -91,9 +91,7 @@ fn Reply.emit(reply: Reply, format: wug_cli.Format) -> u8
     if interactive || format is .HelpText { .. } | .HelpJson { .. } {
         return reply.base.emit(format)?
     }
-    if (format == .Jsonl || format == .JsonlBounded || format == .JsonlAscii || format == .JsonlBoundedAscii)
-        && reply.status == 0 {
-        if is_empty_grid_envelope(reply.json) { return 0 }
+    if (format.is_jsonl() || format.is_delimited()) && reply.status == 0 {
         return reply.base.emit(format)?
     }
     let text = match format {
@@ -103,7 +101,8 @@ fn Reply.emit(reply: Reply, format: wug_cli.Format) -> u8
                 ?? wug_cli.escape_json_ascii(reply.json)
             "$pretty\n"
         },
-        .CompactAscii | .AutoAscii | .JsonlAscii | .JsonlBoundedAscii =>
+        .CompactAscii | .AutoAscii | .JsonlAscii | .JsonlBoundedAscii
+            | .JsonlLimited { ascii: true, .. } | .Csv { ascii: true, .. } | .Tsv { ascii: true, .. } =>
             "${wug_cli.escape_json_ascii(reply.json)}\n",
         _ => "${reply.json}\n",
     }

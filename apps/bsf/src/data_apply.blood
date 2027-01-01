@@ -24,19 +24,6 @@ priv struct AppliedStepSummary {
     link_id: Option<str> = .None,
 }
 
-priv fn record_plan_ops(steps: [ParsedPlanStep]) -> Vec<sfdc_core.ScopeOp> {
-    let ops = Vec.new<sfdc_core.ScopeOp>()
-    for step in steps {
-        if step.op == "note" {
-            ops.push(.{ object: "ContentNote", op: "create" })
-            ops.push(.{ object: "ContentDocumentLink", op: "create" })
-        } else {
-            ops.push(.{ object: step.object.clone(), op: step.op.clone() })
-        }
-    }
-    ops
-}
-
 priv fn resolve_step_ref_string(raw_val: str, prior_steps: Map<str, (str, str)>) -> Option<str> {
     let .Some(target_step) = extract_ref_target(raw_val) else {
         return .Some(raw_val.clone())
@@ -175,8 +162,7 @@ fn record_apply_command(ctx: Context, call: wug_cli.Invocation) -> Reply
         prior.insert(step.id.clone(), (step.op.clone(), step.record_id.clone()))
     }
 
-    let ops = record_plan_ops(steps)
-    let (reply, outcomes) = sfdc_api.composite_transaction(ctx.scope.api_version, subs, ops)
+    let (reply, outcomes) = sfdc_api.composite_transaction(ctx.scope.api_version, subs)
     if reply.exit == 77 {
         save_reconcile_descriptor(ctx, reply.intent_id, steps, now_s)
         let hints = Vec.new<str>()

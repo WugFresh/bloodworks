@@ -57,6 +57,9 @@ fn build_mcp_tool_schema(tool_name: str, takes_input: bool, specs: [wug_cli.Comm
 
 priv fn mcp_session(read_only: bool = false) -> mcp.Session fails { mcp.Error } {
     let specs = extended_command_specs()
+    if !wug_cli.validate_effect_pure(specs) {
+        let _ = mcp.Schema.from_value(.Null)?
+    }
     let tools = Vec.new<mcp.Tool>()
     for def in move mcp_tool_defs() {
         if read_only && !def.read_only { continue }

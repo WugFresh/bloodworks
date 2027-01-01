@@ -242,15 +242,17 @@ pub fn run_report(report_id: str, include_details: bool, override_body_json: str
     needs { sfdc_core.Transport }
 {
     if !valid_report_id(report_id) { return rest_invalid("INVALID_REPORT_ID") }
-    let path = "analytics/reports/$report_id?includeDetails=$include_details"
     if override_body_json.is_empty() {
-        return rest_send(.{ path, timeout_s: 120 })
+        return rest_send(.{
+            path: "analytics/reports/$report_id?includeDetails=$include_details",
+            timeout_tier: .Some(.LongRead),
+        })
     }
     rest_send(.{
         method: .Post,
-        path,
+        path: "analytics/reports/$report_id",
         body: override_body_json.clone(),
-        timeout_s: 120,
+        timeout_tier: .Some(.LongRead),
     })
 }
 
@@ -262,8 +264,6 @@ pub fn clone_report(template_id: str, body_json: str) -> sfdc_core.Response
         method: .Post,
         path: "analytics/reports?cloneId=$template_id",
         body: body_json.clone(),
-        write_ops: [sfdc_core.ScopeOp { object: "Report", op: "create" }],
-        timeout_s: 60,
     })
 }
 
@@ -274,7 +274,5 @@ pub fn create_report(body_json: str) -> sfdc_core.Response
         method: .Post,
         path: "analytics/reports",
         body: body_json.clone(),
-        write_ops: [sfdc_core.ScopeOp { object: "Report", op: "create" }],
-        timeout_s: 60,
     })
 }

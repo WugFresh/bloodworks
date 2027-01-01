@@ -184,7 +184,7 @@ fn org_map_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     }
     let global_rep = sfdc_api.objects()
     if global_rep.exit != 0 { return failed(ctx, global_rep) }
-    let .Some(all_objects) = sfdc_project.parse_global_objects(global_rep.body) else {
+    let .Some(all_objects) = sfdc_api.parse_global_objects(global_rep.body) else {
         return problem(ctx, 7, "INVALID_SCHEMA")
     }
     let recent = sfdc_api.fetch_recent_type_counts()
@@ -192,11 +192,27 @@ fn org_map_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     let apps = sfdc_api.fetch_app_signals()
 
     let recent_by_low = Map.new<str, u64>()
-    for r in recent { recent_by_low.insert(std.text.ascii_lower_str(r.sobject), r.count) }
+    let eng_recent = Vec.new<bsf_engine.RecentCount>()
+    for r in recent {
+        recent_by_low.insert(std.text.ascii_lower_str(r.sobject), r.count)
+        eng_recent.push(bsf_engine.RecentCount { sobject: r.sobject.clone(), count: r.count })
+    }
     let tab_by_low = Map.new<str, str>()
-    for t in tabs { tab_by_low.insert(std.text.ascii_lower_str(t.sobject_name), t.label.clone()) }
+    let eng_tabs = Vec.new<bsf_engine.TabSignal>()
+    for t in tabs {
+        tab_by_low.insert(std.text.ascii_lower_str(t.sobject_name), t.label.clone())
+        eng_tabs.push(bsf_engine.TabSignal {
+            sobject: t.sobject_name.clone(),
+            label: t.label.clone(),
+            custom: t.custom,
+        })
+    }
     let lens_objs = Set.new<str>()
-    for lo in ctx.lens.objects { lens_objs.insert(std.text.ascii_lower_str(lo.name)) }
+    let menu_objs = Vec.new<str>()
+    for lo in ctx.lens.objects {
+        lens_objs.insert(std.text.ascii_lower_str(lo.name))
+        menu_objs.push(lo.name.clone())
+    }
 
     let candidates = Vec.new<WorkingSetObject>()
     for obj in all_objects {
@@ -249,75 +265,132 @@ fn org_map_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     let ws_names = Set.new<str>()
     for w in working_set { ws_names.insert(std.text.ascii_lower_str(w.name)) }
 
-    let dag = Vec.new<DagEdge>()
-    let glossary = Vec.new<GlossaryItem>()
-    let vocab = Vec.new<str>()
-    let seen_vocab = Set.new<str>()
     let app_labels = Vec.new<str>()
     for a in apps {
         app_labels.push(a.label.clone())
-        push_vocab(mut vocab, mut seen_vocab, a.label)
     }
 
-    // Warm Describe for the top 15 working-set objects to build relationship DAG & glossary.
+    // Warm Describe for the top 15 working-set objects and delegate DAG, glossary, and
+    // contextualStrings construction to `bsf_engine.build_cartographer_map`.
+    let eng_objects = Vec.new<bsf_engine.CartographerObjectInput>()
+    let rel_names = Map.new<str, Option<str>>()
     let warm_cap = std.num.min(working_set.len(), 15u64)
     for idx in 0..working_set.len() {
-        let w = working_set[idx]
-        glossary.push(GlossaryItem { term: w.label.clone(), api_name: w.name.clone(), kind: "object" })
-        if !w.label_plural.is_empty() && w.label_plural != w.label {
-            glossary.push(GlossaryItem { term: w.label_plural.clone(), api_name: w.name.clone(), kind: "objectPlural" })
-        }
-        push_vocab(mut vocab, mut seen_vocab, w.label)
-        if w.custom { push_vocab(mut vocab, mut seen_vocab, w.name) }
-        if idx >= warm_cap { continue }
-        if fetch_or_cached_describe(ctx, w.name, refresh) is .Ok(desc) {
-            let obj_lens = ctx.lens.object_for(desc.name)
-            let cascade_fields = Set.new<str>()
-            for ch in desc.children {
-                if ch.cascade_delete {
-                    cascade_fields.insert("${std.text.ascii_lower_str(ch.child_object)}.${std.text.ascii_lower_str(ch.field)}")
-                }
-            }
-            let req_fields = Vec.new<str>()
-            for f in desc.fields {
-                if obj_lens.hidden(f.name) { continue }
-                if f.createable && !f.nillable && !f.defaulted_on_create && !f.calculated {
-                    req_fields.push(f.name.clone())
-                }
-                if f.name.ends_with("__c") {
-                    if f.label is .Some(flbl) && !flbl.is_empty() {
-                        glossary.push(GlossaryItem { term: flbl.clone(), api_name: "${desc.name}.${f.name}", kind: "customField" })
-                        push_vocab(mut vocab, mut seen_vocab, flbl)
+        let w = working_set[idx].clone()
+        let obj_lens = ctx.lens.object_for(w.name)
+        let eng_fields = Vec.new<bsf_engine.CartographerFieldInput>()
+        if idx < warm_cap {
+            if fetch_or_cached_describe(ctx, w.name, refresh) is .Ok(desc) {
+                let req_fields = Vec.new<str>()
+                for f in desc.fields {
+                    if !obj_lens.hidden(f.name) && f.createable && !f.nillable && !f.defaulted_on_create && !f.calculated {
+                        req_fields.push(f.name.clone())
                     }
-                }
-                if f.kind == "reference" && !f.reference_to.is_empty() {
                     let targets = Vec.new<str>()
-                    for t in f.reference_to {
-                        if ws_names.contains(std.text.ascii_lower_str(t)) || sfdc_api.core_crm_weight(t) > 0 {
-                            targets.push(t.clone())
+                    if f.kind == "reference" {
+                        for t in f.reference_to {
+                            if ws_names.contains(std.text.ascii_lower_str(t)) || sfdc_api.core_crm_weight(t) > 0 {
+                                targets.push(t.clone())
+                            }
+                        }
+                        rel_names.insert("${desc.name}.${f.name}", f.relationship_name.clone())
+                    }
+                    let pl_labels = Vec.new<str>()
+                    for pv in f.picklist_values {
+                        if pv.active && pl_labels.len() < 16 {
+                            let pl_txt = if !pv.label.is_empty() { pv.label.clone() } else { pv.value.clone() }
+                            pl_labels.push(pl_txt)
                         }
                     }
-                    if !targets.is_empty() {
-                        let edge_kind = if targets.len() > 1 {
-                            "polymorphic"
-                        } else if (!f.nillable && !f.updateable)
-                            || cascade_fields.contains("${std.text.ascii_lower_str(desc.name)}.${std.text.ascii_lower_str(f.name)}") {
-                            "master-detail"
-                        } else {
-                            "lookup"
-                        }
-                        dag.push(DagEdge {
-                            r#from: desc.name.clone(),
-                            field: f.name.clone(),
-                            relationship_name: f.relationship_name.clone(),
-                            to: targets,
-                            kind: edge_kind,
-                        })
+                    let custom_lbl = if f.name.ends_with("__c") {
+                        let stem = f.name[0..f.name.len() - 3].clone()
+                        stem.replace("_", " ")
+                    } else {
+                        ""
                     }
+                    eng_fields.push(bsf_engine.CartographerFieldInput {
+                        name: f.name.clone(),
+                        label: custom_lbl,
+                        kind: f.kind.clone(),
+                        nillable: f.nillable,
+                        relationship_order: if !f.nillable && !f.updateable { 0 } else { -1 },
+                        reference_to: targets,
+                        picklist_labels: pl_labels,
+                    })
                 }
+                working_set[idx].required_create = req_fields
             }
-            working_set[idx].required_create = req_fields
         }
+        eng_objects.push(bsf_engine.CartographerObjectInput {
+            name: w.name.clone(),
+            label: w.label.clone(),
+            plural_label: w.label_plural.clone(),
+            custom: w.custom,
+            hidden_fields: obj_lens.hidden_fields.clone(),
+            fields: eng_fields,
+        })
+    }
+
+    let seed_entities = app_labels.clone()
+    for w in working_set {
+        if w.custom {
+            seed_entities.push(w.label.clone())
+            seed_entities.push(w.name.clone())
+        }
+    }
+
+    let built = bsf_engine.build_cartographer_map(bsf_engine.CartographerInput {
+        recent_counts: eng_recent,
+        tabs: eng_tabs,
+        app_menu_objects: menu_objs,
+        objects: eng_objects,
+        recent_entity_names: seed_entities,
+        max_working_set: 40,
+        max_contextual_strings: 120,
+    })
+
+    // Coalesce polymorphic edges (`from_object` + `field`) into compact `to: Vec<str>` wire edges.
+    let dag = Vec.new<DagEdge>()
+    let edge_idx_by_key = Map.new<str, u64>()
+    for e in built.dag_edges {
+        let key = "${e.from_object}.${e.field}"
+        let kind = match e.rel_kind {
+            "MasterDetail" => "master-detail",
+            "Polymorphic" => "polymorphic",
+            _ => "lookup",
+        }
+        if edge_idx_by_key.lookup(key) is .Some(pos) {
+            if !dag[pos].to.contains(e.to_object) {
+                dag[pos].to.push(e.to_object.clone())
+            }
+        } else {
+            let pos = dag.len()
+            edge_idx_by_key.insert(key.clone(), pos)
+            dag.push(DagEdge {
+                r#from: e.from_object.clone(),
+                field: e.field.clone(),
+                relationship_name: rel_names.lookup(key) ?? .None,
+                to: [e.to_object.clone()],
+                kind,
+            })
+        }
+    }
+
+    let glossary = Vec.new<GlossaryItem>()
+    for g in built.glossary {
+        let api_ref = if g.kind == "object" { g.api_name.clone() } else { "${g.sobject}.${g.api_name}" }
+        glossary.push(GlossaryItem {
+            term: g.term.clone(),
+            api_name: api_ref,
+            kind: g.kind.clone(),
+        })
+    }
+
+    let vocab = built.contextual_strings.clone()
+    let seen_vocab = Set.new<str>()
+    for v in vocab { let _ = seen_vocab.insert(std.text.ascii_lower_str(v)) }
+    for w in working_set {
+        if w.custom { push_vocab(mut vocab, mut seen_vocab, w.name) }
     }
 
     let map = CachedOrgMap {

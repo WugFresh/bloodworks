@@ -1,7 +1,7 @@
 namespace bsf
 
 fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
-    let specs = wug_cli.catalog()
+    let specs = wug_cli.partition_effect_pure(wug_cli.catalog())
     for spec in mut specs {
         if spec.name == "doctor" {
             if !spec.switches.contains("--probe") { spec.switches.push("--probe") }
@@ -17,15 +17,9 @@ fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
         if spec.name == "q" {
             if !spec.options.contains("--shape") { spec.options.push("--shape") }
             if !spec.options.contains("--out") { spec.options.push("--out") }
-            for sw in ["--all", "--csv", "--tsv", "--include-hidden"] {
+            for sw in ["--all", "--csv", "--tsv", "--csv-safe", "--include-hidden"] {
                 if !spec.switches.contains(sw) { spec.switches.push(sw.clone()) }
             }
-        }
-        if spec.name == "data get" {
-            spec.tool = .Some("bsf_query")
-        }
-        if spec.name == "apex logs" || spec.name == "apex log" || spec.name == "org limits" || spec.name == "help" {
-            spec.tool = .Some("bsf_ctx")
         }
         if spec.name == "code check" || spec.name == "code push" {
             if !spec.options.contains("--wait") { spec.options.push("--wait") }
@@ -39,9 +33,9 @@ fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
             if !spec.options.contains("--job") { spec.options.push("--job") }
         }
     }
-    let fmt_sw: Vec<str> = ["--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"]
-    let net_sw: Vec<str> = ["--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"]
-    let write_sw: Vec<str> = ["--token-stdin", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"]
+    let fmt_sw: Vec<str> = ["--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"]
+    let net_sw: Vec<str> = ["--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"]
+    let write_sw: Vec<str> = ["--token-stdin", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"]
 
     let extras: Vec<wug_cli.CommandSpec> = [
         .{
@@ -51,7 +45,7 @@ fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
         .{
             name: "schema contract", effect: .Read, tool: .Some("bsf_schema"),
             operands: ["object"],
-            switches: ["--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--op", "--record-type", "--quick-action", "--target-org", "--config"],
         },
         .{
@@ -62,17 +56,17 @@ fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
         .{
             name: "find", effect: .Read, tool: .Some("bsf_query"),
             operands: ["query"],
-            switches: ["--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--objects", "--city", "--state", "--street", "--parent", "--limit", "--target-org", "--config"],
         },
         .{
             name: "record plan", effect: .Read, tool: .Some("bsf_query"),
-            switches: ["--stdin", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--stdin", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--file", "--target-org", "--config"],
         },
         .{
             name: "record apply", effect: .MutateData, tool: .Some("bsf_data"),
-            switches: ["--stdin", "--token-stdin", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--stdin", "--token-stdin", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--ticket", "--file", "--target-org", "--config"],
         },
         .{
@@ -93,35 +87,35 @@ fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
         .{
             name: "report columns", effect: .Read, tool: .Some("bsf_report"),
             operands: ["report_type"],
-            switches: ["--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--search", "--match", "--limit", "--target-org", "--config"],
         },
         .{
             name: "report describe", effect: .Read, tool: .Some("bsf_report"),
             operands: ["report_id"],
-            switches: ["--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--target-org", "--config"],
         },
         .{
             name: "report plan", effect: .Read, tool: .Some("bsf_report"),
-            switches: ["--stdin", "--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--stdin", "--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--type", "--name", "--format", "--columns", "--group-by", "--filter", "--folder", "--file", "--target-org", "--config"],
         },
         .{
             name: "report run", effect: .Read, tool: .Some("bsf_report"),
             operands: ["report_id"],
-            switches: ["--details", "--no-details", "--stdin", "--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--details", "--no-details", "--stdin", "--include-hidden", "--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--filter", "--limit", "--file", "--target-org", "--config"],
         },
         .{
             name: "report clone", effect: .MutateData, tool: .Some("bsf_data"),
             operands: ["report_id"],
-            switches: ["--private", "--stdin", "--token-stdin", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--private", "--stdin", "--token-stdin", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--name", "--folder", "--developer-name", "--filter", "--file", "--target-org", "--config"],
         },
         .{
             name: "report create", effect: .MutateData, tool: .Some("bsf_data"),
-            switches: ["--private", "--stdin", "--token-stdin", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--private", "--stdin", "--token-stdin", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--type", "--name", "--developer-name", "--format", "--columns", "--group-by", "--filter", "--folder", "--file", "--target-org", "--config"],
         },
         .{
@@ -136,12 +130,12 @@ fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
         },
         .{
             name: "init", effect: .Read,
-            switches: ["--dry-run", "--force", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--dry-run", "--force", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--mcp", "--target-org"],
         },
         .{
             name: "auth login", effect: .Read,
-            switches: ["--device", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
+            switches: ["--device", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
             options: ["--alias", "--instance-url"],
         },
         .{

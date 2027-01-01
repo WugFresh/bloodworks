@@ -4,6 +4,7 @@ Package {
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "bsf_engine" }
         Dep { name: "sfdc_project", caps: [.Env, .Stdio, .Clock, .Fs, .Random] }
         Dep { name: "sfdc_core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "fuzzy", source: .Blood }

@@ -151,15 +151,14 @@ priv fn evaluate_candidate(
     let id = extract_str_field(rec, "Id")
     if id.is_empty() { return .None }
     let rec_name = extract_str_field(rec, name_col)
-    let matched = Vec.new<str>()
     let diffs = Map.new<str, str>()
-    let score = sfdc_api.score_candidate_name(query, if rec_name.is_empty() { id.clone() } else { rec_name.clone() })
-    if score > 0 { matched.push("name") }
 
     let city_val = ""
     let state_val = ""
     let street_val = ""
+    let site_val = ""
     let parent_val = ""
+    let domain_val = ""
     for col in cols {
         if col == "Id" || col == name_col { continue }
         let v = extract_str_field(rec, col)
@@ -169,46 +168,52 @@ priv fn evaluate_candidate(
         if city_val.is_empty() && low_c.ends_with("city") { city_val = v.clone() }
         if state_val.is_empty() && low_c.ends_with("state") { state_val = v.clone() }
         if street_val.is_empty() && low_c.ends_with("street") { street_val = v.clone() }
+        if site_val.is_empty() && low_c == "site" { site_val = v.clone() }
+        if domain_val.is_empty() && (low_c == "website" || low_c == "email") { domain_val = v.clone() }
         if parent_val.is_empty() && (low_c == "account.name" || low_c == "company") { parent_val = v }
     }
 
-    let all_facets_hit = true
-    if !facets.city.is_empty() {
-        if !city_val.is_empty() && std.text.eq_ignore_ascii_case(city_val.trim(), facets.city.trim()) {
-            score += 400
-            matched.push("city")
-        } else {
-            all_facets_hit = false
-            if !city_val.is_empty() { score -= 200 }
+    let tri = bsf_engine.triangulate_candidates(bsf_engine.TriangulateQuery {
+        name: query.clone(),
+        street: facets.street.clone(),
+        city: facets.city.clone(),
+        state: facets.state.clone(),
+        parent_name: facets.parent.clone(),
+        candidates: [bsf_engine.TriangulateCandidate {
+            id: id.clone(),
+            name: if rec_name.is_empty() { id.clone() } else { rec_name.clone() },
+            street: street_val.clone(),
+            city: city_val.clone(),
+            state: state_val.clone(),
+            site: site_val,
+            parent_name: parent_val.clone(),
+            domain: domain_val,
+        }],
+    })
+
+    let matched = Vec.new<str>()
+    let score = if !tri.candidates.is_empty() {
+        for mf in tri.candidates[0].matched_facets {
+            let tag = match mf {
+                "Name" => "name",
+                "BillingState" => "state",
+                "BillingCity" => "city",
+                "BillingStreet" => "street",
+                "Parent.Name" => "parent",
+                _ => mf,
+            }
+            matched.push(tag.clone())
         }
+        tri.candidates[0].score
+    } else {
+        sfdc_api.score_candidate_name(query, if rec_name.is_empty() { id.clone() } else { rec_name.clone() })
     }
-    if !facets.state.is_empty() {
-        if sfdc_api.state_matches(state_val, facets.state) {
-            score += 400
-            matched.push("state")
-        } else {
-            all_facets_hit = false
-            if !state_val.is_empty() { score -= 200 }
-        }
-    }
-    if !facets.street.is_empty() {
-        if !street_val.is_empty() && std.text.ascii_lower_str(street_val).contains(std.text.ascii_lower_str(facets.street.trim())) {
-            score += 300
-            matched.push("street")
-        } else {
-            all_facets_hit = false
-            if !street_val.is_empty() { score -= 120 }
-        }
-    }
-    if !facets.parent.is_empty() {
-        let p_score = sfdc_api.score_candidate_name(facets.parent, parent_val)
-        if p_score > 50 {
-            score += 350
-            matched.push("parent")
-        } else {
-            all_facets_hit = false
-        }
-    }
+
+    let all_facets_hit = (!facets.city.is_empty() == matched.contains("city") || facets.city.is_empty())
+        && (!facets.state.is_empty() == matched.contains("state") || facets.state.is_empty())
+        && (!facets.street.is_empty() == matched.contains("street") || facets.street.is_empty())
+        && (!facets.parent.is_empty() == matched.contains("parent") || facets.parent.is_empty())
+
     .Some((
         sfdc_api.FindCandidate {
             sobject: sobj.clone(),
@@ -312,7 +317,7 @@ fn find_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     for sobj in target_objects {
         match fetch_or_cached_describe(ctx, sobj, refresh) {
             .Ok(desc) => {
-                if !desc.queryable { continue }
+                if desc.fields.is_empty() { continue }
                 let obj_lens = ctx.lens.object_for(desc.name)
                 let (name_col, cols) = build_triangulation_fields(desc, obj_lens, include_hidden)
                 search_specs.push(sfdc_api.SearchObjectSpec { name: desc.name.clone(), fields: cols.clone(), limit: 15 })
@@ -385,7 +390,7 @@ fn find_command(ctx: Context, call: wug_cli.Invocation) -> Reply
             }
         }
     }
-    let ambiguous = ranked.len() > 1 && (ranked[0].score - ranked[1].score < 120)
+    let ambiguous = ranked.len() > 1 && (ranked[0].score - ranked[1].score < 45)
     let sliced = ranked.slice(0, std.num.min(ranked.len(), limit))
     let searched = Vec.new<str>()
     for sp in search_specs { searched.push(sp.name.clone()) }

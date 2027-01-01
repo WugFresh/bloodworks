@@ -82,7 +82,7 @@ priv fn select_record_type(
         let avail = Vec.new<str>()
         for rt in desc.record_type_infos {
             if !rt.active { continue }
-            let dev = if rt.developer_name is .Some(d) { d.clone() } else { "" }
+            let dev = rt.developer_name.clone()
             if std.text.eq_ignore_ascii_case(rt.record_type_id, requested)
                 || (!dev.is_empty() && std.text.eq_ignore_ascii_case(dev, requested))
                 || std.text.eq_ignore_ascii_case(rt.name, requested) {
@@ -93,7 +93,7 @@ priv fn select_record_type(
         return .Err(avail)
     }
     for rt in desc.record_type_infos {
-        if rt.active && rt.available && rt.default_mapping && !rt.master {
+        if rt.active && rt.available && rt.default_record_type_mapping && !rt.master {
             return .Ok(.Some(rt.clone()))
         }
     }
@@ -141,7 +141,11 @@ fn resolve_object_contract(
         )),
     }
     let rt_id = if chosen_rt is .Some(r) { r.record_type_id.clone() } else { "" }
-    let rt_name: Option<str> = if chosen_rt is .Some(r) { .Some(r.developer_name ?? r.name.clone()) } else { .None }
+    let rt_name: Option<str> = if chosen_rt is .Some(r) {
+        .Some(if !r.developer_name.is_empty() { r.developer_name.clone() } else { r.name.clone() })
+    } else {
+        .None
+    }
 
     let sources = Vec.new<str>()
     sources.push("schema")

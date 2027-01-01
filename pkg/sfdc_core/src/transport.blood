@@ -1,7 +1,7 @@
 namespace sfdc_core
 
 priv const MAX_RESPONSE: u64 = 67_108_864
-priv const CALL_CLIENT: str = "client=bloodforce/0.2.1"
+priv const CALL_CLIENT: str = "client=bloodforce/0.3.0"
 
 priv fn verb(method: Method) -> http.Method {
     match method {

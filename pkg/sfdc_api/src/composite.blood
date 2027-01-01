@@ -131,7 +131,6 @@ priv fn clean_api_ver(ver: str) -> Option<str> {
 pub fn composite_transaction(
     api_version: str,
     subs: [CompositeSubrequest],
-    write_ops: [sfdc_core.ScopeOp],
 ) -> (sfdc_core.Response, Vec<CompositeStepOutcome>)
     needs { sfdc_core.Transport }
 {
@@ -179,7 +178,6 @@ pub fn composite_transaction(
         method: .Post,
         path: "composite",
         body: root_req.finish().encode(),
-        write_ops: write_ops.to_vec(),
     })
     if reply.exit != 0 { return (reply, []) }
 

@@ -73,6 +73,7 @@ pub struct SchemaChild {
 @derive(std.Json)
 pub struct Describe {
     pub name: str,
+    pub layoutable: bool = false,
     pub fields: Vec<SchemaField>,
     @std.Json(rename: "childRelationships", omit_empty)
     pub children: Vec<SchemaChild> = [],

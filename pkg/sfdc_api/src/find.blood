@@ -41,25 +41,21 @@ priv fn state_pairs() -> Vec<(str, str)> {
     ]
 }
 
-/// Return both short code and full name (`["tx", "texas"]`) for US/CA state matching.
+/// Return both short code and full name (`["TX", "tx", "texas"]`) via `bsf_engine.normalize_region_code`
+/// for US/CA state & province matching in SOQL `IN (...)`.
 pub fn state_variants(input: str) -> Vec<str> {
-    let norm = std.text.ascii_lower_str(input.trim())
-    if norm.is_empty() { return [] }
-    for (abbr, full) in state_pairs() {
-        if norm == abbr || norm == full {
-            return [abbr.clone(), full.clone()]
+    let trimmed = input.trim()
+    if trimmed.is_empty() { return [] }
+    if bsf_engine.normalize_region_code(trimmed) is .Some(code) {
+        let code_low = std.text.ascii_lower_str(code)
+        for (abbr, full) in state_pairs() {
+            if abbr == code_low {
+                return [code, abbr.clone(), full.clone()]
+            }
         }
+        return [code]
     }
-    [norm]
-}
-
-pub fn state_matches(actual: str, expected: str) -> bool {
-    let act = std.text.ascii_lower_str(actual.trim())
-    if act.is_empty() { return false }
-    for v in state_variants(expected) {
-        if act == v { return true }
-    }
-    false
+    [std.text.ascii_lower_str(trimmed)]
 }
 
 priv fn is_sosl_operator(b: u8) -> bool {

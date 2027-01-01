@@ -130,23 +130,6 @@ priv fn lookup_flat_value(obj: std.json.Value, col_path: str) -> std.json.Value 
     cur
 }
 
-priv fn scalar_cell_bytes(val: std.json.Value, ascii: bool) -> str {
-    let text = match val {
-        .Null => "",
-        .Str(s) => s.clone(),
-        _ => val.encode(),
-    }
-    if ascii { wug_cli.escape_json_ascii(text) } else { text }
-}
-
-priv fn write_delimited_row(mut out: std.bytes.Bytes, cells: [str], opts: csv.Options) {
-    for i in 0..cells.len() {
-        if i > 0 { out.push_byte(opts.delimiter) }
-        csv.write_field(mut out, std.bytes.of_str(cells[i]), opts)
-    }
-    out.push_byte('\n')
-}
-
 priv fn filter_record_hidden(
     obj: std.json.Value,
     prefix: str,
@@ -174,6 +157,7 @@ priv fn filter_record_hidden(
 priv struct ChunkFormatOptions {
     fmt: StreamFormat,
     ascii: bool,
+    csv_safe: bool,
     include_hidden: bool,
 }
 
@@ -188,6 +172,7 @@ priv fn format_page_chunk(
 ) -> bool {
     let fmt = options.fmt
     let ascii = options.ascii
+    let csv_safe = options.csv_safe
     let include_hidden = options.include_hidden
     out.clear()
     if fmt is .Jsonl {
@@ -208,7 +193,7 @@ priv fn format_page_chunk(
         }
         return true
     }
-    let csv_opts = if fmt is .Csv { csv.Options.rfc4180() } else { csv.Options.tsv() }
+    let csv_opts = wug_cli.CsvRenderOptions { tsv: fmt is .Tsv, safe: csv_safe }
     if locked_cols.is_empty() {
         let seen = Set.new<str>()
         for rec in records {
@@ -227,7 +212,7 @@ priv fn format_page_chunk(
         }
     }
     if !header_written && !locked_cols.is_empty() {
-        write_delimited_row(mut out, locked_cols, csv_opts)
+        out.push_str(wug_cli.csv_header_line(locked_cols, csv_opts))
         header_written = true
     }
     for rec in records {
@@ -236,56 +221,19 @@ priv fn format_page_chunk(
         for j in 0..keys.len() {
             if !dup.insert(keys.get(j).clone()) { return false }
         }
-        let cells = Vec.with_capacity<str>(locked_cols.len())
+        let cells = Vec.with_capacity<std.json.Value>(locked_cols.len())
         for col in locked_cols {
-            cells.push(scalar_cell_bytes(lookup_flat_value(rec, col), ascii))
+            let v = lookup_flat_value(rec, col)
+            let cell: std.json.Value = if ascii && v is .Str(s) {
+                .Str(wug_cli.escape_json_ascii(s))
+            } else {
+                v
+            }
+            cells.push(move cell)
         }
-        write_delimited_row(mut out, cells, csv_opts)
+        out.push_str(wug_cli.csv_row_line(cells, csv_opts))
     }
     true
-}
-
-fn emit_bounded_delimited(reply: Reply, call: wug_cli.Invocation) -> u8
-    needs { std.sys.Stdio }
-    fails { std.sys.IoError }
-{
-    let ascii = call.switches.contains("--ascii")
-    if reply.status != 0 {
-        return reply.emit(if ascii { .CompactAscii } else { .Compact })?
-    }
-    let .Ok(root) = try std.json.Value.parse(reply.json) else { return reply.emit(.Compact)? }
-    if root.get_view("meta") is .Some(meta) {
-        let trunc = (meta.get("truncated") ?? .Null) == .Bool(true)
-        let trunc_sub = (meta.get("truncatedSubqueries") ?? .Null) == .Bool(true)
-        let allowed = call.switches.contains("--allow-truncated") || call.options.contains("--limit")
-        if (trunc || trunc_sub) && !allowed {
-            let err = issue(2, "E_JSONL_TRUNCATED")
-            return err.emit(if ascii { .CompactAscii } else { .Compact })?
-        }
-    }
-    let .Some(data) = root.get_view("data") else { return reply.emit(.Compact)? }
-    let .Some(cols_val) = data.get_view("cols") else { return reply.emit(.Compact)? }
-    let .Some(rows_val) = data.get_view("rows") else { return reply.emit(.Compact)? }
-    let .List { items: col_items } = cols_val else { return reply.emit(.Compact)? }
-    let .List { items: row_items } = rows_val else { return reply.emit(.Compact)? }
-    if col_items.len() == 0 && row_items.len() == 0 { return 0 }
-    let csv_opts = if call.switches.contains("--csv") { csv.Options.rfc4180() } else { csv.Options.tsv() }
-    let buf = std.bytes.Bytes.new()
-    let headers = Vec.new<str>()
-    for i in 0..col_items.len() {
-        headers.push(if col_items.get(i) is .Str(s) { s.clone() } else { col_items.get(i).encode() })
-    }
-    write_delimited_row(mut buf, headers, csv_opts)
-    for r in 0..row_items.len() {
-        let .List { items: cells_v } = row_items.get(r) else { continue }
-        let row_cells = Vec.new<str>()
-        for c in 0..cells_v.len() {
-            row_cells.push(scalar_cell_bytes(cells_v.get(c).clone(), ascii))
-        }
-        write_delimited_row(mut buf, row_cells, csv_opts)
-    }
-    std.sys.Stdio.write_out(buf.to_str() ?? "")?
-    0
 }
 
 priv fn step_page_bound(
@@ -438,6 +386,7 @@ fn dispatch_streaming_query(
     let include_deleted = call.switches.contains("--include-deleted") || call.switches.contains("--query-all")
     let include_hidden = call.switches.contains("--include-hidden")
     let ascii = call.switches.contains("--ascii")
+    let csv_safe = call.switches.contains("--csv-safe")
 
     if out_pair is .Some((rel_clean, full_path)) {
         let .Ok(staged) = try std.sys.AtomicFile.create(full_path, 0o600) else {
@@ -495,7 +444,7 @@ fn dispatch_streaming_query(
                 session.wipe()
                 return .Reply(problem(ctx, 7, "INVALID_QUERY_RESPONSE"))
             }
-            if !format_page_chunk(records, .{ fmt, ascii, include_hidden }, obj_lens, fallback_cols, mut locked_cols, mut header_written, mut chunk) {
+            if !format_page_chunk(records, .{ fmt, ascii, csv_safe, include_hidden }, obj_lens, fallback_cols, mut locked_cols, mut header_written, mut chunk) {
                 staged.abort()
                 session.wipe()
                 return .Reply(problem(ctx, 7, "INVALID_QUERY_RESPONSE"))
@@ -582,7 +531,7 @@ fn dispatch_streaming_query(
             std.sys.Stdio.eprintln(err.compact())
             return .PipeFailed(err.exit_code())
         }
-        if !format_page_chunk(records, .{ fmt, ascii, include_hidden }, obj_lens, fallback_cols, mut locked_cols, mut header_written, mut chunk) {
+        if !format_page_chunk(records, .{ fmt, ascii, csv_safe, include_hidden }, obj_lens, fallback_cols, mut locked_cols, mut header_written, mut chunk) {
             session.wipe()
             let err = problem(ctx, 7, "INVALID_QUERY_RESPONSE")
             std.sys.Stdio.eprintln(err.compact())

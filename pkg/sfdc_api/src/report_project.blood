@@ -23,16 +23,18 @@ pub fn is_report_column_hidden(lens: sfdc_project.Lens, include_hidden: bool, co
         if parts.len() >= 2 {
             let obj_part = parts[0]
             let field_part = parts[parts.len() - 1]
-            if lens.object_for(obj_part).hidden(field_part) { return true }
+            let scoped = lens.object_for(obj_part)
+            if bsf_engine.is_hidden_by_globs(field_part, scoped.hidden_fields) { return true }
             for obj_lens in lens.objects {
-                if std.text.eq_ignore_ascii_case(obj_lens.name, obj_part) && obj_lens.hidden(field_part) {
+                if std.text.eq_ignore_ascii_case(obj_lens.name, obj_part)
+                    && bsf_engine.is_hidden_by_globs(field_part, obj_lens.hidden_fields) {
                     return true
                 }
             }
         }
     }
     for obj_lens in lens.objects {
-        if obj_lens.hidden(col_key) { return true }
+        if bsf_engine.is_hidden_by_globs(col_key, obj_lens.hidden_fields) { return true }
     }
     false
 }

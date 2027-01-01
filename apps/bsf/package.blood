@@ -5,6 +5,7 @@ Package {
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "bsf_engine" }
         Dep { name: "wug_cli", caps: [.Stdio] }
         Dep { name: "wug_vault" }
         Dep { name: "sfdc_project", caps: [.Env, .Stdio, .Clock, .Fs, .Random] }
@@ -17,8 +18,6 @@ Package {
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "csv", source: .Blood }
-        Dep { name: "fuzzy", source: .Blood }
     ]
     windows: Windows { product: "Bloodforce", description: "Independent CLI for Salesforce orgs" }
 }
