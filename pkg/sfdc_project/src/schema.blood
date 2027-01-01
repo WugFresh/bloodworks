@@ -1,0 +1,188 @@
+namespace sfdc_project
+
+// Deliberately narrow wire types: no arbitrary JSON, rows, URLs, help text,
+// default values, or executable formulas survive a describe round trip.
+@derive(std.Json)
+pub struct SchemaObject {
+    pub name: str,
+    pub queryable: bool = false,
+}
+
+@derive(std.Json)
+struct GlobalDescribe {
+    sobjects: Vec<SchemaObject>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SchemaField {
+    pub name: str,
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub nillable: bool = false,
+    pub createable: bool = false,
+    pub updateable: bool = false,
+    pub filterable: bool = false,
+    pub length: u64 = 0,
+    @std.Json(omit_empty)
+    pub reference_to: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub relationship_name: Option<str> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SchemaChild {
+    @std.Json(rename: "childSObject")
+    pub child_object: str,
+    pub field: str,
+    @std.Json(omit_empty)
+    pub relationship_name: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct Describe {
+    pub name: str,
+    pub fields: Vec<SchemaField>,
+    @std.Json(rename: "childRelationships", omit_empty)
+    pub children: Vec<SchemaChild> = [],
+}
+
+fn valid_describe(desc: Describe) -> bool {
+    if !api_name(desc.name) { return false }
+    let names = Set.new<str>()
+    for field in desc.fields {
+        if !api_name(field.name) || !api_name(field.kind) { return false }
+        if !names.insert(std.text.ascii_lower_str(field.name)) { return false }
+        if field.relationship_name is .Some(rel) {
+            if !api_name(rel) { return false }
+        }
+        for target in field.reference_to {
+            if !api_name(target) { return false }
+        }
+    }
+    for child in desc.children {
+        if !api_name(child.child_object) || !api_name(child.field) { return false }
+        if child.relationship_name is .Some(rel) {
+            if !api_name(rel) { return false }
+        }
+    }
+    true
+}
+
+/// Tie a response to the API name requested, including when loading from disk.
+pub fn parse_describe(expected: str, body: str) -> Option<Describe> {
+    let parsed: Option<Describe> = try std.json.decode<Describe>(body)
+    let .Some(desc) = parsed else { return .None }
+    if !std.text.eq_ignore_ascii_case(expected, desc.name) || !valid_describe(desc) { return .None }
+    .Some(desc)
+}
+
+/// Offset counts matching visible entries, not positions in the raw describe.
+pub struct SchemaPage {
+    pub search: str = "",
+    pub offset: u64 = 0,
+    pub limit: u64 = 50,
+    pub include_hidden: bool = false,
+}
+
+@derive(std.Json)
+pub struct SchemaSlice<T> {
+    pub items: Vec<T>,
+    pub total: u64,
+    pub next: Option<u64>,
+}
+
+fn project<T: Clone>(items: Vec<T>, page: SchemaPage) -> SchemaSlice<T> {
+    let start = std.num.min(page.offset, items.len())
+    let count = std.num.min(std.num.clamp(page.limit, 1u64, 200u64), items.len() - start)
+    let end = start + count
+    SchemaSlice<T> {
+        items: items.slice(start, end),
+        total: items.len(),
+        next: if end < items.len() { .Some(end) } else { .None },
+    }
+}
+
+/// L0: accept only the global describe shape, not a query result.
+pub fn schema_objects(body: str, page: SchemaPage) -> Option<SchemaSlice<SchemaObject>> {
+    let parsed: Option<GlobalDescribe> = try std.json.decode<GlobalDescribe>(body)
+    let .Some(global) = parsed else { return .None }
+    let items: Vec<SchemaObject> = []
+    let search = std.text.ascii_lower_str(page.search)
+    for obj in global.sobjects {
+        if !api_name(obj.name) { return .None }
+        if std.text.ascii_lower_str(obj.name).contains(search) { items.push(obj.clone()) }
+    }
+    .Some(project(items, page))
+}
+
+fn schema_hidden(name: str, hidden_fields: [str]) -> bool {
+    for pattern in hidden_fields {
+        if field_matches(pattern, name) { return true }
+    }
+    false
+}
+
+@derive(std.Json)
+pub struct FieldSummary {
+    pub name: str,
+    @std.Json(rename: "type")
+    pub kind: str,
+}
+
+/// L1: pin visible default fields in lens order; never invent a field the
+/// current principal's describe omitted. All other fields retain wire order.
+pub fn schema_fields(desc: Describe, hidden_fields: [str], default_fields: [str], page: SchemaPage) -> SchemaSlice<FieldSummary> {
+    let items: Vec<FieldSummary> = []
+    let search = std.text.ascii_lower_str(page.search)
+    let pinned = Set.new<str>()
+    for name in default_fields {
+        if !pinned.insert(std.text.ascii_lower_str(name)) { continue }
+        if schema_field(desc, name, hidden_fields, page.include_hidden) is .Some(field) {
+            if std.text.ascii_lower_str(field.name).contains(search) {
+                items.push(.{ name: field.name, kind: field.kind })
+            }
+        }
+    }
+    for field in desc.fields {
+        let key = std.text.ascii_lower_str(field.name)
+        if pinned.contains(key) || !key.contains(search) { continue }
+        if !page.include_hidden && schema_hidden(field.name, hidden_fields) { continue }
+        items.push(.{ name: field.name.clone(), kind: field.kind.clone() })
+    }
+    project(items, page)
+}
+
+/// L2: one field's capabilities and reference metadata, never the whole object.
+pub fn schema_field(desc: Describe, name: str, hidden_fields: [str], include_hidden: bool) -> Option<SchemaField> {
+    if !include_hidden && schema_hidden(name, hidden_fields) { return .None }
+    for field in desc.fields {
+        if std.text.eq_ignore_ascii_case(field.name, name) { return .Some(field.clone()) }
+    }
+    .None
+}
+
+/// Return at most three close API names. A correct name (including a case-only
+/// difference) needs no correction. No labels or caller text become candidates.
+pub fn suggest_fields(desc: Describe, name: str, hidden_fields: [str]) -> Vec<str> {
+    if !api_name(name) { return [] }
+    let key = std.text.ascii_lower_str(name)
+    let cap = if key.len() < 5 { 1u64 } else { 2u64 }
+    let near: Vec<str> = []
+    let further: Vec<str> = []
+    for field in desc.fields {
+        if !api_name(field.name) || schema_hidden(field.name, hidden_fields) { continue }
+        if std.text.damerau_levenshtein(key, std.text.ascii_lower_str(field.name), cap) is .Some(distance) {
+            if distance == 0 { return [] }
+            if distance == 1 { near.push(field.name.clone()) } else { further.push(field.name.clone()) }
+        }
+    }
+    near.sort()
+    further.sort()
+    for candidate in further {
+        if near.len() >= 3 { break }
+        near.push(candidate.clone())
+    }
+    near.slice(0, std.num.min(near.len(), 3u64))
+}

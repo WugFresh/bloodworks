@@ -1,0 +1,163 @@
+namespace sfdc_project
+
+priv fn lens_failure(text: str) -> str {
+    try {
+        let _ = parse_lens(text)?
+        "OK"
+    } catch { error => error.code() }
+}
+
+test "version one defaults and typed field curation" {
+    let lens = parse_lens(r#"schema_version = 1
+        [context]
+        domain_notes = "ERP records"
+        [objects.Opportunity]
+        domain_notes = "Annual totals"
+        default_fields = ["Id", "Account.Name", "ACV__c"]
+        hidden_fields = ["Legacy_ID__c", "Deprecated_*"]
+        [objects.Opportunity.presets]
+        open_enterprise = "IsClosed = false AND ACV__c >= 100000"
+        closing = "IsClosed = false AND CloseDate = THIS_FISCAL_QUARTER"
+    "#)?
+    assert lens.domain_notes == "ERP records"
+    assert lens.limits.default_query_limit == 50
+    assert lens.limits.max_rows == 200
+    assert lens.limits.max_output_bytes == 65536
+    let object = lens.object_for("opportunity")
+    assert object.domain_notes == "Annual totals"
+    assert object.default_fields.len() == 3
+    assert object.default_fields[1] == "Account.Name"
+    assert object.hidden("Legacy_Id__c")
+    assert object.hidden("deprecated_erp__c")
+    assert !object.hidden("Other_Deprecated_ERP__c")
+    assert object.presets.len() == 2
+    assert object.presets[0].name == "open_enterprise"
+    assert object.presets[1].predicate == "IsClosed = false AND CloseDate = THIS_FISCAL_QUARTER"
+    assert (object.preset("closing") ?? "") == object.presets[1].predicate
+    assert object.preset("absent").is_none()
+    assert lens.object_for("Account").default_fields.is_empty()
+}
+
+test "hidden globs are anchored, case insensitive and accept stars in any position" {
+    let lens = parse_lens(r#"schema_version = 1
+        [objects.Account]
+        hidden_fields = ["*Obsolete__c", "Old*Code__c", "A*B*C", "*legacy*", "X**Y"]
+        [objects.Contact]
+        hidden_fields = ["*"]
+    "#)?
+    let account = lens.object_for("Account")
+    for field in ["Obsolete__c", "ERP_Obsolete__c", "OldCode__c", "old_ERP_CODE__c", "ABBC", "a_b_c", "IsLegacy__c", "XY"] {
+        assert account.hidden(field)
+    }
+    for field in ["NotObsolete__cX", "NotOldCode__c", "OldCode__cZ", "AC", "ABCX", "Id"] {
+        assert !account.hidden(field)
+    }
+    assert lens.object_for("Contact").hidden("Any__c")
+}
+
+test "org policy can only veto writes and requires an immutable identity" {
+    let lens = parse_lens(r#"schema_version = 1
+        [orgs.00Dxx0000001gEREAY]
+        read_only = true
+        allow_anonymous_apex = true
+        [orgs.00Dxx0000001gESEAY]
+        allow_anonymous_apex = false
+    "#)?
+    assert lens.vetoes_write("prod", false)
+    assert lens.vetoes_write("00Dxx0000001gEREAY", false)
+    assert lens.vetoes_write("00Dxx0000001gEREAY", true)
+    assert lens.vetoes_write("00Dxx0000001gESEAY", true)
+    assert !lens.vetoes_write("00Dxx0000001gESEAY", false)
+}
+
+test "secret markers fail without returning TOML content even in nested and escaped keys" {
+    for marker in ["access_token", "REFRESH-TOKEN", "clientSecret", "PRIVATE KEY", "password",
+        "force://", "00Dxx0000001gER!", "00Dxx0000001gEREAY!", "Bearer "] {
+        assert lens_failure("schema_version = 1\n[context]\ndomain_notes = 'x ${marker} y'") == "E_SECRET_IN_CONFIG"
+    }
+    assert lens_failure("schema_version = 1\npassword =") == "E_SECRET_IN_CONFIG"
+    assert lens_failure(r#"nested = [{ "p\u0061ssword" = "blocked" }]"#) == "E_SECRET_IN_CONFIG"
+    assert lens_failure(r#"nested = ["client\u005fse\u0063ret"]"#) == "E_SECRET_IN_CONFIG"
+    assert lens_failure("# access_token") == "E_SECRET_IN_CONFIG"
+}
+
+test "reject unknown keys, invalid policy types, limits, names and unsafe field paths" {
+    assert lens_failure("") == "E_CONFIG_VERSION"
+    assert lens_failure("schema_version = 2") == "E_CONFIG_VERSION"
+    assert lens_failure("schema_version = 1\nschema_version = 1") == "E_CONFIG_SYNTAX"
+    for fragment in ["read_only = true", "[limits]\nmax_rows = 0", "[limits]\ndefault_query_limit = 201",
+        "[limits]\nmax_output_bytes = -1", "[limits]\nmax_rows = 5.0", "[orgs.prod]\nread_only = true",
+        "[orgs.00Dxx0000001gEREAY]\nread_only = 'false'", "[orgs.00Dxx0000001gEREAY]\nreadOnly = true",
+        "[orgs.00Dxx0000001gEREAY]\ntier = 'dev_alias'", "[objects.'--bad']",
+        "[objects.Account]\nhidden_fields = ['*Name?']", "[objects.Account]\nhidden_fields = ['*;']",
+        "[objects.Account]\nhidden_fields = ['A..*']", "[objects.Account]\ndefault_fields = ['*Name']"] {
+        assert lens_failure("schema_version = 1\n${fragment}") != "OK"
+    }
+    for path in ["Name AS x", "Account..Id", "Name.", ".Id", "1Id", "A(*)", "Id, Name", "Id FROM User", "Éclair"] {
+        assert lens_failure("schema_version = 1\n[objects.Account]\ndefault_fields = ['${path}']") == "E_CONFIG_OBJECT"
+    }
+}
+
+test "presets accept bounded complete predicates and refuse extra query clauses" {
+    for predicate in ["Name LIKE 'Acme%'", "Owner.Name = 'O\\'Brien'", "CloseDate = LAST_N_DAYS:30",
+        "(Amount >= -4.2 OR Amount = null) AND Status NOT IN ('New', 'Open')", "NOT (Active__c = false)"] {
+        assert valid_predicate(predicate)
+    }
+    for predicate in ["", "Name = 'unclosed", "Id != null LIMIT 9", "Name = 'x' /* bad */", "Name = 'a';",
+        "Id IN (SELECT Id FROM Account)", "Name = 'x' --", "Active__c = true FOR UPDATE", "Name = 'a\nb'",
+        "Id != null)", "(Id != null", "Amount > 1 AND", "SELECT Name FROM User", "Id = :bound", "Name = 'a\\'"] {
+        assert !valid_predicate(predicate)
+    }
+    assert lens_failure("schema_version = 1\n[objects.Account.presets]\nx = 'Id != null ORDER BY Name'") == "E_CONFIG_PREDICATE"
+}
+
+test "discovery selects curation by precedence and retains stricter policy across all layers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("global")?
+        std.sys.Fs.make_dir_all("repo")?
+        assert load_lens("", "repo", "")?.orgs.is_empty()
+        std.sys.write_text("global/bloodforce.toml", "schema_version = 1\n[context]\ndomain_notes = 'global'\n[orgs.00Dxx0000001gEREAY]\nallow_anonymous_apex = false")?
+        assert load_lens("", "repo", "global")?.domain_notes == "global"
+        std.sys.write_text("repo/bloodforce.toml", r#"schema_version = 1
+            [limits]
+            max_rows = 80
+            [orgs.00Dxx0000001gEREAY]
+            tier = "production"
+            alias_hint = "prod"
+            read_only = true
+            [objects.Account]
+            default_fields = ["Name"]
+            [objects.Account.presets]
+            mine = "Active__c = true"
+        "#)?
+        std.sys.write_text("repo/.bloodforce.local.toml", r#"
+            [context]
+            domain_notes = "local"
+            [limits]
+            default_query_limit = 25
+            [orgs.00Dxx0000001gEREAY]
+            read_only = false
+            tier = "sandbox"
+            [objects.Account]
+            hidden_fields = ["Old_*"]
+            [objects.Account.presets]
+            mine = "Active__c = false"
+        "#)?
+        let lens = load_lens("", "repo", "global")?
+        assert lens.domain_notes == "local"
+        assert lens.limits.default_query_limit == 25 && lens.limits.max_rows == 80
+        let object = lens.object_for("Account")
+        assert object.default_fields[0] == "Name" && object.hidden("Old_Key__c")
+        assert object.presets.len() == 1 && object.presets[0].predicate == "Active__c = false"
+        assert lens.policy_for("00Dxx0000001gEREAY").alias_hint == "prod"
+        assert lens.policy_for("prod").tier == "unknown"
+        std.sys.write_text("explicit.toml", "schema_version = 1\n[context]\ndomain_notes = 'chosen'\n[orgs.00Dxx0000001gEREAY]\nread_only = false\nallow_anonymous_apex = true")?
+        let chosen = load_lens("explicit.toml", "repo", "global")?
+        assert chosen.domain_notes == "chosen" && chosen.objects.is_empty()
+        let policy = chosen.policy_for("00Dxx0000001gEREAY")
+        assert policy.read_only && !policy.allow_anonymous_apex && policy.tier == "production"
+        assert (try load_lens("missing.toml", "repo", "global")).is_err()
+        std.sys.write_text("repo/.bloodforce.local.toml", "secret = 1")?
+        assert (try load_lens("explicit.toml", "repo", "global")) is .Err(.Secret)
+    }
+}

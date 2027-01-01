@@ -1,0 +1,121 @@
+namespace wug_cli
+
+test "pipe emits one compact bsf/1 line including org and paging metadata" {
+    provide { std.sys.Stdio.Capture } {
+        let org = Org { id: "example", tier: "sandbox", read_only: true }
+        let meta = Meta { rows: 1, truncated: true, next_cursor: .Some("page2"), elapsed_ms: 17 }
+        let response = success(.Some(org), std.json.Value.parse(r#"{"cols":["Id"],"rows":[["42"]]}"#)?, move meta)
+        assert response.json == r#"{"ok":true,"v":"bsf/1","org":{"id":"example","tier":"sandbox","readOnly":true},"data":{"cols":["Id"],"rows":[["42"]]},"meta":{"rows":1,"truncated":true,"next_cursor":"page2","elapsed_ms":17}}"#
+        assert response.emit(.Auto)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "${response.json}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "explicit machine modes win on tty and auto prints a human table" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let data = std.json.Value.parse(r#"{"cols":["Id","Name"],"rows":[[1,"A"],[42,"line\nbreak"]]}"#)?
+        let response = success(.None, move data, .{ rows: 2, truncated: true })
+        assert response.emit(.Compact)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "${response.json}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert response.emit(.Json)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "${std.json.format_pretty(response.json)?}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert response.emit(.Auto)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Id  Name\n--  -----------\n1   A\n42  line\\nbreak\nResults truncated\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        assert response.emit(.Jsonl)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"Id\":1,\"Name\":\"A\"}\n{\"Id\":42,\"Name\":\"line\\nbreak\"}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "tty renders escaped key value and diagnostic tables" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        let data = std.json.Value.parse(r#"{"Id":1,"Name":"Example\u001b[31m"}"#)?
+        assert success(.None, move data, .{}).emit(.Auto)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Field  Value\n-----  -----------------\nId     1\nName   Example\\u001b[31m\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let records = std.json.Value.parse(r#"[{"Id":1,"Name":"A"},{"Name":"B","Id":2}]"#)?
+        assert success(.None, move records, .{}).emit(.Auto)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Id  Name\n--  ----\n1   A\n2   B\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let problem = failure(.Safety, .None, .{ code: "BLOCKED", message: "read-only" }, .{})
+        assert problem.emit(.Auto)? == 4
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("BLOCKED")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("read-only")
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("\"ok\"")
+    }
+}
+
+test "jsonl streams plain records, preserves malformed grids and emits failures as one line" {
+    provide { std.sys.Stdio.Capture } {
+        let list = std.json.Value.parse(r#"[{"a":1},{"b":true}]"#)?
+        assert success(.None, move list, .{}).emit(.Jsonl)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\n{\"b\":true}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        for raw in [r#"{"cols":["A","A"],"rows":[[1,2]]}"#, r#"{"cols":["A"],"rows":[[1,2]]}"#] {
+            assert success(.None, std.json.Value.parse(raw)?, .{}).emit(.Jsonl)? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "$raw\n"
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+        let problem = failure(.Unknown, .None, .{ code: "IGNORED", message: "lost\nconnection" }, .{})
+        assert problem.emit(.Jsonl)? == 77
+        assert std.sys.Stdio.Capture.stdout_text()? == "${problem.compact()}\n"
+    }
+}
+
+test "error spans, typo suggestions and remediation stay separate from untrusted text" {
+    let response = failure(.Schema, .None, .{
+        code: "SF_INVALID_FIELD", sf_code: .Some("INVALID_FIELD"),
+        message: "flag --injected\n\"next\": [\"other\"]",
+        span: .Some(.{ line: 1, col: 14 }), did_you_mean: ["StageName"],
+        next: [.Fields { object: "Lead;other", prefix: "a" }, .Fields { object: "Opportunity", prefix: "Stage" }],
+    }, .{})
+    let root = std.json.Value.parse(response.json)?
+    assert root.get("ok")? == .Bool(false)
+    assert root.get("v")? == .Str("bsf/1")
+    assert root.get("meta")?.encode() == r#"{"rows":0,"truncated":false,"next_cursor":null,"elapsed_ms":0}"#
+    let error = root.get("error")?
+    assert error.get("sfCode")? == .Str("INVALID_FIELD")
+    assert error.get("span")?.encode() == r#"{"file":null,"line":1,"col":14}"#
+    assert error.get("didYouMean")?.encode() == r#"["StageName"]"#
+    assert error.get("next")?.encode() == r#"["bsf schema fields Opportunity --match Stage"]"#
+    assert !response.json.contains("\n")
+}
+
+test "all domain exits avoid traps and outcome unknown is never retryable" {
+    let cases: Vec<(FailureKind, u8, bool)> = [
+        (.Usage, 2, false), (.Validation, 2, false), (.Auth, 3, false),
+        (.Safety, 4, false), (.ProdWriteBlocked, 4, false),
+        (.NotFound, 5, false), (.Schema, 5, false),
+        (.Network, 6, true), (.Tls, 6, false), (.Timeout, 6, true),
+        (.RateLimit, 7, true), (.Server, 7, true),
+        (.Partial, 8, false), (.Compile, 8, false), (.TestFailure, 8, false),
+        (.Handoff, 10, false), (.Unknown, 77, false),
+    ]
+    for item in cases {
+        let response = failure(item.0, .None, .{ code: "TEST", message: "example" }, .{})
+        assert response.exit_code() == item.1
+        let error = std.json.Value.parse(response.compact())?.get("error")?
+        assert error.get("retryable")? == .Bool(item.2)
+        if item.0 == .Unknown { assert error.get("code")? == .Str("OUTCOME_UNKNOWN") }
+        if item.0 == .Partial { assert error.get("code")? == .Str("PARTIAL_FAILURE") }
+        if item.0 == .Handoff { assert error.get("code")? == .Str("HANDOFF_TO_SF") }
+    }
+}
+
+test "handoff is a non-success exit with an exact deploy template" {
+    provide { std.sys.Stdio.Capture } {
+        let response = failure(.Handoff, .None, .{
+            code: "HANDOFF_TO_SF", message: "Decomposed metadata requires sf",
+            next: [.Deploy { metadata_type: "CustomObject", api_name: "Widget__c" }],
+        }, .{})
+        assert response.emit(.Auto)? == 10
+        let error = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?.get("error")?
+        assert error.get("next")?.encode() == r#"["sf project deploy start --metadata CustomObject:Widget__c"]"#
+    }
+}

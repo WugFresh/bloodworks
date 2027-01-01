@@ -1,0 +1,125 @@
+namespace wug_vault
+
+/// No underlying process, path, JSON or token text escapes with a failure.
+@derive(Copy, Eq, Show)
+pub enum VaultError {
+    SecretInArgv, InvalidTarget, InvalidSession, InvalidInput, UnsafeFile,
+    LockUnavailable, BridgeUnavailable, Unauthorized
+}
+
+pub fn VaultError.code(e: VaultError) -> str {
+    match e {
+        .SecretInArgv => "E_SECRET_IN_ARGV",
+        .InvalidTarget => "E_INVALID_TARGET",
+        .InvalidSession => "E_INVALID_SESSION",
+        .InvalidInput => "E_TOKEN_INPUT",
+        .UnsafeFile => "E_TOKEN_FILE_PERMISSIONS",
+        .LockUnavailable => "E_AUTH_LOCK",
+        .BridgeUnavailable => "E_SF_BRIDGE",
+        .Unauthorized => "E_SESSION_EXPIRED"
+    }
+}
+
+/// The transport checks the origin separately immediately before sending.
+/// An empty org_id means an opaque CI token pending server identification.
+pub struct Session {
+    org_id: str,
+    instance_url: str,
+    api_version: str,
+    username: str,
+    generation: i64 = -1,
+    priv token: std.Redacted<str>
+}
+
+priv const MAX_TOKEN: u64 = 8192
+
+priv fn valid_org(id: str) -> bool {
+    if (id.len() != 15 && id.len() != 18) || !id.starts_with("00D") { return false }
+    for i in 3..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn valid_version(version: str) -> bool {
+    let n = version.len()
+    if n < 3 || n > 5 || version.byte(n - 2) != 46 { return false }
+    for i in 0..n {
+        if i != n - 2 && !std.text.is_ascii_digit(version.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn valid_target(target: str) -> bool {
+    if target.len() == 0 || target.len() > 160 || !target.is_ascii() { return false }
+    if !std.text.is_ascii_alnum(target.byte(0)) { return false }
+    for i in 1..target.len() {
+        let b = target.byte(i)
+        if !std.text.is_ascii_alnum(b) && !"_-.@+".contains(target[i..i+1]) { return false }
+    }
+    true
+}
+
+priv fn valid_origin(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() <= 8 || url.len() > 261 { return false }
+    for i in 8..url.len() {
+        let b = url.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 { return false }
+    }
+    true
+}
+
+priv fn valid_token(value: str, org_id: str) -> bool {
+    if value.len() == 0 || value.len() > MAX_TOKEN { return false }
+    if value.eq_ignore_ascii_case("redacted") { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 33 || b > 126 { return false }
+        if !std.text.is_ascii_alnum(b) && !"-._~+/=!".contains(value[i..i+1]) { return false }
+    }
+    if value.starts_with("00D") && value.contains("!") {
+        let pos = value.find("!") ?? 0
+        if !valid_org(value[0..pos]) || pos + 1 == value.len() { return false }
+        return org_id.len() >= 15 && value[0..15] == org_id[0..15]
+    }
+    true
+}
+
+pub struct SessionInfo {
+    org_id: str
+    instance_url: str
+    api_version: str
+    username: str = ""
+}
+
+pub fn session(info: SessionInfo, move token: std.Redacted<str>) -> Session fails { VaultError }
+{
+    if (info.org_id != "" && !valid_org(info.org_id)) || !valid_origin(info.instance_url)
+        || !valid_version(info.api_version) || (info.username != "" && !valid_target(info.username))
+        || !valid_token(token.expose(), info.org_id) {
+        wipe_header(move token)
+        fail .InvalidSession
+    }
+    Session {
+        org_id: info.org_id.clone(), instance_url: info.instance_url.clone(),
+        api_version: info.api_version.clone(), username: info.username.clone(), token: move token
+    }
+}
+
+/// Consume one request's session; do not leave a second live token behind.
+pub fn Session.bearer_header(move s: Session) -> std.Redacted<str> {
+    let raw = s.token.into_inner()
+    let header = std.text.concat("Bearer ", raw)
+    raw.zeroize()
+    std.Redacted.new(move header)
+}
+
+pub fn Session.wipe(move s: Session) {
+    wipe_header(move s.token)
+}
+
+/// Consume immediately after transport, including on failed or refused sends.
+pub fn wipe_header(move header: std.Redacted<str>) {
+    let raw = header.into_inner()
+    raw.zeroize()
+}

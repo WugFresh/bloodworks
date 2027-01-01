@@ -1,0 +1,58 @@
+namespace sfdc_core
+
+@derive(Copy, Show, Eq)
+pub enum Method { Get, Post, Patch, Delete }
+
+// Paths are relative to /services/data/v<version>/, with no leading slash.
+pub struct Request {
+    method: Method = .Get
+    path: str
+    body: str = ""
+    modified_since: str = ""
+}
+
+pub struct Response {
+    status: u16 = 200
+    body: str = ""
+    last_modified: str = ""
+    exit: u8 = 0
+    code: str = ""
+    intent_id: str = ""
+}
+
+pub service Transport {
+    fn request(req: Request) -> Response
+}
+
+pub service Recorder {
+    fn calls() -> u64
+    fn last() -> Request
+}
+
+priv fn history_new() -> std.sync.Mutex<Vec<Request>> { std.sync.Mutex.new(Vec.new<Request>()) }
+priv fn history_close(move history: std.sync.Mutex<Vec<Request>>) {
+    let _ = std.sync.Mutex.into_inner(move history)
+}
+
+pub layer StubTransport(move replies: Vec<Response>): Transport, Recorder {
+    let history: std.sync.Mutex<Vec<Request>> = history_new()
+    defer history_close(move history)
+
+    fn request(req: Request) -> Response {
+        let count = history.with { entries =>
+            entries.push(req.clone())
+            entries.len()
+        }
+        if count > replies.len() {
+            return Response { status: 0, exit: 6, code: "STUB_EXHAUSTED" }
+        }
+        replies[count - 1].clone()
+    }
+
+    fn calls() -> u64 { history.with { entries => entries.len() } }
+    fn last() -> Request {
+        history.with { entries =>
+            if entries.is_empty() { Request { path: "" } } else { entries[entries.len() - 1].clone() }
+        }
+    }
+}

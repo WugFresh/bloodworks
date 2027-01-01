@@ -1,0 +1,70 @@
+namespace wug_vault
+
+// Never invoke a shell, pass a credential, read CLI state, or inherit streams.
+priv fn display_command(target: str) -> std.sys.Command fails { VaultError } {
+    if !valid_target(target) { fail .InvalidTarget }
+    let cmd = std.sys.command("sf")
+    for part in ["org", "display", "--target-org", target.clone(), "--verbose", "--json"] {
+        std.sys.arg(mut cmd, part)
+    }
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    cmd
+}
+
+// Cursor traverses the original buffer. Never materialize the complete object:
+// verbose sf may also return an auth URL, which must not be retained.
+priv fn unambiguous(move obj: std.json.Cursor, keys: [str]) -> bool fails { std.json.Bad } {
+    let seen: u64 = 0
+    loop {
+        let .Some(field) = obj.next_field()? else { break }
+        for i in 0..keys.len() {
+            if field.key_eq(keys[i]) {
+                let bit = 1u64 << i
+                if (seen & bit) != 0 { return false }
+                seen |= bit
+            }
+        }
+    }
+    true
+}
+
+priv fn parse_display(body: str) -> Session fails { VaultError, std.json.Bad } {
+    let docs = std.json.Cursor.new(body)
+    let .Some(root) = docs.next_doc()? else { fail .InvalidSession }
+    if !docs.at_end() || !unambiguous(root, ["status", "result"])?
+        || root.field("status")?.as_u64()? != 0 { fail .InvalidSession }
+    let result = root.field("result")?
+    if !unambiguous(result, ["id", "instanceUrl", "username", "apiVersion", "accessToken"])? {
+        fail .InvalidSession
+    }
+    let id = result.field("id")?.as_str()?
+    let origin = result.field("instanceUrl")?.as_str()?
+    let username = result.field("username")?.as_str()?
+    let version = result.field("apiVersion")?.as_str()?
+    if !valid_org(id) || !valid_target(username) { fail .InvalidSession }
+    let token = std.Redacted.new(result.field("accessToken")?.as_str()?)
+    session(.{ org_id: id, instance_url: origin, api_version: version, username }, move token)?
+}
+
+priv fn consume_display(move output: std.sys.Output) -> Session fails { VaultError } {
+    output.stderr.zeroize()
+    if output.timed_out || !(output.status is .Code { code: 0 }) {
+        output.stdout.zeroize()
+        fail .BridgeUnavailable
+    }
+    let parsed: Option<Session> = if output.stdout.len() <= 1_048_576 {
+        try parse_display(output.stdout)
+    } else {
+        .None
+    }
+    output.stdout.zeroize()
+    let .Some(s) = move parsed else { fail .InvalidSession }
+    s
+}
+
+priv fn bridge(target: str) -> Session needs { std.sys.Process } fails { VaultError } {
+    let cmd = display_command(target)?
+    let result = std.sys.Process.run_status(cmd) catch { _ => fail .BridgeUnavailable }
+    consume_display(move result)?
+}

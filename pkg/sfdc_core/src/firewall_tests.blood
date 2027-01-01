@@ -1,0 +1,113 @@
+namespace sfdc_core
+
+priv const ORG: str = "00Dxx0000001gEREAY"
+priv const PRODUCTION: str = r#"{"records":[{"Id":"00Dxx0000001gEREAY","IsSandbox":false,"TrialExpirationDate":null}]}"#
+priv const SANDBOX: str = r#"{"records":[{"Id":"00Dxx0000001gEREAY","IsSandbox":true,"TrialExpirationDate":null}]}"#
+
+priv layer PolicyTest = {
+    std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Env.Test, std.sys.MemFs, AwsLc
+}
+
+priv fn simulate(policy: Policy, req: Request) -> Response
+    needs { Transport, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Fs, crypto.Crypto }
+{
+    guarded(policy, req) { outgoing => Transport.request(outgoing) }
+}
+
+test "host allowlist compares complete labels of bare HTTPS origins" {
+    for host in ["dev.salesforce.com", "x.y.my.salesforce.com", "qa.force.com", "X.Cloudforce.com",
+        "acme.salesforce-setup.com"] {
+        assert allowed_origin("https://$host")
+    }
+    for url in ["https://evil.test", "http://acme.salesforce.com", "https://salesforce.com",
+        "https://acme.salesforce.com.evil.test", "https://evilsalesforce.com", "https://.force.com",
+        "https://evil.test@a.force.com", "https://evil.test/.force.com", "https://evil.test#.force.com",
+        "https://evil.test?.force.com", "https://evil.test\\.force.com", "https://a.force.com:443",
+        "https://a..force.com", "https://-a.force.com", "https://a-.force.com", "https://a.force.com."] {
+        assert !allowed_origin(url)
+    }
+    verify.property(seed: 93, trials: 100) { mut t =>
+        let n = t.draw<u64>()
+        allowed_origin("https://org-$n.salesforce.com") &&
+            !allowed_origin("https://org.salesforce.com.$n.test")
+    }
+}
+
+test "invalid origin paths and headers never reach the sender" {
+    provide { PolicyTest, StubTransport([]) } {
+        let policy = Policy { org_id: ORG, journal_dir: "intents" }
+        for path in ["https://evil.test", "//evil.test", "query/../tooling/executeAnonymous",
+            "query/%2E%2E/tooling", "query/..%2Ftooling", "limits\r\nX: a"] {
+            assert simulate(policy, .{ path: path.clone() }).exit == 2
+        }
+        assert simulate(policy, .{ path: "limits", modified_since: "x\nInjected: true" }).exit == 2
+        assert Recorder.calls() == 0
+    }
+}
+
+test "only parent environment grants production permission, scoped to confirmed org" {
+    provide { PolicyTest, StubTransport([Response { body: PRODUCTION }, Response { status: 201 }]) } {
+        let policy = Policy { org_id: ORG, journal_dir: "intents" }
+        let org = Organization { id: ORG, tier: .Unknown }
+        assert !write_allowed(policy, org, false)
+        std.sys.Env.Test.set("BSF_PROD_WRITES", "allow:00Dxx0000001gEREAX")
+        assert !write_allowed(policy, org, false)
+        std.sys.Env.Test.set("BSF_PROD_WRITES", "allow:$ORG")
+        assert write_allowed(policy, org, false)
+        assert !write_allowed(policy, org, true)
+        assert !write_allowed(policy, .{ id: "00Dxx0000001gEREAX", tier: .Sandbox }, false)
+        assert simulate(policy, .{ method: .Post, path: "sobjects/Account" }).status == 201
+        assert Recorder.calls() == 2
+        assert Recorder.last().method == .Post
+        policy.read_only = true
+        assert simulate(policy, .{ method: .Delete, path: "sobjects/Account/id" }).exit == 4
+        assert Recorder.calls() == 2
+    }
+}
+
+test "unknown, malformed, wrong org, trial and production fail closed" {
+    for body in [PRODUCTION, "{}", r#"{"records":[{"Id":"00Dxx0000001gEREAY"}]}"#,
+        r#"{"records":[{"Id":"00Dxx0000001gEREAY","IsSandbox":true,"IsSandbox":false}]}"#,
+        r#"{"records":[{"Id":"00Dxx0000001gEREAY","IsSandbox":true}],"records":[]}"#,
+        r#"{"records":[{"Id":"00Xxx0000001gEREAY","IsSandbox":true}]}"#,
+        r#"{"records":[{"Id":"00Dxx0000001gEREAX","IsSandbox":true}]}"#,
+        r#"{"records":[{"Id":"00Dxx0000001gEREAY","IsSandbox":false,"TrialExpirationDate":"2030-01-01"}]}"#] {
+        provide { PolicyTest, StubTransport([Response { body: body.clone() }]) } {
+            let policy = Policy { org_id: ORG, journal_dir: "intents", allow_anonymous_apex: true }
+            let reply = simulate(policy, .{ path: "tooling/executeAnonymous/?anonymousBody=x" })
+            assert reply.exit == 4 && reply.code == "E_PROD_WRITE_BLOCKED"
+            assert Recorder.calls() == 1
+            assert !std.sys.Fs.exists("intents")?
+        }
+    }
+}
+
+test "GET backoff is bounded, redirects never followed" {
+    provide { PolicyTest, StubTransport([Response { status: 429 }, Response { status: 503 },
+        Response { status: 502 }, Response { status: 302 }]) } {
+        let policy = Policy { org_id: ORG, journal_dir: "intents" }
+        assert simulate(policy, .{ path: "limits" }).exit == 7
+        assert Recorder.calls() == 3
+        assert simulate(policy, .{ path: "limits" }).code == "E_REDIRECT"
+        assert Recorder.calls() == 4
+    }
+}
+
+test "post-send loss never replays and leaves a payload-free durable intent" {
+    for method in [Method.Post, Method.Patch, Method.Delete, Method.Get] {
+        provide { PolicyTest, StubTransport([Response { body: SANDBOX }, fault(6, "E_CONNECTION")]) } {
+            let policy = Policy { org_id: ORG, journal_dir: "intents", allow_anonymous_apex: true }
+            let req = if method == .Get {
+                Request { path: "tooling/executeAnonymous/?anonymousBody=privateValue" }
+            } else {
+                Request { method, path: "sobjects/Account", body: "{\"Name\":\"privateValue\"}" }
+            }
+            let reply = simulate(policy, req)
+            assert reply.exit == 77 && reply.code == "OUTCOME_UNKNOWN"
+            assert Recorder.calls() == 2
+            let data = std.sys.Fs.read_text("intents/${reply.intent_id}.json")?
+            assert data.contains(ORG) && data.contains(reply.intent_id)
+            assert !data.contains("privateValue")
+        }
+    }
+}

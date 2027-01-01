@@ -1,0 +1,269 @@
+namespace sfdc_project
+
+// Diagnostics never carry TOML fragments, dynamic keys, paths or parser messages.
+@derive(Copy, Eq, Show)
+pub enum LensError { Secret, Syntax, Version, Limits, Org, Object, Predicate, Io }
+
+pub fn LensError.code(error: LensError) -> str {
+    match error {
+        .Secret => "E_SECRET_IN_CONFIG",
+        .Syntax => "E_CONFIG_SYNTAX",
+        .Version => "E_CONFIG_VERSION",
+        .Limits => "E_CONFIG_LIMITS",
+        .Org => "E_CONFIG_ORG",
+        .Object => "E_CONFIG_OBJECT",
+        .Predicate => "E_CONFIG_PREDICATE",
+        .Io => "E_CONFIG_IO",
+    }
+}
+
+@derive(Copy)
+pub struct LensLimits {
+    default_query_limit: u64 = 50
+    max_rows: u64 = 200
+    max_output_bytes: u64 = 65536
+}
+
+pub struct OrgPolicy {
+    org_id: str
+    alias_hint: str = ""
+    tier: str = "unknown"
+    read_only: bool = false
+    allow_anonymous_apex: bool = true
+}
+
+pub struct Preset { name: str, predicate: str }
+
+pub struct ObjectLens {
+    name: str
+    domain_notes: str = ""
+    default_fields: Vec<str> = []
+    hidden_fields: Vec<str> = []
+    presets: Vec<Preset> = []
+}
+
+pub struct Lens {
+    limits: LensLimits = .{}
+    domain_notes: str = ""
+    objects: Vec<ObjectLens> = []
+    orgs: Vec<OrgPolicy> = []
+}
+
+pub fn Lens.object_for(lens: Lens, name: str) -> ObjectLens {
+    for object in lens.objects {
+        if std.text.eq_ignore_ascii_case(object.name, name) { return object.clone() }
+    }
+    ObjectLens { name: name.clone() }
+}
+
+// Anchored, ASCII case-insensitive glob. A star first matches nothing;
+// on a mismatch extend only the most recent star, without recursion.
+priv fn field_matches(pattern: str, field: str) -> bool {
+    let p = 0u64
+    let i = 0u64
+    let after_star = 0u64
+    let retry = 0u64
+    loop {
+        if i == field.len() { break }
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            p += 1
+            after_star = p
+            retry = i
+        } else if p < pattern.len() && std.text.ascii_lower(pattern.byte(p)) == std.text.ascii_lower(field.byte(i)) {
+            p += 1
+            i += 1
+        } else if after_star != 0 {
+            retry += 1
+            i = retry
+            p = after_star
+        } else { return false }
+    }
+    for j in p..pattern.len() {
+        if pattern.byte(j) != '*' { return false }
+    }
+    true
+}
+
+pub fn ObjectLens.hidden(object: ObjectLens, field: str) -> bool {
+    for pattern in object.hidden_fields {
+        if field_matches(pattern, field) { return true }
+    }
+    false
+}
+
+pub fn ObjectLens.preset(object: ObjectLens, name: str) -> Option<str> {
+    for preset in object.presets {
+        if preset.name == name { return .Some(preset.predicate.clone()) }
+    }
+    .None
+}
+
+/// Match only an immutable org ID, never its mutable alias. A tier in the
+/// lens is a hint, not evidence of a sandbox or permission to mutate.
+pub fn Lens.policy_for(lens: Lens, org_id: str) -> OrgPolicy {
+    for policy in lens.orgs {
+        if std.text.eq_ignore_ascii_case(policy.org_id, org_id) { return policy.clone() }
+    }
+    OrgPolicy { org_id: org_id.clone() }
+}
+
+/// A veto is final. Absence of a veto does not grant write permission:
+/// callers must still run the server-confirmed tier and host approval checks.
+pub fn Lens.vetoes_write(lens: Lens, org_id: str, anonymous_apex: bool) -> bool {
+    if !org_key(org_id) { return true }
+    let policy = lens.policy_for(org_id)
+    policy.read_only || (anonymous_apex && !policy.allow_anonymous_apex)
+}
+
+priv fn apply_limits(mut limits: LensLimits, value: toml.Value) fails { LensError } {
+    for entry in lens_table(value)? {
+        let n = positive_limit(entry.value)?
+        match entry.key {
+            "default_query_limit" => { limits.default_query_limit = n },
+            "max_rows" => { limits.max_rows = n },
+            "max_output_bytes" => { limits.max_output_bytes = n },
+            _ => fail .Limits,
+        }
+    }
+    if limits.default_query_limit > limits.max_rows { fail .Limits }
+}
+
+priv fn apply_policy(mut policy: OrgPolicy, value: toml.Value) fails { LensError } {
+    for entry in lens_table(value)? {
+        match entry.key {
+            "alias_hint" => { policy.alias_hint = lens_string(entry.value)? },
+            "tier" => {
+                let tier = lens_string(entry.value)?
+                if tier != "production" && tier != "sandbox" && tier != "unknown" { fail .Org }
+                if policy.tier != "production" { policy.tier = move tier }
+            },
+            "read_only" => { policy.read_only = lens_bool(entry.value)? || policy.read_only },
+            "allow_anonymous_apex" => {
+                policy.allow_anonymous_apex = lens_bool(entry.value)? && policy.allow_anonymous_apex
+            },
+            _ => fail .Org,
+        }
+    }
+}
+
+priv fn apply_presets(mut object: ObjectLens, value: toml.Value) fails { LensError } {
+    for entry in lens_table(value)? {
+        let predicate = lens_string(entry.value)?
+        if !api_name(entry.key) || !valid_predicate(predicate) { fail .Predicate }
+        let preset = Preset { name: entry.key.clone(), predicate }
+        if object.presets.find_index({ p => p.name == entry.key }) is .Some(index) {
+            object.presets[index] = move preset
+        } else {
+            object.presets.push(move preset)
+        }
+    }
+}
+
+priv fn apply_object(mut object: ObjectLens, value: toml.Value) fails { LensError } {
+    for entry in lens_table(value)? {
+        match entry.key {
+            "domain_notes" => { object.domain_notes = lens_string(entry.value)? },
+            "default_fields" => { object.default_fields = field_list(entry.value, false)? },
+            "hidden_fields" => { object.hidden_fields = field_list(entry.value, true)? },
+            "presets" => apply_presets(mut object, entry.value)?,
+            _ => fail .Object,
+        }
+    }
+}
+
+priv fn apply_orgs(mut lens: Lens, value: toml.Value) fails { LensError } {
+    for entry in lens_table(value)? {
+        if !org_key(entry.key) { fail .Org }
+        let policy = lens.policy_for(entry.key)
+        apply_policy(mut policy, entry.value)?
+        if lens.orgs.find_index({ p => p.org_id == policy.org_id }) is .Some(index) {
+            lens.orgs[index] = move policy
+        } else {
+            lens.orgs.push(move policy)
+        }
+    }
+}
+
+priv fn apply_objects(mut lens: Lens, value: toml.Value) fails { LensError } {
+    for entry in lens_table(value)? {
+        if !api_name(entry.key) { fail .Object }
+        let object = lens.object_for(entry.key)
+        apply_object(mut object, entry.value)?
+        if lens.objects.find_index({ o => o.name == object.name }) is .Some(index) {
+            lens.objects[index] = move object
+        } else {
+            lens.objects.push(move object)
+        }
+    }
+}
+
+priv const MAX_LENS_BYTES: u64 = 262144
+
+priv fn apply_document(mut lens: Lens, text: str, overlay: bool) fails { LensError } {
+    if text.len() > MAX_LENS_BYTES { fail .Limits }
+    if looks_secret(text) { fail .Secret }
+    let doc = toml.parse(text) catch { toml.Error { .. } => fail .Syntax }
+    reject_secrets(doc)?
+    if !overlay || doc.get("schema_version").is_some() {
+        if (doc.get_int("schema_version") ?? 0) != 1 { fail .Version }
+    }
+    for entry in lens_table(doc)? {
+        match entry.key {
+            "schema_version" => (),
+            "limits" => apply_limits(mut lens.limits, entry.value)?,
+            "context" => {
+                for note in lens_table(entry.value)? {
+                    if note.key != "domain_notes" { fail .Syntax }
+                    lens.domain_notes = lens_string(note.value)?
+                }
+            },
+            "objects" => apply_objects(mut lens, entry.value)?,
+            "orgs" => apply_orgs(mut lens, entry.value)?,
+            _ => fail .Syntax,
+        }
+    }
+}
+
+pub fn parse_lens(text: str) -> Lens fails { LensError } {
+    let lens = Lens {}
+    apply_document(mut lens, text, false)?
+    lens
+}
+
+priv fn lens_file(path: str) -> Option<str> needs { std.sys.Fs } fails { LensError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_LENS_BYTES) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        std.sys.IoError { .. } => fail .Io,
+    }
+    .Some(bytes.to_str() catch { std.Malformed { .. } => fail .Syntax })
+}
+
+/// Empty arguments indicate absent inputs. The caller supplies BSF_CONFIG_DIR.
+/// Explicit config replaces project curation; project (+ local) replaces global.
+/// In all cases, vetoes from discovered org policies remain in effect.
+pub fn load_lens(config_path: str, project_root: str, config_dir: str) -> Lens
+    needs { std.sys.Fs }
+    fails { LensError }
+{
+    let lens = Lens {}
+    if !config_dir.is_empty() {
+        if lens_file(std.path.join(config_dir, "bloodforce.toml"))? is .Some(global) {
+            lens = parse_lens(global)?
+        }
+    }
+    if !project_root.is_empty() {
+        let base = lens_file(std.path.join(project_root, "bloodforce.toml"))?
+        let local = lens_file(std.path.join(project_root, ".bloodforce.local.toml"))?
+        if base.is_some() || local.is_some() {
+            lens = Lens { orgs: lens.orgs.clone() }
+            if base is .Some(text) { apply_document(mut lens, text, false)? }
+            if local is .Some(text) { apply_document(mut lens, text, true)? }
+        }
+    }
+    if !config_path.is_empty() {
+        let .Some(text) = lens_file(config_path)? else { fail .Io }
+        lens = Lens { orgs: lens.orgs.clone() }
+        apply_document(mut lens, text, false)?
+    }
+    lens
+}

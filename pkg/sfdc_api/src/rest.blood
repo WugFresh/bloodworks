@@ -1,0 +1,127 @@
+namespace sfdc_api
+
+priv fn rest_invalid(code: str) -> sfdc_core.Response {
+    sfdc_core.Response { status: 0, exit: 2, code: code.clone() }
+}
+
+// Raw HTTP fallback for transports that have not classified the response.
+priv fn rest_http_exit(status: u16, code: str) -> u8 {
+    if status == 0 || status == 408 { return 6 }
+    if status == 429 || status >= 500 || code == "REQUEST_LIMIT_EXCEEDED" { return 7 }
+    if status == 401 || status == 403 { return 3 }
+    if status == 404 || code == "INVALID_FIELD" || code == "INVALID_TYPE" || code == "INVALID_SOBJECT" { return 5 }
+    if status >= 400 && status < 500 { return 2 }
+    7
+}
+
+priv fn rest_send(req: sfdc_core.Request) -> sfdc_core.Response needs { sfdc_core.Transport } {
+    let reply = sfdc_core.Transport.request(req)
+    // A policy refusal or unknown outcome takes precedence over HTTP status.
+    if reply.exit != 0 || (reply.status >= 200 && reply.status < 300) {
+        return reply
+    }
+    if reply.status == 304 && req.method == .Get && !req.modified_since.is_empty() {
+        return reply
+    }
+    reply.exit = rest_http_exit(reply.status, reply.code)
+    if reply.code.is_empty() { reply.code = "SF_HTTP_ERROR" }
+    reply
+}
+
+priv fn rest_name(name: str) -> bool {
+    if name.is_empty() || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn rest_id(id: str) -> bool {
+    if id.len() != 15 && id.len() != 18 { return false }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) { return false }
+    }
+    true
+}
+
+// Require exactly one complete JSON object before sending a mutation.
+priv fn rest_object(fields: str) -> bool {
+    let stream = std.json.Cursor.new(fields)
+    let root = stream.next_doc() ?? .None
+    let .Some(doc) = root else { return false }
+    stream.at_end() && (doc.kind() ?? .Null) == .Object
+}
+
+pub fn limits() -> sfdc_core.Response needs { sfdc_core.Transport } {
+    rest_send(.{ path: "limits" })
+}
+
+pub fn organization() -> sfdc_core.Response needs { sfdc_core.Transport } {
+    rest_send(sfdc_core.identity_request())
+}
+
+// On 304 reuse only the cached schema for the same principal and API version.
+priv fn rest_schema(move path: str, modified_since: str) -> sfdc_core.Response needs { sfdc_core.Transport } {
+    for i in 0..modified_since.len() {
+        let b = modified_since.byte(i)
+        if b < 32 || b > 126 { return rest_invalid("INVALID_MODIFIED_SINCE") }
+    }
+    rest_send(.{ path, modified_since: modified_since.clone() })
+}
+
+pub fn objects(modified_since: str = "") -> sfdc_core.Response needs { sfdc_core.Transport } {
+    rest_schema("sobjects", modified_since)
+}
+
+pub fn describe(name: str, modified_since: str = "") -> sfdc_core.Response needs { sfdc_core.Transport } {
+    if !rest_name(name) { return rest_invalid("INVALID_OBJECT") }
+    rest_schema("sobjects/$name/describe", modified_since)
+}
+
+pub fn get_record(name: str, id: str, fields: Vec<str> = []) -> sfdc_core.Response needs { sfdc_core.Transport } {
+    if !rest_name(name) || !rest_id(id) { return rest_invalid("INVALID_RECORD") }
+    let path = "sobjects/$name/$id"
+    if !fields.is_empty() {
+        for field in fields {
+            if !rest_name(field) { return rest_invalid("INVALID_FIELD") }
+        }
+        path.push("?fields=")
+        path.push(std.text.join(fields, ","))
+    }
+    rest_send(.{ path })
+}
+
+priv fn rest_write(method: sfdc_core.Method, move path: str, fields: str) -> sfdc_core.Response needs { sfdc_core.Transport } {
+    if !rest_object(fields) {
+        return rest_invalid("INVALID_FIELDS")
+    }
+    rest_send(.{ method, path, body: fields.clone() })
+}
+
+pub fn create_record(name: str, fields: str) -> sfdc_core.Response needs { sfdc_core.Transport } {
+    if !rest_name(name) { return rest_invalid("INVALID_OBJECT") }
+    rest_write(.Post, "sobjects/$name", fields)
+}
+
+pub fn update_record(name: str, id: str, fields: str) -> sfdc_core.Response needs { sfdc_core.Transport } {
+    if !rest_name(name) || !rest_id(id) { return rest_invalid("INVALID_RECORD") }
+    rest_write(.Patch, "sobjects/$name/$id", fields)
+}
+
+pub struct ExternalId { key: str, value: str }
+
+pub fn upsert_record(name: str, id: ExternalId, fields: str) -> sfdc_core.Response needs { sfdc_core.Transport } {
+    if !rest_name(name) || !rest_name(id.key) || id.value.is_empty() || id.value == "." || id.value == ".." {
+        return rest_invalid("INVALID_EXTERNAL_ID")
+    }
+    let path = "sobjects/$name/${id.key}/"
+    std.url.encode_component(mut path, id.value)
+    if !sfdc_core.safe_path(.{ path: path.clone() }) { return rest_invalid("INVALID_EXTERNAL_ID") }
+    rest_write(.Patch, move path, fields)
+}
+
+pub fn delete_record(name: str, id: str) -> sfdc_core.Response needs { sfdc_core.Transport } {
+    if !rest_name(name) || !rest_id(id) { return rest_invalid("INVALID_RECORD") }
+    rest_send(.{ method: .Delete, path: "sobjects/$name/$id" })
+}

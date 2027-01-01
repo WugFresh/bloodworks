@@ -1,0 +1,57 @@
+namespace wug_cli
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Annotations {
+    read_only_hint: bool,
+    destructive_hint: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tool {
+    name: str,
+    input_schema: std.json.Value,
+    output_schema: std.json.Value,
+    annotations: Annotations,
+}
+
+priv struct Group {
+    name: str,
+    names: Vec<str> = [],
+    read_only: bool = true,
+    destructive: bool = false,
+}
+
+/// Combine effects conservatively. Discovery annotations are not authorization.
+pub fn tools() -> Vec<Tool> fails { std.json.Bad } {
+    let groups = Vec.new<Group>()
+    for spec in catalog() {
+        let .Some(name) = spec.tool else { continue }
+        let index = groups.len()
+        for i in 0..groups.len() {
+            if groups[i].name == name {
+                index = i
+                break
+            }
+        }
+        if index == groups.len() { groups.push(.{ name: name.clone() }) }
+        groups[index].names.push(spec.name.clone())
+        if spec.effect != .Read { groups[index].read_only = false }
+        if spec.effect is .MutateData | .MutateCodeOrExec { groups[index].destructive = true }
+    }
+    let result = Vec.new<Tool>()
+    for group in move groups {
+        let input = r#"{"type":"object","properties":{"command":{"enum":"#
+        input.push(std.json.encode(group.names))
+        input.push(r#"},"args":{"type":"array","items":{"type":"string"}}},"required":["command"],"additionalProperties":false}"#)
+        let output = r#"{"type":"object","properties":{"ok":{"type":"boolean"},"v":{"const":"bsf/1"}},"required":["ok","v","org","meta"]}"#
+        result.push(.{
+            name: group.name,
+            input_schema: std.json.Value.parse(input)?,
+            output_schema: std.json.Value.parse(output)?,
+            annotations: .{ read_only_hint: group.read_only, destructive_hint: group.destructive },
+        })
+    }
+    result
+}

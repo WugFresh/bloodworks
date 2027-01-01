@@ -1,0 +1,157 @@
+namespace sfdc_project
+
+layer CacheHarness = { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs }
+
+fn cache_test_root() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/tester")
+    std.sys.Env.Test.set("XDG_CACHE_HOME", "/local/cache")
+    std.sys.Env.Test.set("LOCALAPPDATA", "C:\\local")
+}
+
+fn cache_test_scope() -> CacheScope {
+    CacheScope {
+        instance_url: "https://demo.my.salesforce.com",
+        org_id: "00D000000000001AAA",
+        user_id: "005000000000001AAA",
+        api_version: "v62.0",
+    }
+}
+
+test "schema cache only accepts local absolute roots and ignores project paths" {
+    provide { CacheHarness } {
+        std.sys.Env.Test.set("BSF_HOME", "/project")
+        assert schema_cache_path().is_none()
+        cache_test_root()
+        assert (cache_location(.Linux) ?? "") == "/local/cache/bloodforce/cache.db"
+        assert (cache_location(.Windows) ?? "") == "C:\\local\\Bloodforce\\cache.db"
+        assert (cache_location(.MacOs) ?? "") == "/home/tester/Library/Caches/Bloodforce/cache.db"
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "")
+        assert (cache_location(.Linux) ?? "") == "/home/tester/.cache/bloodforce/cache.db"
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "../project")
+        std.sys.Env.Test.set("HOME", "/home/../project")
+        std.sys.Env.Test.set("LOCALAPPDATA", "\\\\server\\share")
+        assert cache_location(.Linux).is_none()
+        assert cache_location(.MacOs).is_none()
+        assert cache_location(.Windows).is_none()
+    }
+}
+
+test "empty cache reads are lazy and invalid scopes never create state" {
+    provide { CacheHarness } {
+        cache_test_root()
+        let scope = cache_test_scope()
+        assert cache_get(scope, "Account", 100, 5)?.is_none()
+        scope.user_id = ""
+        assert (try cache_put(scope, sample_opportunity(), 100)).is_err()
+        assert !std.sys.Fs.exists(schema_cache_path() ?? "unexpected")?
+    }
+}
+
+test "cache initialization supports rollback journals when WAL is unavailable" {
+    provide { CacheHarness } {
+        cache_test_root()
+        provide { sql.sqlite.Open(schema_cache_path() ?? "unexpected", busy_ms: 5000) } {
+            sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+            init_schema_cache()?
+            assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "delete"
+            assert sql.scalar<i64>("SELECT count(*) FROM schema_v1", [])? == 0
+        }
+    }
+}
+
+test "SQLite cache reopens, refreshes, expires and rejects future rows" {
+    provide { CacheHarness } {
+        cache_test_root()
+        let scope = cache_test_scope()
+        let desc = sample_opportunity()
+        let path = schema_cache_path() ?? "unexpected"
+        let directory = std.path.parent(path)?
+        assert cache_get(scope, "Opportunity", 100, 10)?.is_none()
+        assert !std.sys.Fs.exists(directory)?
+        cache_put(scope, desc, 100)?
+        assert std.sys.Fs.exists(directory)?
+        assert std.sys.Fs.exists(path)?
+        assert cache_get(scope, "opportunity", 99, 10)?.is_none()
+        assert cache_get(scope, "Opportunity", 100, 0)?.is_none()
+        assert cache_get(scope, "Opportunity", 109, 10)?.is_some()
+        assert cache_get(scope, "Opportunity", 110, 10)?.is_none()
+        desc.fields.clear()
+        cache_put(scope, desc, 110)?
+        let hit = cache_get(scope, "Opportunity", 111, 10)?
+        assert hit.is_some()
+        if hit is .Some(fresh) { assert fresh.fields.is_empty() }
+        provide { sql.sqlite.Open(schema_cache_path() ?? "unexpected", busy_ms: 5000) } {
+            assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
+            assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000
+            assert sql.scalar<i64>("SELECT count(*) FROM schema_v1", [])? == 1
+        }
+    }
+}
+
+test "all five key dimensions are isolated and invalidation is principal specific" {
+    provide { CacheHarness } {
+        cache_test_root()
+        let scope = cache_test_scope()
+        cache_put(scope, sample_opportunity(), 100)?
+        assert cache_get(scope, "Account", 100, 60)?.is_none()
+        let other = cache_test_scope()
+        other.api_version = "v63.0"
+        assert cache_get(other, "Opportunity", 100, 60)?.is_none()
+        other = cache_test_scope()
+        other.instance_url = "https://other.my.salesforce.com"
+        assert cache_get(other, "Opportunity", 100, 60)?.is_none()
+        other = cache_test_scope()
+        other.org_id = "00D000000000002AAA"
+        assert cache_get(other, "Opportunity", 100, 60)?.is_none()
+        other = cache_test_scope()
+        other.user_id = "005000000000002AAA"
+        assert cache_get(other, "Opportunity", 100, 60)?.is_none()
+        cache_put(other, .{ name: "Opportunity", fields: [] }, 100)?
+        cache_on_error(other, "Opportunity", "INVALID_FIELD")?
+        assert cache_get(other, "Opportunity", 100, 60)?.is_none()
+        cache_on_error(scope, "Opportunity", "SERVER_UNAVAILABLE")?
+        let original = cache_get(scope, "Opportunity", 100, 60)?
+        assert original.is_some()
+        if original is .Some(desc) { assert desc.fields.len() == 5 }
+        cache_on_error(scope, "Opportunity", "INSUFFICIENT_ACCESS")?
+        assert cache_get(scope, "Opportunity", 100, 60)?.is_none()
+    }
+}
+
+test "cache stores only describe projections and treats corrupted projections as misses" {
+    provide { CacheHarness } {
+        cache_test_root()
+        let scope = cache_test_scope()
+        let parsed = parse_describe("Account", r#"{"name":"Account","fields":[{"name":"Name","type":"string","defaultValue":"ignored"}],"records":[{"Name":"ignored"}]}"#)
+        assert parsed.is_some()
+        if parsed is .Some(desc) { cache_put(scope, desc, 100)? }
+        provide { sql.sqlite.Open(schema_cache_path() ?? "unexpected", busy_ms: 5000) } {
+            let raw = sql.scalar<str>("SELECT projection FROM schema_v1", [])?
+            assert !raw.contains("ignored")
+            let _ = sql.exec("UPDATE schema_v1 SET projection = ?", [sql.Val.Text("not JSON")])?
+        }
+        assert cache_get(scope, "Account", 100, 60)?.is_none()
+    }
+}
+
+test "cached BFS respects TTL, the requesting principal, and the current lens" {
+    provide { CacheHarness } {
+        cache_test_root()
+        let scope = cache_test_scope()
+        let other = cache_test_scope()
+        other.user_id = "005000000000002AAA"
+        let account = Describe {
+            name: "Account",
+            fields: [SchemaField { name: "OwnerId", kind: "reference", relationship_name: .Some("Owner"), reference_to: ["User"] }],
+        }
+        cache_put(scope, sample_opportunity(), 100)?
+        cache_put(other, account, 110)?
+        let hidden = Map.new<str, Vec<str>>()
+        assert schema_path(cache_edges(scope, 110, 60, hidden, false)?, "Opportunity", "User", 2).is_none()
+        cache_put(scope, account, 110)?
+        assert schema_path(cache_edges(scope, 110, 60, hidden, false)?, "Opportunity", "User", 2).is_some()
+        assert schema_path(cache_edges(scope, 110, 10, hidden, false)?, "Opportunity", "User", 2).is_none()
+        hidden.insert("account", ["Owner*"])
+        assert schema_path(cache_edges(scope, 110, 60, hidden, false)?, "Opportunity", "User", 2).is_none()
+    }
+}

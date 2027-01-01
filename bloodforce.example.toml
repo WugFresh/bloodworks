@@ -1,0 +1,30 @@
+# Copy to bloodforce.toml at the project root. Keep personal overrides in
+# .bloodforce.local.toml. Never put credentials in either file.
+schema_version = 1
+
+[limits]
+default_query_limit = 50
+max_rows = 200
+max_output_bytes = 65536
+
+[context]
+domain_notes = "Account.External_ID__c is the ERP master key."
+
+# Replace this fictional 18-character ID. Only the server confirms an org's
+# tier. No alias, local override or explicit config can lift a read-only veto.
+[orgs."00Dxx0000001gEREAY"]
+alias_hint = "prod"
+tier = "production"
+read_only = true
+allow_anonymous_apex = false
+
+[objects.Opportunity]
+domain_notes = "ACV__c is annual recurring value."
+default_fields = ["Id", "Name", "Account.Name", "StageName", "ACV__c", "CloseDate"]
+# Case-insensitive, whole-name patterns. * matches zero or more characters.
+hidden_fields = ["Legacy_Id__c", "Deprecated_*", "*_Obsolete__c", "Old_*_Code__c"]
+
+# Predicates only. No WHERE, subqueries, comments or trailing query clauses.
+[objects.Opportunity.presets]
+open_enterprise = "IsClosed = false AND ACV__c >= 100000"
+closing_this_quarter = "IsClosed = false AND CloseDate = THIS_FISCAL_QUARTER"

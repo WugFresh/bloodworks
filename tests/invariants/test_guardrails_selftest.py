@@ -206,6 +206,12 @@ def test_unaudited_provider(repo, path):
     write(repo, path, "provide { crypto .\n Unaudited }")
     with pytest.raises(AssertionError, match="unaudited"):
         check_crypto(repo)
+    write(repo, path, "provide { http . tls .\n Live }")
+    with pytest.raises(AssertionError, match="unaudited"):
+        check_crypto(repo)
+    write(repo, path, "http.Client.get(url)?")
+    with pytest.raises(AssertionError, match="transport adapter"):
+        check_crypto(repo)
 
 
 def test_transitive_backend(repo):
@@ -221,8 +227,8 @@ def test_transitive_backend(repo):
 
 
 def test_ffi_scope_and_source(repo):
-    dep = 'Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }'
-    path = "pkg/wug_vault/package.blood"
+    dep = 'Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }'
+    path = "pkg/sfdc_core/package.blood"
     write(repo, path, dep)
     check_authority(repo)
     write(repo, path, dep.replace(".Blood", '.Git { url: "https://invalid.example" }'))

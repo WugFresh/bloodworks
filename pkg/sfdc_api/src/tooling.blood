@@ -1,0 +1,201 @@
+namespace sfdc_api
+
+@derive(std.Json)
+pub struct ToolingFailure {
+    path: str = ""
+    line: u64 = 0
+    column: u64 = 0
+    method: str = ""
+    message: str = ""
+}
+
+// A job id is a continuation, not proof of a successful deployment/test run.
+@derive(std.Json)
+pub struct ToolingResult {
+    exit: u8 = 0
+    code: str = ""
+    intent_id: str = ""
+    container_id: str = ""
+    job_id: str = ""
+    state: str = ""
+    failures: Vec<ToolingFailure> = []
+    truncated: bool = false
+}
+
+priv fn tooling_id(value: str) -> bool {
+    if value.len() != 15 && value.len() != 18 { return false }
+    for i in 0..value.len() {
+        if !std.text.is_ascii_alnum(value.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn tooling_name(value: str) -> bool {
+    if value.is_empty() || value.len() > 255 || !std.text.is_ascii_alpha(value.byte(0)) {
+        return false
+    }
+    for i in 1..value.len() {
+        if !std.text.is_ascii_alnum(value.byte(i)) && value.byte(i) != 95 { return false }
+    }
+    true
+}
+
+priv fn tooling_text(value: std.json.Value, key: str) -> str {
+    let field = value.get(key) ?? .Null
+    field.as_str() ?? ""
+}
+
+priv fn tooling_number(value: std.json.Value, key: str) -> u64 {
+    let field = value.get(key) ?? .Null
+    field.as_u64() ?? 0
+}
+
+priv fn tooling_short(text: str, limit: u64) -> str {
+    // Org diagnostics and debug statements are untrusted, including data
+    // embedded after a seemingly harmless prefix. Inspect before truncation.
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("bearer ") || lower.contains("access_token") || lower.contains("accesstoken")
+        || lower.contains("refresh_token") || lower.contains("refreshtoken") || lower.contains("force://")
+        || lower.contains("sessionid") || lower.contains("private key") || lower.contains("client_secret")
+        || (lower.contains("00d") && lower.contains("!")) {
+        return tooling_clip("[REDACTED]", limit)
+    }
+    tooling_clip(text, limit)
+}
+
+priv fn tooling_clip(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    text[0..text.floor_char_boundary(limit)].clone()
+}
+
+priv fn tooling_failure(reply: sfdc_core.Response) -> ToolingResult {
+    if reply.exit != 0 {
+        return ToolingResult { exit: reply.exit, code: reply.code.clone(), intent_id: reply.intent_id.clone() }
+    }
+    ToolingResult { exit: 7, code: "TOOLING_RESPONSE_INVALID", intent_id: reply.intent_id.clone() }
+}
+
+priv fn tooling_unknown(reply: sfdc_core.Response) -> ToolingResult {
+    ToolingResult { exit: 77, code: "OUTCOME_UNKNOWN", intent_id: reply.intent_id.clone() }
+}
+
+priv fn tooling_ok(reply: sfdc_core.Response) -> bool {
+    reply.exit == 0 && reply.status >= 200 && reply.status < 300
+}
+
+priv fn tooling_query(soql: str) -> sfdc_core.Response needs { sfdc_core.Transport } {
+    let path = "tooling/query/?q="
+    std.url.encode_component(mut path, soql)
+    sfdc_core.Transport.request(.{ path })
+}
+
+pub struct CodeEdit {
+    path: str
+    content_id: str
+    body: str
+}
+
+pub struct CodeSubmission {
+    // Caller supplies a fresh, unique name for each submission.
+    container: str
+    edits: Vec<CodeEdit>
+    check_only: bool = true
+}
+
+priv fn tooling_create(kind: str, body: str) -> ToolingResult needs { sfdc_core.Transport } {
+    let reply = sfdc_core.Transport.request(.{
+        method: .Post, path: "tooling/sobjects/$kind", body: body.clone()
+    })
+    if !tooling_ok(reply) { return tooling_failure(reply) }
+    let value = std.json.Value.parse(reply.body) ?? .Null
+    let id = tooling_text(value, "id")
+    let success = value.get("success") ?? .Null
+    if success.as_bool() is .Some(false) {
+        return ToolingResult { exit: 8, code: "TOOLING_CREATE_FAILED", intent_id: reply.intent_id }
+    }
+    if !tooling_id(id) || !success.as_bool().unwrap_or(false) {
+        return tooling_unknown(reply)
+    }
+    ToolingResult { job_id: id, intent_id: reply.intent_id }
+}
+
+// Existing classes/triggers only. Validate the complete batch before creating
+// any remote state. No replay on failure, including ambiguous submissions.
+pub fn code_submit(input: CodeSubmission) -> ToolingResult needs { sfdc_core.Transport } {
+    if !tooling_name(input.container) || input.container.len() > 32 || input.edits.is_empty() {
+        return ToolingResult { exit: 2, code: "INVALID_CODE_SUBMISSION" }
+    }
+    for edit in input.edits {
+        let cls = edit.path.ends_with(".cls")
+        if !cls && !edit.path.ends_with(".trigger") {
+            return ToolingResult { exit: 10, code: "HANDOFF_TO_SF" }
+        }
+        let prefix = if cls { "01p" } else { "01q" }
+        if !tooling_id(edit.content_id) || !edit.content_id.starts_with(prefix) || edit.body.trim().is_empty() {
+            return ToolingResult { exit: 2, code: "INVALID_CODE_EDIT" }
+        }
+    }
+    let created = tooling_create("MetadataContainer", "{\"Name\":${std.json.encode(input.container)}}")
+    if created.exit != 0 { return created }
+    let container_id = created.job_id
+    for edit in input.edits {
+        let kind = if edit.path.ends_with(".cls") { "ApexClassMember" } else { "ApexTriggerMember" }
+        let body = "{\"MetadataContainerId\":\"$container_id\",\"ContentEntityId\":\"${edit.content_id}\",\"Body\":${std.json.encode(edit.body)}}"
+        let member = tooling_create(kind, body)
+        if member.exit != 0 { return ToolingResult { container_id, ..member } }
+    }
+    let body = "{\"MetadataContainerId\":\"$container_id\",\"IsCheckOnly\":${input.check_only}}"
+    let job = tooling_create("ContainerAsyncRequest", body)
+    if job.exit != 0 { return ToolingResult { container_id, ..job } }
+    ToolingResult { container_id, state: "Queued", ..job }
+}
+
+// One read per call; the caller owns backoff and the overall poll deadline.
+pub fn code_status(job_id: str) -> ToolingResult needs { sfdc_core.Transport } {
+    if !tooling_id(job_id) { return ToolingResult { exit: 2, code: "INVALID_JOB_ID" } }
+    let reply = sfdc_core.Transport.request(.{ path: "tooling/sobjects/ContainerAsyncRequest/$job_id" })
+    if !tooling_ok(reply) { return tooling_failure(reply) }
+    let value = std.json.Value.parse(reply.body) ?? .Null
+    let state = tooling_text(value, "State")
+    let result = ToolingResult { job_id: job_id.clone(), state: tooling_short(state, 32) }
+    if state == "Completed" || state == "Queued" || state == "Pending" || state == "InProgress" {
+        return result
+    }
+    if state.is_empty() { return tooling_failure(reply) }
+    result.exit = 8
+    result.code = "CODE_COMPILE_FAILED"
+    let details = value.get("DeployDetails") ?? .Null
+    let failures = details.get("componentFailures") ?? .Null
+    if failures.is_array() {
+        for i in 0..failures.len() {
+            if i >= 50 {
+                result.truncated = true
+                break
+            }
+            let row = failures.at(i) ?? .Null
+            result.failures.push(.{
+                path: tooling_short(tooling_text(row, "fileName"), 256)
+                line: tooling_number(row, "lineNumber")
+                column: tooling_number(row, "columnNumber")
+                message: tooling_short(tooling_text(row, "problem"), 512)
+            })
+        }
+    }
+    if result.failures.is_empty() {
+        result.failures.push(.{ message: tooling_short(tooling_text(value, "ErrorMsg"), 512) })
+    }
+    result
+}
+
+// Release after terminal status or a known member failure. Never delete a
+// container on an ambiguous POST: the compile may still be running.
+pub fn code_cleanup(container_id: str) -> ToolingResult needs { sfdc_core.Transport } {
+    if !tooling_id(container_id) || !container_id.starts_with("1dc") {
+        return ToolingResult { exit: 2, code: "INVALID_CONTAINER_ID" }
+    }
+    let reply = sfdc_core.Transport.request(.{
+        method: .Delete, path: "tooling/sobjects/MetadataContainer/$container_id"
+    })
+    if !tooling_ok(reply) { return tooling_failure(reply) }
+    ToolingResult { state: "Deleted", intent_id: reply.intent_id }
+}

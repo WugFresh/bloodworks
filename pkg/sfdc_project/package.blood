@@ -1,0 +1,13 @@
+Package {
+    name: "sfdc_project"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Env, .Stdio, .Clock, .Fs, .Random]
+    deps: [
+        Dep { name: "wug_cli", caps: [.Stdio] }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

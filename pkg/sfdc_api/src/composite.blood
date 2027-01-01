@@ -1,0 +1,56 @@
+namespace sfdc_api
+
+pub enum CompositeAction {
+    Create,
+    Update,
+    Upsert { name: str, key: str },
+    Delete,
+}
+
+// Salesforce can report item failures with HTTP 200. Keep the original
+// result array (including errors and item order) for the caller.
+priv fn rest_batch_result(body: str, expected: u64) -> u8 fails { std.json.Bad } {
+    let results = std.json.Cursor.new(body)
+    let failed = false
+    for i in 0..expected {
+        let .Some(item) = results.next_elem()? else { return 7 }
+        if !item.field("success")?.as_bool()? { failed = true }
+    }
+    if results.next_elem()?.is_some() || !results.at_end() { return 7 }
+    if failed { 8 } else { 0 }
+}
+
+/// Supply one JSON object per record (including attributes.type) or one
+/// Salesforce ID per delete. Only an explicit opt-in permits partial writes.
+pub fn composite(action: CompositeAction, records: [str], allow_partial: bool = false) -> sfdc_core.Response needs { sfdc_core.Transport } {
+    if records.len() == 0 || records.len() > 200 { return rest_invalid("INVALID_BATCH_SIZE") }
+    let req = sfdc_core.Request { path: "composite/sobjects" }
+    let atomic = !allow_partial
+    if action is .Delete {
+        for id in records {
+            if !rest_id(id) { return rest_invalid("INVALID_RECORD") }
+        }
+        req.method = .Delete
+        req.path.push("?ids=")
+        req.path.push(std.text.join(records.to_vec(), ","))
+        req.path.push("&allOrNone=$atomic")
+    } else {
+        for record in records {
+            if !rest_object(record) { return rest_invalid("INVALID_FIELDS") }
+        }
+        req.method = if action is .Create { .Post } else { .Patch }
+        if action is .Upsert { name, key } {
+            if !rest_name(name) || !rest_name(key) { return rest_invalid("INVALID_EXTERNAL_ID") }
+            req.path.push("/$name/$key")
+        }
+        req.body = "{\"allOrNone\":$atomic,\"records\":["
+        req.body.push(std.text.join(records.to_vec(), ","))
+        req.body.push("]}")
+    }
+    let reply = rest_send(req)
+    if reply.exit != 0 { return reply }
+    reply.exit = rest_batch_result(reply.body, records.len()) ?? 7
+    if reply.exit == 8 { reply.code = "PARTIAL_FAILURE" }
+    if reply.exit == 7 { reply.code = "INVALID_COMPOSITE_RESPONSE" }
+    reply
+}

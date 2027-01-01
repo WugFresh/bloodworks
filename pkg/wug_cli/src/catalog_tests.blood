@@ -1,0 +1,97 @@
+namespace wug_cli
+
+test "catalog generates CLI and tool routing with identical effects and flags" {
+    let specs = catalog()
+    let help = std.json.Value.parse(help_json())?
+    assert help.len() == specs.len()
+    let seen = Set.new<str>()
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        assert seen.insert(spec.name.clone())
+        assert help.at(i)?.get("name")? == .Str(spec.name.clone())
+        let cli_args = spec.name.split(" ")
+        let tool_args = Vec.new<str>()
+        for operand in spec.operands {
+            cli_args.push(operand.clone())
+            tool_args.push(operand.clone())
+        }
+        cli_args.push("--json")
+        tool_args.push("--json")
+        let .Some(call) = parse(cli_args) else { assert false; return }
+        assert call.spec.name == spec.name
+        assert call.spec.effect == spec.effect
+        assert call.format() == .Json
+        assert spec.switches.contains("--compact")
+        assert spec.switches.contains("--jsonl")
+        if spec.tool is .Some(name) {
+            let .Some(other) = parse_tool(name, spec.name, tool_args) else { assert false; return }
+            assert other.spec.effect == call.spec.effect
+            assert other.operands == call.operands
+            assert other.switches == call.switches
+            assert other.format() == call.format()
+        } else {
+            assert parse_tool("bsf_ctx", spec.name, tool_args).is_none()
+        }
+    }
+}
+
+test "tool schema groups retain all command names and conservative annotations" {
+    let list = tools()?
+    assert list.len() == 7
+    let wire = std.json.Value.parse(std.json.encode(list))?
+    let advertised = Set.new<str>()
+    for i in 0..list.len() {
+        let tool = list[i]
+        let item = wire.at(i)?
+        let names = item.get("inputSchema")?.get("properties")?.get("command")?.get("enum")?
+        assert names.len() > 0
+        for j in 0..names.len() {
+            let .Str(name) = names.at(j)? else { assert false; return }
+            assert advertised.insert(name.clone())
+            let .Some(spec) = lookup(name) else { assert false; return }
+            assert spec.tool == .Some(tool.name.clone())
+        }
+        let mutates = tool.name == "bsf_data" || tool.name == "bsf_code" || tool.name == "bsf_apex"
+        assert item.get("annotations")?.get("readOnlyHint")? == .Bool(!mutates)
+        assert item.get("annotations")?.get("destructiveHint")? == .Bool(mutates)
+        assert item.get("outputSchema")?.get("properties")?.get("v")?.get("const")? == .Str("bsf/1")
+    }
+    for spec in catalog() {
+        assert advertised.contains(spec.name) == spec.tool.is_some()
+    }
+}
+
+test "route rejects malformed flags and wrong tool even for valid operations" {
+    assert parse([]).is_none()
+    assert parse(["org"]).is_none()
+    assert parse(["org", "display", "--expose-token"]).is_none()
+    assert parse(["ctx", "--token-stdin"]).is_some()
+    assert parse(["q", "--token-stdin", "--stdin"]).is_none()
+    assert parse(["q", "force://invalid"]).is_none()
+    assert parse_tool("bsf_ctx", "ctx", ["--token-stdin"]).is_none()
+    assert parse_tool("bsf_ctx", "ctx", ["--config", "other.toml"]).is_none()
+    assert parse(["ctx", "--target-org"]).is_none()
+    assert parse(["ctx", "--target-org", "--json"]).is_none()
+    assert parse(["ctx", "--compact", "--compact"]).is_none()
+    assert parse(["ctx", "--compact", "--jsonl"]).is_none()
+    assert parse_tool("bsf_ctx", "ctx", ["--json", "--jsonl"]).is_none()
+    let .Some(lines) = parse(["q", "--jsonl", "--stdin"]) else { assert false; return }
+    assert lines.format() == .Jsonl
+    assert parse(["ctx", "--target-org", "a", "--target-org", "b"]).is_none()
+    assert parse(["schema", "fields"]).is_none()
+    assert parse(["schema", "fields", "Account", "extra"]).is_none()
+    assert parse_tool("bsf_ctx", "data delete", ["Account", "id"]).is_none()
+    assert parse_tool("bsf_data", "data delete", ["Account", "id", "--confirm-prod"]).is_none()
+    let .Some(call) = parse(["schema", "fields", "Account", "--match", "Name"]) else { assert false; return }
+    assert call.format() == .Auto
+    assert call.options.get("--match")? == "Name"
+    let .Some(query) = parse(["q", "--stdin", "--compact"]) else { assert false; return }
+    assert query.format() == .Compact
+    assert query.spec.effect == .Read
+    assert parse(["q", "SELECT Id FROM Account", "--json"]).is_some()
+    assert parse(["q", "SELECT Id FROM Account", "extra"]).is_none()
+    let .Some(run) = parse(["apex", "run", "--rollback"]) else { assert false; return }
+    assert run.spec.effect == .MutateCodeOrExec
+    let .Some(check) = parse(["code", "check", "example.cls"]) else { assert false; return }
+    assert check.spec.effect == .CheckOnly
+}

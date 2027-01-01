@@ -1,0 +1,119 @@
+namespace sfdc_project
+
+fn sample_opportunity() -> Describe {
+    Describe {
+        name: "Opportunity",
+        fields: [
+            SchemaField { name: "Id", kind: "id" },
+            SchemaField { name: "Legacy_Id__c", kind: "string" },
+            SchemaField { name: "StageName", kind: "picklist", updateable: true },
+            SchemaField { name: "Name", kind: "string" },
+            SchemaField { name: "AccountId", kind: "reference", relationship_name: .Some("Account"), reference_to: ["Account"] },
+        ],
+    }
+}
+
+test "L0 filters a global describe before paging and discards URLs" {
+    let body = r#"{"sobjects":[{"name":"Lead"},{"name":"Account","queryable":true,"urls":{"describe":"ignored"}},{"name":"AccountTeamMember"}]}"#
+    let page = schema_objects(body, .{ search: "aCC", limit: 1 })
+    assert std.json.encode(page) == r#"{"items":[{"name":"Account","queryable":true}],"total":2,"next":1}"#
+    assert schema_objects(r#"{"records":[]}"#, .{}).is_none()
+    assert schema_objects(r#"{"sobjects":[{"name":"--bad"}]}"#, .{}).is_none()
+}
+
+test "L1 respects defaults, exclusions and the matching-entry cursor" {
+    let desc = sample_opportunity()
+    let page = schema_fields(desc, ["LEGACY_*", "name"], ["StageName", "stagename", "Name", "NotVisible"], .{ limit: 2 })
+    assert std.json.encode(page) == r#"{"items":[{"name":"StageName","type":"picklist"},{"name":"Id","type":"id"}],"total":3,"next":2}"#
+    let last = schema_fields(desc, ["Legacy_*", "Name"], ["StageName"], .{ offset: 2 })
+    assert last.next.is_none()
+    assert last.items.len() == 1
+    assert last.items[0].name == "AccountId"
+    assert schema_fields(desc, ["Legacy_*"], [], .{ search: "id", include_hidden: true }).total == 3
+    assert schema_fields(desc, [], [], .{ offset: std.u64.MAX }).items.is_empty()
+}
+
+test "L2 validates wire fields, strips unprojected metadata, and respects hidden fields" {
+    let body = r#"{"name":"Account","fields":[{"name":"OwnerId","type":"reference","relationshipName":"Owner","referenceTo":["User"],"updateable":true,"inlineHelpText":"untrusted"}]}"#
+    let parsed = parse_describe("ACCOUNT", body)
+    assert parsed.is_some()
+    if parsed is .Some(desc) {
+        assert !std.json.encode(desc).contains("untrusted")
+        assert schema_field(desc, "ownerID", ["Owner*"], false).is_none()
+        let field = schema_field(desc, "ownerID", ["Owner*"], true)
+        assert field.is_some()
+        if field is .Some(owner) {
+            assert owner.updateable
+            assert owner.reference_to == ["User"]
+        }
+    }
+    assert parse_describe("Lead", body).is_none()
+    assert parse_describe("Account", r#"{"name":"Account","fields":[{"name":"Name;","type":"id"}]}"#).is_none()
+    assert parse_describe("Account", r#"{"name":"Account","fields":[{"name":"Id","type":"id"},{"name":"ID","type":"id"}]}"#).is_none()
+}
+
+test "didYouMean ranks transpositions and hides exact, distant, and excluded names" {
+    let desc = sample_opportunity()
+    assert suggest_fields(desc, "StgaeName", []) == ["StageName"]
+    assert suggest_fields(desc, "StageNam", ["Stage*"]).is_empty()
+    assert suggest_fields(desc, "name", []).is_empty()
+    assert suggest_fields(desc, "Unknown__c", []).is_empty()
+    assert suggest_fields(desc, "--Name", []).is_empty()
+}
+
+test "hidden field globs match any number of characters anywhere, with full-name anchors" {
+    let desc = sample_opportunity()
+    assert schema_fields(desc, ["*__C", "A*ntI*d"], [], .{}).total == 3
+    assert schema_fields(desc, ["*"], [], .{}).total == 0
+    assert schema_fields(desc, ["*"], [], .{ include_hidden: true }).total == 5
+    assert schema_field(desc, "Name", ["N**ame"], false).is_none()
+    assert schema_field(desc, "StageName", ["*a*e"], false).is_none()
+    assert schema_field(desc, "StageName", ["*age", "Name*", "S.ame"], false).is_some()
+    assert suggest_fields(desc, "StgaeName", ["*ageN*"]).is_empty()
+    assert schema_edges(desc, ["*ountId"], false).is_empty()
+}
+
+test "paged projection never exceeds the requested or hard cap" {
+    let desc = Describe { name: "Wide", fields: [] }
+    for i in 0u64..250u64 {
+        desc.fields.push(.{ name: "Field${i}__c", kind: "string" })
+    }
+    verify.property(seed: 328, trials: 24) { mut t =>
+        let offset = t.pick(300)
+        let limit = t.pick(400)
+        let page = schema_fields(desc, [], [], .{ offset, limit })
+        let remaining = 250u64 - std.num.min(offset, 250u64)
+        page.items.len() == std.num.min(std.num.clamp(limit, 1u64, 200u64), remaining)
+            && page.total == 250 && page.next.is_some() == (page.items.len() < remaining)
+    }
+}
+
+test "relationships use wire names and omit unnamed or hidden links" {
+    let body = r#"{"name":"Task","fields":[{"name":"WhatId","type":"reference","relationshipName":"What","referenceTo":["Account","Lead"]}],"childRelationships":[{"childSObject":"Audit__c","field":"Task__c","relationshipName":"Audits__r"},{"childSObject":"Event","field":"TaskId","relationshipName":null}]}"#
+    let parsed = parse_describe("Task", body)
+    assert parsed.is_some()
+    if parsed is .Some(desc) {
+        let rels = schema_rels(desc, [], .{})
+        assert rels.total == 3
+        assert rels.items[2].child && rels.items[2].name == "Audits__r"
+        assert schema_rels(desc, ["whatid"], .{}).total == 1
+        assert schema_rels(desc, [], .{ search: "lead" }).total == 1
+        assert schema_path(rels.items, "Task", "Audit__c", 1).is_some()
+    }
+}
+
+test "local BFS finds shortest path, handles cycles, and enforces hop bounds" {
+    let edges = schema_edges(sample_opportunity(), [], false)
+    edges.push(.{ source: "Account", target: "Opportunity", name: "Opportunities", child: true })
+    edges.push(.{ source: "Account", target: "User", name: "Owner", child: false })
+    assert schema_path(edges, "Opportunity", "User", 1).is_none()
+    assert schema_path(edges, "Opportunity", "User", 2).is_some()
+    assert schema_path(edges, "Account", "Unseen", 5).is_none()
+    edges.push(.{ source: "Opportunity", target: "User", name: "Owner", child: false })
+    let direct = schema_path(edges, "opportunity", "USER", 5)
+    assert direct.is_some()
+    if direct is .Some(path) {
+        assert path.len() == 1
+        assert path[0].name == "Owner"
+    }
+}

@@ -1,0 +1,81 @@
+namespace sfdc_api
+
+test "composite is atomic by default and surfaces HTTP 200 item failures" {
+    let body = r#"[{"success":true},{"success":false,"errors":[{"statusCode":"BAD_VALUE"}]}]"#
+    let row = r#"{"attributes":{"type":"Account"},"Name":"Example"}"#
+    provide { sfdc_core.StubTransport([.{ body: body.clone() }]) } {
+        let reply = composite(.Create, [row.clone(), row.clone()])
+        assert reply.status == 200 && reply.exit == 8 && reply.code == "PARTIAL_FAILURE"
+        assert reply.body == body
+        let req = sfdc_core.Recorder.last()
+        assert req.method == .Post && req.path == "composite/sobjects"
+        assert req.body == "{\"allOrNone\":true,\"records\":[$row,$row]}"
+        assert sfdc_core.Recorder.calls() == 1
+    }
+}
+
+test "composite operations set partial mode only on explicit opt-in" {
+    let replies = Vec.filled<sfdc_core.Response>(3, .{ body: r#"[{"success":true}]"# })
+    provide { sfdc_core.StubTransport(move replies) } {
+        assert composite(.Update, ["{}"], true).exit == 0
+        let update = sfdc_core.Recorder.last()
+        assert update.method == .Patch && update.body == r#"{"allOrNone":false,"records":[{}]}"#
+        assert composite(.Upsert { name: "Account", key: "Ext__c" }, ["{}"]).exit == 0
+        let upsert = sfdc_core.Recorder.last()
+        assert upsert.path == "composite/sobjects/Account/Ext__c" && upsert.method == .Patch
+        assert composite(.Delete, ["001000000000001"]).exit == 0
+        let del = sfdc_core.Recorder.last()
+        assert del.method == .Delete && del.body.is_empty()
+        assert del.path == "composite/sobjects?ids=001000000000001&allOrNone=true"
+    }
+}
+
+test "composite accepts at most 200 valid records without dispatching invalid batches" {
+    let success = Vec.filled<str>(200, r#"{"success":true}"#)
+    let body = "[${std.text.join(success, ",")}]"
+    provide { sfdc_core.StubTransport([.{ body }]) } {
+        assert composite(.Update, []).exit == 2
+        assert composite(.Update, Vec.filled<str>(201, "{}")).exit == 2
+        assert composite(.Update, ["{}", "null"]).exit == 2
+        assert composite(.Delete, ["invalid"]).exit == 2
+        assert composite(.Upsert { name: "Account", key: "../" }, ["{}"]).exit == 2
+        assert sfdc_core.Recorder.calls() == 0
+        assert composite(.Update, Vec.filled<str>(200, "{}")).exit == 0
+        assert sfdc_core.Recorder.calls() == 1
+    }
+}
+
+test "composite refuses missing, extra and malformed results without masking transport errors" {
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: "[]" }, .{ body: r#"[{"success":true},{"success":true}]"# },
+        .{ body: r#"[{"success":"true"}]"# }, .{ body: r#"[{"success":true}]{}"# },
+        .{ body: r#"[{"success":false}]"#, exit: 4, code: "READ_ONLY" },
+    ]
+    provide { sfdc_core.StubTransport(move replies) } {
+        for i in 0..4 {
+            let bad = composite(.Create, ["{}"])
+            assert bad.exit == 7 && bad.code == "INVALID_COMPOSITE_RESPONSE"
+        }
+        let denied = composite(.Create, ["{}"])
+        assert denied.exit == 4 && denied.code == "READ_ONLY"
+    }
+}
+
+priv fn rest_batch_cases(mut tape: std.Tape) -> Vec<bool> {
+    let successes = Vec.new<bool>()
+    let count = tape.uint_span(1, 200)
+    for i in 0..count { successes.push(tape.pick(100) != 0) }
+    successes
+}
+
+test "composite status agrees with any failed item across generated result arrays" {
+    verify.compare<Vec<bool>, u8>(
+        .{ name: "sfdc_api.composite" }, rest_batch_cases,
+        { items =>
+            let rows = Vec.new<str>()
+            for ok in items { rows.push("{\"success\":$ok}") }
+            rest_batch_result("[${std.text.join(rows, ",")}]", items.len()) ?? 7
+        },
+        { items => if items.contains(false) { 8 } else { 0 } },
+    )
+}

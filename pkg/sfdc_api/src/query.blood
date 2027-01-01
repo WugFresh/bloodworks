@@ -1,0 +1,200 @@
+namespace sfdc_api
+
+/// Reuse with the same SOQL, ordering, org and user. An empty locator with
+/// nonzero skip means the first server page must be fetched again. As with
+/// any repeated query, concurrent changes can affect the result.
+@derive(std.Json)
+pub struct QueryCursor {
+    locator: str = ""
+    skip: u64 = 0
+}
+
+pub struct QueryOptions {
+    include_deleted: bool = false
+    max_rows: u64 = 50
+    max_bytes: u64 = 65536
+    max_pages: u64 = 8
+    cursor: QueryCursor = QueryCursor {}
+}
+
+/// Resolve user-requested row counts against the host's configured ceilings.
+/// Leave max_bytes below the ceiling when reserving space for an outer envelope.
+pub fn QueryOptions.from_lens(lens: sfdc_project.Lens, rows: Option<u64> = .None) -> QueryOptions {
+    QueryOptions {
+        max_rows: std.num.min(rows ?? lens.limits.default_query_limit, lens.limits.max_rows)
+        max_bytes: lens.limits.max_output_bytes
+    }
+}
+
+/// On success response.body is a bounded JSON array of whole records,
+/// with Salesforce attributes removed recursively before applying the cap.
+/// If a record alone exceeds the byte budget, rows is zero and the cursor
+/// points at that record; increase max_bytes before attempting to resume.
+pub struct QueryPage {
+    response: sfdc_core.Response
+    rows: u64 = 0
+    total_size: u64 = 0
+    truncated: bool = false
+    truncated_subqueries: bool = false
+    next_cursor: Option<QueryCursor> = .None
+}
+
+// Never forward a server URL. Accept only Salesforce query locators and
+// rebuild the path relative to the configured origin and API version.
+priv fn rest_locator(value: str) -> Option<str> {
+    if value.is_empty() || value.len() > 512 { return .None }
+    let parts = value.split("/")
+    let start: u64 = 0
+    if parts.len() == 6 && value.starts_with("/services/data/v") {
+        let version = parts[3].split(".")
+        if version.len() != 2 || version[0].len() < 2 || version[1].is_empty() { return .None }
+        for i in 1..version[0].len() {
+            if !std.text.is_ascii_digit(version[0].byte(i)) { return .None }
+        }
+        for i in 0..version[1].len() {
+            if !std.text.is_ascii_digit(version[1].byte(i)) { return .None }
+        }
+        start = 4
+    } else if parts.len() != 2 { return .None }
+    let resource = parts[start]
+    let id = parts[start + 1]
+    if (resource != "query" && resource != "queryAll") || id.is_empty() { return .None }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return .None }
+    }
+    .Some("$resource/$id")
+}
+
+// Rebuild containers, but copy scalar tokens verbatim (no f64 round trip).
+// Keep one bounded scratch row so a cutoff never emits a partial record or
+// reports unfinished subqueries from records the caller has not yet seen.
+priv fn rest_project(value: std.json.Cursor, mut row: std.bytes.Bytes, budget: u64, mut unfinished: bool) -> bool fails { std.json.Bad } {
+    if row.len() >= budget { return false }
+    let iter = value
+    let kind = value.kind()?
+    if kind == .Object {
+        if value.get_field("records")?.is_some() {
+            if !value.bool_or("done", true)? || value.opt_field("nextRecordsUrl")?.is_some() { unfinished = true }
+        }
+        row.push_str("{")
+        let first = true
+        loop {
+            let .Some(field) = iter.next_field()? else { break }
+            if field.key_eq("attributes") { continue }
+            if !first { row.push_str(",") }
+            first = false
+            if row.len() + field.key_raw.len() + 3 > budget { return false }
+            row.push_str("\"")
+            row.push_bytes(field.key_raw)
+            row.push_str("\":")
+            if !rest_project(field.value, mut row, budget, mut unfinished)? { return false }
+        }
+        row.push_str("}")
+    } else if kind == .Array {
+        row.push_str("[")
+        let first = true
+        loop {
+            let .Some(item) = iter.next_elem()? else { break }
+            if !first { row.push_str(",") }
+            first = false
+            if !rest_project(item, mut row, budget, mut unfinished)? { return false }
+        }
+        row.push_str("]")
+    } else {
+        let raw = value.raw()?
+        if row.len() + raw.len() > budget { return false }
+        row.push_bytes(raw)
+    }
+    row.len() <= budget
+}
+
+// Read one validated server page with borrowed cursors. The accumulator
+// contains only records that fit; reserve one byte for its closing bracket.
+priv fn rest_collect(body: str, cursor: QueryCursor, opts: QueryOptions, mut page: QueryPage, mut out: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+    let stream = std.json.Cursor.new(body)
+    let .Some(doc) = stream.next_doc()? else { return false }
+    if !stream.at_end() { return false }
+    let done = doc.field("done")?.as_bool()?
+    page.total_size = doc.field("totalSize")?.as_u64()?
+    let records = doc.field("records")?
+    let index: u64 = 0
+    let projected = std.bytes.Bytes.new()
+    loop {
+        let .Some(row) = records.next_elem()? else { break }
+        if row.kind()? != .Object { return false }
+        if index < cursor.skip {
+            index += 1
+            continue
+        }
+        projected.clear()
+        let unfinished = false
+        let separator: u64 = if page.rows == 0 { 0 } else { 1 }
+        let reserved = out.len() + separator + 1
+        if page.rows >= opts.max_rows || reserved >= opts.max_bytes ||
+           !rest_project(row, mut projected, opts.max_bytes - reserved, mut unfinished)? {
+            page.next_cursor = .Some(QueryCursor { locator: cursor.locator.clone(), skip: index })
+            page.truncated = true
+            return true
+        }
+        if separator != 0 { out.push_str(",") }
+        out.push_bytes(projected.view_of())
+        page.rows += 1
+        index += 1
+        if unfinished { page.truncated_subqueries = true }
+    }
+    if index < cursor.skip { return false }
+    if done {
+        page.next_cursor = .None
+    } else {
+        let .Some(locator) = rest_locator(doc.field("nextRecordsUrl")?.as_str()?) else { return false }
+        page.next_cursor = .Some(QueryCursor { locator })
+    }
+    true
+}
+
+pub fn query(soql: str, options: QueryOptions = QueryOptions {}) -> QueryPage needs { sfdc_core.Transport } {
+    if soql.trim().is_empty() || options.max_rows == 0 || options.max_bytes < 2 || options.max_pages == 0 || options.max_pages > 64 {
+        return QueryPage { response: rest_invalid("INVALID_QUERY_OPTIONS") }
+    }
+    let cursor = options.cursor.clone()
+    if !cursor.locator.is_empty() {
+        let .Some(path) = rest_locator(cursor.locator) else {
+            return QueryPage { response: rest_invalid("INVALID_QUERY_CURSOR") }
+        }
+        cursor.locator = path
+    }
+    let page = QueryPage { response: sfdc_core.Response {} }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let visited = Set.new<str>()
+    for i in 0..options.max_pages {
+        if !visited.insert(cursor.locator.clone()) {
+            return QueryPage { response: sfdc_core.Response { exit: 7, code: "QUERY_CURSOR_LOOP" } }
+        }
+        let path = cursor.locator.clone()
+        if path.is_empty() {
+            path = if options.include_deleted { "queryAll?q=" } else { "query?q=" }
+            std.url.encode_component(mut path, soql)
+        }
+        let reply = rest_send(.{ path })
+        if reply.exit != 0 { return QueryPage { response: reply } }
+        if !(rest_collect(reply.body, cursor, options, mut page, mut out) ?? false) {
+            return QueryPage { response: sfdc_core.Response { status: reply.status, exit: 7, code: "INVALID_QUERY_RESPONSE" } }
+        }
+        page.response.status = reply.status
+        let .Some(next) = page.next_cursor.clone() else { break }
+        if page.truncated || page.rows >= options.max_rows || out.len() + 1 >= options.max_bytes {
+            break
+        }
+        cursor = next
+    }
+    page.truncated = page.next_cursor.is_some()
+    out.push_str("]")
+    let text: Option<str> = try out.to_str()
+    let .Some(body) = text else {
+        return QueryPage { response: sfdc_core.Response { exit: 7, code: "INVALID_QUERY_RESPONSE" } }
+    }
+    page.response.body = body
+    page
+}

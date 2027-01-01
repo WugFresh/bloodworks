@@ -1,0 +1,158 @@
+namespace sfdc_core
+
+priv const MAX_RESPONSE: u64 = 67_108_864
+
+priv fn verb(method: Method) -> http.Method {
+    match method {
+        .Get => .Get
+        .Post => .Post
+        .Patch => .Patch
+        .Delete => .Delete
+    }
+}
+
+priv fn native_send(req: Request, url: str, move header: std.Redacted<str>) -> Response
+    needs { http.Client, std.tasks.Tasks }
+{
+    let message = http.ClientRequest.new(verb(req.method), url)
+    message.max_response_bytes = MAX_RESPONSE
+    message.timeout = http.ClientTimeout { total_ms: 30_000 }
+    let attached = try message.headers.set("Authorization", header.expose())
+    wug_vault.wipe_header(move header)
+    if attached.is_err() { return fault(6, "E_BEFORE_SEND") }
+    if !req.modified_since.is_empty() {
+        message.headers.set("If-Modified-Since", req.modified_since) ?? return fault(6, "E_BEFORE_SEND")
+    }
+    if !req.body.is_empty() { message = message.with_json_body(req.body) }
+    // No Redirects, Retry or Bearer middleware. The outer task deadline
+    // includes lookup; ClientTimeout alone starts after DNS resolution.
+    let result: Result<http.ClientResponse, http.ClientError> = try {
+        with_timeout(std.time.seconds(30)) { try http.Client.execute(message) }
+    } catch { std.tasks.Timeout { .. } => return fault(6, "E_TIMEOUT") }
+    match move result {
+        .Ok(reply) => {
+            let text = reply.text() ?? return fault(6, "E_RESPONSE")
+            Response {
+                status: reply.status, body: text,
+                last_modified: reply.header("Last-Modified") ?? ""
+            }
+        }
+        .Err(.Request { kind, .. }) => match kind {
+            .Dns { .. } | .Connect { .. } => fault(6, "E_CONNECT")
+            .Tls { .. } => fault(6, "E_TLS")
+            .Transport { .. } | .BodyRead { .. } => fault(6, "E_CONNECTION")
+            _ => fault(6, "E_NETWORK")
+        }
+        .Err(.Response { .. }) => fault(6, "E_RESPONSE")
+    }
+}
+
+// curl's config file is a line protocol. Quote data, not just the URL:
+// untrusted record bodies can contain newlines and literal config directives.
+priv fn curl_quoted(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
+}
+
+priv fn curl_config(req: Request, url: str, header: std.Redacted<str>) -> std.bytes.Bytes {
+    let config = std.bytes.Bytes.with_capacity(url.len() + req.body.len() * 2 + header.expose().len() + 512)
+    config.push_str("url = \"${curl_quoted(url)}\"\n")
+    config.push_str("request = \"${http.method_name(verb(req.method))}\"\n")
+    if !req.modified_since.is_empty() {
+        config.push_str("header = \"If-Modified-Since: ${curl_quoted(req.modified_since)}\"\n")
+    }
+    if !req.body.is_empty() {
+        config.push_str("header = \"Content-Type: application/json\"\n")
+        config.push_str("data-raw = \"${curl_quoted(req.body)}\"\n")
+    }
+    // Header value is validated as printable ASCII without quotes/backslashes.
+    config.push_str("header = \"Authorization: ")
+    config.push_str(header.expose())
+    config.push_str("\"\n")
+    config
+}
+
+priv fn curl_response(move output: std.sys.Output) -> Response {
+    if output.timed_out || !(output.status is .Code { code: 0 }) { return fault(6, "E_CONNECTION") }
+    let n = output.stdout.len()
+    if n < 4 || n > MAX_RESPONSE + 4 || output.stdout.byte(n - 4) != 10 {
+        return fault(6, "E_RESPONSE")
+    }
+    let status = std.num.parse_u64(output.stdout[n-3..n]) ?? return fault(6, "E_RESPONSE")
+    if status < 100 || status > 599 { return fault(6, "E_RESPONSE") }
+    Response { status: status.to_u16(), body: output.stdout[0..n-4].clone() }
+}
+
+priv fn curl_send(req: Request, url: str, move header: std.Redacted<str>) -> Response
+    needs { std.sys.Process }
+{
+    if header.expose().contains("\"") || header.expose().contains("\\") || req.body.contains("\0") {
+        wug_vault.wipe_header(move header)
+        return fault(6, "E_BEFORE_SEND")
+    }
+    let cmd = std.sys.command("curl")
+    // -q first: do not read ~/.curlrc (which could enable tracing or redirects).
+    for arg in ["-q", "--silent", "--globoff", "--proto", "=https", "--tlsv1.2",
+        "--max-time", "30", "--max-filesize", "$MAX_RESPONSE", "--write-out", "\\n%{http_code}",
+        "--config", "-"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 31_000_000_000)
+    let child = std.sys.spawn_stdin(cmd) catch {
+        std.sys.IoError { .. } => { wug_vault.wipe_header(move header); return fault(6, "E_BEFORE_SEND") }
+    }
+    let config = curl_config(req, url, header)
+    wug_vault.wipe_header(move header)
+    let sent = try child.write_all(config)
+    config.zeroize()
+    if sent.is_err() {
+        child.abort()
+        return fault(6, "E_CONNECTION")
+    }
+    let output = child.close() ?? return fault(6, "E_CONNECTION")
+    curl_response(move output)
+}
+
+priv fn bound(session: wug_vault.Session, policy: Policy, req: Request) -> bool {
+    if !allowed_origin(session.instance_url) { return false }
+    // Bootstrap an opaque/15-character CI session only via the fixed
+    // Organization query. No arbitrary request with an unbound target.
+    if policy.org_id.is_empty() {
+        if req.method != .Get || !req.body.is_empty() || req.path != identity_request().path { return false }
+    } else if !valid_org_id(policy.org_id) {
+        return false
+    } else if !session.org_id.is_empty() {
+        if session.org_id != policy.org_id && session.org_id != policy.org_id[0..15] { return false }
+    }
+    let v = session.api_version
+    if v.len() < 3 || v.len() > 5 || v.byte(v.len() - 2) != 46 { return false }
+    for i in 0..v.len() {
+        if i != v.len() - 2 && !std.text.is_ascii_digit(v.byte(i)) { return false }
+    }
+    true
+}
+
+// Blood restricts providing native services to a main/test root.
+pub layer AwsLc = { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live }
+pub layer Native = { AwsLc, http.DnsLookup, std.tasks.PoolTasks, http.Client.Live }
+
+pub layer Live(session: wug_vault.Session, target: Target): Transport
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random,
+        http.Client, std.tasks.Tasks, crypto.Crypto }
+{
+    fn request(req: Request) -> Response {
+        let policy = bind_policy(target)
+        if !bound(session, policy, req) { return fault(3, "E_ORIGIN_OR_ORG") }
+        let backend = std.sys.Env.var("BSF_TRANSPORT") ?? "native"
+        if backend != "native" && backend != "curl" { return fault(2, "E_TRANSPORT") }
+        guarded(policy, req) { outgoing =>
+            let url = "${session.instance_url}/services/data/v${session.api_version}/${outgoing.path}"
+            let header = session.clone().bearer_header()
+            if backend == "curl" {
+                curl_send(outgoing, url, move header)
+            } else {
+                native_send(outgoing, url, move header)
+            }
+        }
+    }
+}

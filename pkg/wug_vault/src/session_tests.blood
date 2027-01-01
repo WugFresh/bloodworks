@@ -1,0 +1,133 @@
+namespace wug_vault
+
+priv const TEST_ORG: str = "00D000000000001AAA"
+priv const TEST_ORIGIN: str = "https://fixture.my.salesforce.com"
+
+priv fn sample() -> str { "x".repeat(40) }
+
+test "one-shot bearer is redacted for Show and JSON" {
+    let s = session(.{ org_id: TEST_ORG, instance_url: TEST_ORIGIN, api_version: "63.0" }, std.Redacted.new(sample()))?
+    let header = s.bearer_header()
+    assert "$header" == "<REDACTED>"
+    assert std.json.encode(header) == "\"<REDACTED>\""
+    assert header.expose().starts_with("Bearer ")
+    assert header.expose().len() == 47
+    wipe_header(move header)
+}
+
+test "org prefix must match; no header injection or redacted placeholders" {
+    let value = std.text.concat(TEST_ORG[0..15], "!example")
+    assert valid_token(value, TEST_ORG)
+    assert !valid_token(value, "00D000000000002AAA")
+    assert !valid_token(value, "")
+    for bad in ["", "one two", "one\r\ntwo", "<REDACTED>", "[redacted]", "***", "ä", "00D!x", "invalid://example"] {
+        assert !valid_token(bad, TEST_ORG)
+    }
+    assert !valid_token("z".repeat(MAX_TOKEN + 1), TEST_ORG)
+    assert !valid_version("63.0/../../")
+    assert !valid_origin("https://example.test@other.test")
+}
+
+test "reject secret arguments without rejecting token stdin" {
+    reject_secret_args(["ctx", "--token-stdin", "--target-org", "dev"])?
+    for bad in ["--access-token", "--TOKEN=x", "--sfdx-auth-url", "--token-stdin=x",
+        "force://invalid", "Bearer example", "--refresh-token=x", "00D!example"] {
+        let result = try reject_secret_args([bad.clone()])
+        assert result is .Err(.SecretInArgv)
+    }
+    assert VaultError.SecretInArgv.code() == "E_SECRET_IN_ARGV"
+}
+
+test "arbitrary control bytes are never accepted inside bearer credentials" {
+    verify.property(.{ seed: 14, trials: 128 }) { mut tape =>
+        let control = tape.pick(33).to_u8()
+        let raw = tape.ascii(32)
+        raw.push_byte(control & 127)
+        raw.push("end")
+        !valid_token(raw, TEST_ORG)
+    }
+}
+
+layer InputHarness = { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs }
+
+test "process argv refusal precedes all input and does not consume stdin" {
+    provide { InputHarness } {
+        std.sys.Env.Test.push_arg("--accessToken")
+        std.sys.Stdio.Capture.feed_text(sample())
+        let result = try explicit_session(true)
+        assert result is .Err(.SecretInArgv)
+        assert std.sys.Stdio.Capture.stdin_left() == 40
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "stdin wins over file; one CRLF allowed; no credential output" {
+    provide { InputHarness } {
+        std.sys.Env.Test.set("BSF_INSTANCE_URL", TEST_ORIGIN)
+        std.sys.Env.Test.set("BSF_ACCESS_TOKEN_FILE", "/missing")
+        std.sys.Stdio.Capture.feed_text("${TEST_ORG[0..15]}!example\r\n")
+        let .Some(s) = explicit_session(true)? else { assert false; return }
+        assert s.org_id == TEST_ORG[0..15]
+        assert s.generation == -1
+        s.wipe()
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        let file = try explicit_session(false)
+        assert file is .Err(.UnsafeFile)
+    }
+}
+
+test "opaque CI input, malformed and oversized inputs" {
+    provide { InputHarness } {
+        assert explicit_session(false)? is .None
+        let no_url = try explicit_session(true)
+        assert no_url is .Err(.InvalidInput)
+        std.sys.Env.Test.set("BSF_INSTANCE_URL", TEST_ORIGIN)
+        std.sys.Stdio.Capture.feed_text(sample())
+        let .Some(s) = explicit_session(true)? else { assert false; return }
+        assert s.org_id == ""
+        s.wipe()
+        std.sys.Stdio.Capture.feed_text("first\nsecond")
+        let lines = try explicit_session(true)
+        assert lines is .Err(.InvalidSession)
+        std.sys.Stdio.Capture.feed_text("x".repeat(INPUT_CAP + 17))
+        let too_long = try explicit_session(true)
+        assert too_long is .Err(.InvalidInput)
+        assert std.sys.Stdio.Capture.stdin_left() == 17
+    }
+}
+
+test "file must be regular and exactly owner read/write" {
+    assert private_regular(.File, 0o600)
+    assert !private_regular(.Symlink, 0o600)
+    assert !private_regular(.Dir, 0o600)
+    for mode in [0u16, 0o400u16, 0o640u16, 0o604u16, 0o700u16, 0o4600u16] {
+        assert !private_regular(.File, mode)
+    }
+    provide { InputHarness } {
+        std.sys.Fs.write("in", std.bytes.of_str(sample()))?
+        std.sys.Fs.symlink("in", "link")?
+        let link = try file_token("link")
+        assert link is .Err(.UnsafeFile)
+    }
+}
+
+// MemFs does not track permission bits; supply them only for the descriptor.
+layer PrivateFile: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        std.sys.Stat { mode: 0o100600, ..st }
+    }
+    ..
+}
+
+test "file input checks and reads the same open descriptor" {
+    provide { InputHarness, PrivateFile } {
+        std.sys.Env.Test.set("BSF_INSTANCE_URL", TEST_ORIGIN)
+        std.sys.Env.Test.set("BSF_ACCESS_TOKEN_FILE", "in")
+        std.sys.Fs.write("in", std.bytes.of_str(sample()))?
+        let .Some(s) = explicit_session(false)? else { assert false; return }
+        assert s.token.eq_str(sample())
+        s.wipe()
+    }
+}

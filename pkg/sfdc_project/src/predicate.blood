@@ -1,0 +1,119 @@
+namespace sfdc_project
+
+// A deliberately small WHERE grammar, not a query sanitizer. Consume the
+// entire expression; no calls, bind variables, subqueries or trailing clauses.
+priv struct PredicateCursor { text: str, pos: u64 = 0 }
+
+priv fn PredicateCursor.peek(c: PredicateCursor) -> u8 {
+    if c.pos < c.text.len() { c.text.byte(c.pos) } else { 0 }
+}
+
+priv fn PredicateCursor.spaces(mut c: PredicateCursor) {
+    loop {
+        if c.peek() != ' ' { break }
+        c.pos += 1
+    }
+}
+
+priv fn PredicateCursor.take(mut c: PredicateCursor, b: u8) -> bool {
+    if c.peek() != b { return false }
+    c.pos += 1
+    true
+}
+
+priv fn PredicateCursor.word(mut c: PredicateCursor) -> str {
+    c.spaces()
+    let start = c.pos
+    loop {
+        let b = c.peek()
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' { break }
+        c.pos += 1
+    }
+    std.text.ascii_lower_str(c.text[start..c.pos].clone())
+}
+
+priv fn PredicateCursor.quoted(mut c: PredicateCursor) -> bool {
+    loop {
+        if c.pos >= c.text.len() { return false }
+        if c.take('\'') { return true }
+        if c.take('\\') && c.peek() != '\\' && c.peek() != '\'' { return false }
+        c.pos += 1
+    }
+}
+
+priv fn PredicateCursor.digits(mut c: PredicateCursor) -> bool {
+    let start = c.pos
+    loop {
+        if !std.text.is_ascii_digit(c.peek()) { break }
+        c.pos += 1
+    }
+    start != c.pos
+}
+
+priv fn PredicateCursor.literal(mut c: PredicateCursor) -> bool {
+    c.spaces()
+    if c.take('\'') { return c.quoted() }
+    if c.take('-') || std.text.is_ascii_digit(c.peek()) {
+        if !c.digits() { return false }
+        return !c.take('.') || c.digits()
+    }
+    match c.word() {
+        "true" | "false" | "null" | "today" | "tomorrow" | "yesterday" |
+        "this_week" | "last_week" | "next_week" | "this_month" | "last_month" | "next_month" |
+        "this_quarter" | "last_quarter" | "next_quarter" | "last_year" | "this_year" | "next_year" |
+        "this_fiscal_quarter" | "last_fiscal_quarter" | "next_fiscal_quarter" |
+        "this_fiscal_year" | "last_fiscal_year" | "next_fiscal_year" => true,
+        "last_n_days" | "next_n_days" => c.take(':') && c.digits(),
+        _ => false,
+    }
+}
+
+priv fn PredicateCursor.comparison(mut c: PredicateCursor) -> bool {
+    c.spaces()
+    if c.take('=') { return c.literal() }
+    if c.take('!') { return c.take('=') && c.literal() }
+    if c.take('<') || c.take('>') {
+        let _ = c.take('=')
+        return c.literal()
+    }
+    let op = c.word()
+    if op == "like" {
+        c.spaces()
+        return c.take('\'') && c.quoted()
+    }
+    if op != "in" && !(op == "not" && c.word() == "in") { return false }
+    c.spaces()
+    if !c.take('(') { return false }
+    loop {
+        if !c.literal() { return false }
+        c.spaces()
+        if !c.take(',') { return c.take(')') }
+    }
+}
+
+priv fn PredicateCursor.expression(mut c: PredicateCursor, depth: u64) -> bool {
+    if depth > 16 { return false }
+    loop {
+        let field = c.word()
+        if field.is_empty() || field == "not" {
+            c.spaces()
+            if !c.take('(') || !c.expression(depth + 1) || !c.take(')') { return false }
+        } else if !field_path(field) || !c.comparison() { return false }
+        c.spaces()
+        if c.pos == c.text.len() || c.peek() == ')' { return true }
+        let op = c.word()
+        if op != "and" && op != "or" { return false }
+    }
+}
+
+priv fn valid_predicate(text: str) -> bool {
+    if text.len() > 4096 { return false }
+    for ch in text.chars() {
+        if ch < 32 || (ch >= 127 && ch <= 159) || ch == 8232 || ch == 8233 { return false }
+    }
+    for marker in ["--", "//", "/*", "*/", ";"] {
+        if text.contains(marker) { return false }
+    }
+    let cursor = PredicateCursor { text: text.clone() }
+    cursor.expression(0) && cursor.pos == text.len()
+}

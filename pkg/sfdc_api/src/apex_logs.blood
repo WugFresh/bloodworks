@@ -1,0 +1,108 @@
+namespace sfdc_api
+
+@derive(std.Json)
+pub struct ApexLog {
+    id: str
+    started: str
+    size: u64
+}
+
+@derive(std.Json)
+pub struct ApexLogs {
+    exit: u8 = 0
+    code: str = ""
+    logs: Vec<ApexLog> = []
+    slice: str = ""
+    truncated: bool = false
+}
+
+priv fn tooling_log_error(reply: sfdc_core.Response) -> ApexLogs {
+    let failure = tooling_failure(reply)
+    ApexLogs { exit: failure.exit, code: failure.code }
+}
+
+pub fn apex_logs(limit: u64) -> ApexLogs needs { sfdc_core.Transport } {
+    if limit == 0 || limit > 50 { return ApexLogs { exit: 2, code: "INVALID_LOG_LIMIT" } }
+    let reply = tooling_query("SELECT Id,StartTime,LogLength FROM ApexLog ORDER BY StartTime DESC LIMIT ${limit + 1}")
+    if !tooling_ok(reply) { return tooling_log_error(reply) }
+    let value = std.json.Value.parse(reply.body) ?? .Null
+    let rows = value.get("records") ?? .Null
+    if !rows.is_array() { return tooling_log_error(reply) }
+    let result = ApexLogs { truncated: rows.len() > limit }
+    for i in 0..std.num.min(limit, rows.len()) {
+        let row = rows.at(i) ?? .Null
+        let id = tooling_text(row, "Id")
+        if !tooling_id(id) { return tooling_log_error(reply) }
+        result.logs.push(.{
+            id, started: tooling_short(tooling_text(row, "StartTime"), 48)
+            size: tooling_number(row, "LogLength")
+        })
+    }
+    result
+}
+
+pub fn apex_log(id: str) -> ApexLogs needs { sfdc_core.Transport } {
+    if !tooling_id(id) { return ApexLogs { exit: 2, code: "INVALID_LOG_ID" } }
+    let reply = sfdc_core.Transport.request(.{ path: "tooling/sobjects/ApexLog/$id/Body" })
+    if !tooling_ok(reply) { return tooling_log_error(reply) }
+    apex_log_slice(reply.body)
+}
+
+priv fn tooling_governor(line: str) -> bool {
+    line.starts_with("Number of SOQL queries:") || line.starts_with("Number of query rows:")
+        || line.starts_with("Number of DML statements:") || line.starts_with("Number of DML rows:")
+        || line.starts_with("Maximum CPU time:") || line.starts_with("Maximum heap size:")
+        || line.starts_with("Number of callouts:")
+}
+
+priv fn tooling_append(mut target: str, line: str, cap: u64) -> bool {
+    if target.len() >= cap { return false }
+    let remaining = cap - target.len() - 1
+    target.push(tooling_short(line, remaining))
+    target.push("\n")
+    line.len() <= remaining
+}
+
+// Independent UTF-8 byte budgets guarantee <300 tokens even for adversarial
+// debug strings. Reserve room for both a late fatal error and the counters.
+pub fn apex_log_slice(body: str) -> ApexLogs {
+    let exceptions = ""
+    let fatal = ""
+    let debug = ""
+    let limits = ""
+    let dml: u64 = 0
+    let soql: u64 = 0
+    let truncated = false
+    // Do not materialize all lines of a multi-megabyte log at once.
+    loop (start: u64 = 0) {
+        if start >= body.len() { break }
+        let end = body.find_from("\n", start) ?? body.len()
+        let line = body[start..end].trim_end()
+        let parts = std.text.splitn(line, "|", 3)
+        if parts.len() >= 2 {
+            let event = parts[1]
+            if event == "DML_BEGIN" { dml += 1 }
+            if event == "SOQL_EXECUTE_BEGIN" { soql += 1 }
+            if parts.len() == 3 {
+                if event == "EXCEPTION_THROWN" {
+                    if !tooling_append(mut exceptions, "$event|${parts[2]}", 64) { truncated = true }
+                }
+                if event == "FATAL_ERROR" {
+                    if !tooling_append(mut fatal, "$event|${parts[2]}", 48) { truncated = true }
+                }
+                if event == "USER_DEBUG" {
+                    if !tooling_append(mut debug, "USER_DEBUG|${parts[2]}", 56) { truncated = true }
+                }
+                if event == "LIMIT_USAGE_FOR_NS" {
+                    // Repeated reports are cumulative. Retain the final block.
+                    limits = ""
+                    if !tooling_append(mut limits, "$event|${parts[2]}", 42) { truncated = true }
+                }
+            }
+        } else if tooling_governor(line.trim()) {
+            if !tooling_append(mut limits, line.trim(), 80) { truncated = true }
+        }
+        continue(end + 1)
+    }
+    ApexLogs { slice: "$fatal$exceptions$debug${limits}DML=$dml SOQL=$soql", truncated }
+}

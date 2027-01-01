@@ -1,0 +1,114 @@
+namespace wug_vault
+
+/// Run before command parsing (including help/error paths). Never echo argv.
+pub fn reject_secret_args(args: [str]) fails { VaultError } {
+    for arg in args {
+        if contains_secret(arg) { fail .SecretInArgv }
+    }
+}
+
+priv fn contains_secret(arg: str) -> bool {
+    let lower = arg.ascii_lower_str()
+    let secret = secret_argument(lower)
+    lower.zeroize()
+    secret
+}
+
+priv fn check_process_args() needs { std.sys.Env } fails { VaultError } {
+    loop (i: u64 = 0) {
+        let .Some(arg) = std.sys.Env.arg(i) else { break }
+        let secret = contains_secret(arg)
+        arg.zeroize()
+        if secret { fail .SecretInArgv }
+        continue(i + 1)
+    }
+}
+
+priv fn secret_argument(arg: str) -> bool {
+    if arg.contains("force://") || arg.contains("bearer ") || arg.contains("access_token=")
+        || arg.contains("refresh_token=") || (arg.contains("00d") && arg.contains("!")) {
+        return true
+    }
+    for flag in ["--token", "--access-token", "--refresh-token", "--auth-url",
+        "--sfdx-url", "--sfdx-auth-url", "--client-secret", "--password", "--authorization",
+        "--access_token", "--refresh_token", "--session-id", "--accesstoken", "--refreshtoken"] {
+        if arg == flag || arg.starts_with("$flag=") { return true }
+    }
+    arg.starts_with("--token-stdin=")
+}
+
+// Allow one LF or CRLF terminator. Reserve space for an overflow probe so
+// reads never need to reallocate and abandon an unwiped intermediate buffer.
+priv const INPUT_CAP: u64 = MAX_TOKEN + 3
+
+priv fn take_token(move buf: std.bytes.Bytes) -> std.Redacted<str> fails { VaultError } {
+    let end = buf.len()
+    if end > 0 && buf.byte(end - 1) == 10 {
+        end -= 1
+        if end > 0 && buf.byte(end - 1) == 13 { end -= 1 }
+    }
+    let raw = buf.to_str_range(0, end) ?? ""
+    buf.zeroize()
+    if raw.len() == 0 || raw.len() > MAX_TOKEN {
+        raw.zeroize()
+        fail .InvalidInput
+    }
+    std.Redacted.new(move raw)
+}
+
+priv fn stdin_token() -> std.Redacted<str> needs { std.sys.Stdio } fails { VaultError } {
+    let buf = std.bytes.Bytes.with_capacity(INPUT_CAP)
+    loop {
+        let remaining = INPUT_CAP - buf.len()
+        if remaining == 0 { break }
+        let n = std.sys.Stdio.read_in_max(mut buf, remaining) catch {
+            _ => { buf.zeroize(); fail .InvalidInput }
+        }
+        if n == 0 { break }
+    }
+    take_token(move buf)?
+}
+
+priv fn private_regular(kind: std.sys.FileKind, mode: u16) -> bool {
+    // 0600 exactly, no special bits. Unknown permissions (e.g. 0) fail closed.
+    kind is .File && (mode & 0o7777) == 0o600
+}
+
+priv fn file_token(path: str) -> std.Redacted<str> needs { std.sys.Fs } fails { VaultError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail .UnsafeFile }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail .UnsafeFile }
+    if !private_regular(st.kind, st.mode) { fail .UnsafeFile }
+    if st.len == 0 || st.len >= INPUT_CAP { fail .InvalidInput }
+    let buf = std.bytes.Bytes.with_capacity(INPUT_CAP)
+    loop {
+        let remaining = INPUT_CAP - buf.len()
+        if remaining == 0 { break }
+        let n = std.sys.Fs.read_some_max(fd, mut buf, remaining) catch {
+            _ => { buf.zeroize(); fail .InvalidInput }
+        }
+        if n == 0 { break }
+    }
+    take_token(move buf)?
+}
+
+/// Explicit CI inputs bypass all caching and never fall through on error.
+/// An org prefix is a hint only; identity must still be confirmed by the server.
+pub fn explicit_session(token_stdin: bool) -> Option<Session>
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { VaultError }
+{
+    check_process_args()?
+    let path = std.sys.Env.var("BSF_ACCESS_TOKEN_FILE")
+    if !token_stdin && path is .None { return .None }
+    let origin = std.sys.Env.var("BSF_INSTANCE_URL") ?? ""
+    if !valid_origin(origin) { fail .InvalidInput }
+    let version = std.sys.Env.var("BSF_API_VERSION") ?? "63.0"
+    let org_id = std.sys.Env.var("BSF_ORG_ID") ?? ""
+    let token = if token_stdin { stdin_token()? } else { file_token(path ?? "")? }
+    let value = token.expose()
+    if org_id == "" && value.starts_with("00D") && value.is_ascii() && value.contains("!") {
+        let pos = value.find("!") ?? 0
+        if pos == 15 || pos == 18 { org_id = value[0..pos].clone() }
+    }
+    .Some(session(.{ org_id, instance_url: origin, api_version: version }, move token)?)
+}
