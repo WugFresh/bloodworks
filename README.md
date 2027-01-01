@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bloodforce-hero-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/bloodforce-hero-light.svg">
-  <img alt="Bloodforce (bsf)" src="assets/bloodforce-hero-dark.svg" width="760">
+  <img alt="Bloodforce (bsf) by WugFresh · a bloodworks initiative" src="assets/bloodforce-hero-dark.svg" width="760">
 </picture>
 
 <br>
@@ -14,6 +14,8 @@
 [![Dependencies 0 npm packages](https://img.shields.io/badge/dependencies-0%20npm%20packages-1E293B?style=flat-square)](#head-to-head-vs-sf-cli)
 
 **A single ~10 MB native Salesforce CLI and built-in MCP server — built from scratch in Blood for AI coding agents and fast-moving humans.**
+<br>
+<sub>**by [WugFresh](https://github.com/WugFresh) · a `bloodworks` initiative**</sub>
 
 [60-Second Install](#60-second-install--quickstart) · [Benchmarks](#head-to-head-vs-sf-cli) · [Reads, Writes & Safety](#reads-writes--org-safety-tiers) · [MCP & Agent Setup](#plug-into-cursor-claude-code--any-mcp-agent) · [Capabilities](#what-makes-bsf-built-for-agents) · [Build From Source](#the-bloodworks-suite--building-from-source)
 
@@ -284,7 +286,7 @@ Drop this block into your Salesforce repository's `AGENTS.md` (or `CLAUDE.md`):
 
 ## The `bloodworks` Suite & Building From Source
 
-`bloodworks` is a T-shaped native monorepo built with [Blood `0.0.30`](https://github.com/anomalyco/blood/releases/tag/v0.0.30). Standalone executables live in `apps/*` and share acyclic foundation packages in `pkg/*` (`wug_cli`, `wug_vault`, `sfdc_core`, `sfdc_api`, `sfdc_project`), never depending on sibling apps.
+**Bloodforce (`bsf`)** — *by [WugFresh](https://github.com/WugFresh) · a `bloodworks` initiative* — is the first standalone tool in `bloodworks`, a T-shaped native monorepo built with [Blood `0.0.30`](https://github.com/anomalyco/blood/releases/tag/v0.0.30). Standalone executables live in `apps/*` and share acyclic foundation packages in `pkg/*` (`wug_cli`, `wug_vault`, `sfdc_core`, `sfdc_api`, `sfdc_project`), never depending on sibling apps.
 
 | Path | Responsibility |
 | --- | --- |
@@ -319,4 +321,4 @@ Both scripts verify the Blood `0.0.30` compiler archive against pinned SHA-256 d
 
 - **Zero telemetry & strict origin policy:** `bsf` sends zero analytics or telemetry anywhere. Native transport uses TLS 1.3 via `crypto.awslc` and `tls.awslc` (or set `BSF_TRANSPORT=curl` for TLS 1.2 / corporate HTTPS proxies). Both paths enforce Salesforce HTTPS origins, reject redirects, and keep credentials out of `argv` and SQLite. See [`SECURITY.md`](SECURITY.md) for security architecture and private vulnerability disclosure.
 - **License:** Licensed under the [Apache License, Version 2.0](LICENSE). See [`NOTICE`](NOTICE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for third-party attributions.
-- **Trademark Notice:** Bloodforce (`bsf`) and `bloodworks` are independent open-source projects by Wug Fresh and are not affiliated with, endorsed by, or sponsored by Salesforce, Inc. Salesforce and related product names are trademarks of Salesforce, Inc., used nominatively to describe interoperability (Apache License 2.0, Section 6).
+- **Trademark Notice:** Bloodforce (`bsf`) — by WugFresh · a `bloodworks` initiative — is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Salesforce, Inc. Salesforce and related product names are trademarks of Salesforce, Inc., used nominatively to describe interoperability (Apache License 2.0, Section 6).
