@@ -3,6 +3,23 @@ namespace wug_cli
 @derive(Copy, Eq, std.Json)
 pub enum EffectClass { Read, CheckOnly, MutateData, MutateCodeOrExec }
 
+pub fn EffectClass.is_read_only(effect: EffectClass) -> bool {
+    effect == .Read
+}
+
+pub fn EffectClass.is_destructive(effect: EffectClass) -> bool {
+    effect is .MutateData | .MutateCodeOrExec
+}
+
+pub fn EffectClass.label(effect: EffectClass) -> str {
+    match effect {
+        .Read => "read",
+        .CheckOnly => "check-only",
+        .MutateData => "mutate-data",
+        .MutateCodeOrExec => "mutate-code-or-exec",
+    }
+}
+
 @derive(Copy, Eq)
 pub enum JsonHelpStyle {
     Pretty,
@@ -23,12 +40,38 @@ pub enum Format {
     JsonAscii,
     JsonlAscii,
     JsonlBoundedAscii,
-    HelpText { index: u8, ascii: bool },
-    HelpJson { index: u8, style: JsonHelpStyle },
+    JsonlLimited { limit: u64, ascii: bool },
+    Csv { bounded: bool, limit: Option<u64>, ascii: bool, safe: bool },
+    Tsv { bounded: bool, limit: Option<u64>, ascii: bool, safe: bool },
+    HelpText { index: u64, ascii: bool },
+    HelpJson { index: u64, style: JsonHelpStyle },
+}
+
+pub fn Format.is_jsonl(format: Format) -> bool {
+    format is .Jsonl | .JsonlBounded | .JsonlAscii | .JsonlBoundedAscii | .JsonlLimited { .. }
+}
+
+pub fn Format.is_delimited(format: Format) -> bool {
+    format is .Csv { .. } | .Tsv { .. }
+}
+
+pub fn Format.is_ascii(format: Format) -> bool {
+    match format {
+        .AutoAscii | .CompactAscii | .JsonAscii | .JsonlAscii | .JsonlBoundedAscii => true,
+        .JsonlLimited { ascii, .. } | .Csv { ascii, .. } | .Tsv { ascii, .. } | .HelpText { ascii, .. } => ascii,
+        .HelpJson { style, .. } => style == .PrettyAscii || style == .CompactAscii,
+        _ => false,
+    }
 }
 
 priv fn output_flags() -> Vec<(str, Format)> {
-    [("--compact", .Compact), ("--json", .Json), ("--jsonl", .Jsonl)]
+    [
+        ("--compact", .Compact),
+        ("--json", .Json),
+        ("--jsonl", .Jsonl),
+        ("--csv", .Csv { bounded: false, limit: .None, ascii: false, safe: false }),
+        ("--tsv", .Tsv { bounded: false, limit: .None, ascii: false, safe: false }),
+    ]
 }
 
 @derive(std.Json)
@@ -84,6 +127,7 @@ pub fn catalog() -> Vec<CommandSpec> {
     for spec in mut commands {
         for flag in formats { spec.switches.push(flag.0.clone()) }
         spec.switches.push("--ascii")
+        spec.switches.push("--csv-safe")
         spec.switches.push("--allow-truncated")
         if spec.tool.is_some() {
             spec.options.push("--target-org")

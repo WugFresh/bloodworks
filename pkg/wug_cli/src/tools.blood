@@ -1,6 +1,6 @@
 namespace wug_cli
 
-@derive(Copy, std.Json)
+@derive(Copy, Eq, std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Annotations {
     read_only_hint: bool,
@@ -22,12 +22,13 @@ priv struct Group {
     names: Vec<str> = [],
     read_only: bool = true,
     destructive: bool = false,
+    has_read: bool = false,
+    accepts_input: bool = false,
 }
 
-/// Combine effects conservatively. Discovery annotations are not authorization.
-pub fn tools() -> Vec<Tool> fails { std.json.Bad } {
+priv fn collect_groups(specs: [CommandSpec]) -> Vec<Group> {
     let groups = Vec.new<Group>()
-    for spec in catalog() {
+    for spec in specs {
         let .Some(name) = spec.tool else { continue }
         let index = groups.len()
         for i in 0..groups.len() {
@@ -38,15 +39,26 @@ pub fn tools() -> Vec<Tool> fails { std.json.Bad } {
         }
         if index == groups.len() { groups.push(.{ name: name.clone() }) }
         groups[index].names.push(spec.name.clone())
-        if spec.effect != .Read { groups[index].read_only = false }
-        if spec.effect is .MutateData | .MutateCodeOrExec { groups[index].destructive = true }
+        if spec.effect.is_read_only() {
+            groups[index].has_read = true
+        } else {
+            groups[index].read_only = false
+        }
+        if spec.effect.is_destructive() { groups[index].destructive = true }
+        if spec.switches.contains("--stdin") { groups[index].accepts_input = true }
     }
+    groups
+}
+
+/// Build MCP tool definitions from any `CommandSpec` catalog, deriving conservative annotations.
+pub fn tools_from(specs: [CommandSpec]) -> Vec<Tool> fails { std.json.Bad } {
+    let groups = collect_groups(specs)
     let result = Vec.new<Tool>()
     for group in move groups {
         let input = r#"{"type":"object","properties":{"command":{"enum":"#
         input.push(std.json.encode(group.names))
         input.push(r#"},"args":{"type":"array","items":{"type":"string"}}"#)
-        if group.name == "bsf_data" || group.name == "bsf_apex" || group.name == "bsf_query" {
+        if group.accepts_input || group.name == "bsf_data" || group.name == "bsf_apex" || group.name == "bsf_query" {
             input.push(r#","input":{"type":"string"}"#)
         }
         input.push(r#"},"required":["command"],"additionalProperties":false}"#)
@@ -55,8 +67,65 @@ pub fn tools() -> Vec<Tool> fails { std.json.Bad } {
             name: group.name,
             input_schema: std.json.Value.parse(input)?,
             output_schema: std.json.Value.parse(output)?,
-            annotations: .{ read_only_hint: group.read_only, destructive_hint: group.destructive, idempotent_hint: group.read_only },
+            annotations: .{
+                read_only_hint: group.read_only,
+                destructive_hint: group.destructive,
+                idempotent_hint: group.read_only,
+            },
         })
     }
     result
+}
+
+/// Combine effects conservatively across the default `catalog()`. Discovery annotations are not authorization.
+pub fn tools() -> Vec<Tool> fails { std.json.Bad } {
+    tools_from(catalog())?
+}
+
+/// True iff zero `EffectClass.Read` commands reside inside any `destructiveHint: true` MCP tool group.
+pub fn validate_effect_pure(specs: [CommandSpec]) -> bool {
+    for group in collect_groups(specs) {
+        if group.destructive && group.has_read { return false }
+        if !group.read_only && group.has_read { return false }
+    }
+    true
+}
+
+/// Partition `specs` into effect-pure MCP tool groups so zero `EffectClass.Read` commands sit inside
+/// destructive tools (`org limits`/`apex logs`/`apex log` -> `bsf_ctx`, `data get` -> `bsf_query`).
+pub fn partition_effect_pure(specs: [CommandSpec]) -> Vec<CommandSpec> {
+    let destructive_tools = Set.new<str>()
+    let non_read_tools = Set.new<str>()
+    for group in collect_groups(specs) {
+        if group.destructive { destructive_tools.insert(group.name.clone()) }
+        if !group.read_only { non_read_tools.insert(group.name.clone()) }
+    }
+    let out = Vec.new<CommandSpec>()
+    for item in specs {
+        let spec = item.clone()
+        if spec.name == "help" && spec.tool.is_none() {
+            spec.tool = .Some("bsf_ctx")
+        }
+        if spec.tool is .Some(assigned) {
+            if assigned == "bsf_limits" && spec.effect.is_read_only() {
+                spec.tool = .Some("bsf_ctx")
+            } else if spec.effect.is_read_only() && (destructive_tools.contains(assigned) || non_read_tools.contains(assigned)) {
+                if spec.name.starts_with("apex log") || spec.name.starts_with("org ") {
+                    spec.tool = .Some("bsf_ctx")
+                } else {
+                    spec.tool = .Some("bsf_query")
+                }
+            } else if !spec.effect.is_read_only() && !destructive_tools.contains(assigned) && !non_read_tools.contains(assigned) {
+                spec.tool = if spec.effect == .MutateCodeOrExec { .Some("bsf_apex") } else if spec.effect == .CheckOnly { .Some("bsf_code") } else { .Some("bsf_data") }
+            }
+        }
+        out.push(move spec)
+    }
+    out
+}
+
+/// Build MCP tools only when `specs` satisfies strict read vs write effect purity; otherwise `.None`.
+pub fn effect_pure_tools(specs: [CommandSpec]) -> Option<Vec<Tool>> fails { std.json.Bad } {
+    if !validate_effect_pure(specs) { return .None }
+    .Some(tools_from(specs)?)
 }

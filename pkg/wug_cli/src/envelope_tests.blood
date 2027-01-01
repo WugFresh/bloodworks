@@ -43,13 +43,13 @@ test "explicit machine modes win on tty and auto prints a human table with outer
     }
 }
 
-test "unbounded jsonl surfaces completeness errors on outer or child truncation unless bounded" {
+test "unbounded jsonl and clamped --limit surface E_JSONL_TRUNCATED while honest --limit or --allow-truncated succeed" {
     provide { std.sys.Stdio.Capture } {
         let grid_data = std.json.Value.parse(r#"{"cols":["Id"],"rows":[["001"]]}"#)?
         let outer_trunc = success(
             .Some(.{ id: "00D000000000001AAA", tier: "sandbox", read_only: true }),
             grid_data.clone(),
-            .{ rows: 1, truncated: true, next_cursor: .Some("cur-2") }
+            .{ rows: 1, total: .Some(500), truncated: true, next_cursor: .Some("cur-2") }
         )
         let .Some(strict_call) = parse(["q", "SELECT Id FROM Account", "--jsonl"]) else { assert false; return }
         assert outer_trunc.emit(strict_call.format())? == 8
@@ -61,16 +61,29 @@ test "unbounded jsonl surfaces completeness errors on outer or child truncation 
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         std.sys.Stdio.Capture.clear_stdout()
 
-        let sub_trunc = success(.None, move grid_data, .{ rows: 1, truncated_subqueries: true })
+        let sub_trunc = success(.None, grid_data.clone(), .{ rows: 1, truncated_subqueries: true })
         assert sub_trunc.emit(strict_call.format())? == 8
         let sub_doc = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
         assert sub_doc.get("error")?.get("code")? == .Str("E_JSONL_TRUNCATED")
         assert sub_doc.get("meta")?.get("truncatedSubqueries")? == .Bool(true)
         std.sys.Stdio.Capture.clear_stdout()
 
+        // Honest `--limit 1` where `meta.rows == 1 >= 1` and `!truncated_subqueries` succeeds!
         let .Some(limited_call) = parse(["q", "SELECT Id FROM Account", "--limit", "1", "--jsonl"]) else { assert false; return }
         assert outer_trunc.emit(limited_call.format())? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "{\"Id\":\"001\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Clamped `--limit 500` where `lens.limits.max_rows` cut `meta.rows` to `1 < 500` MUST NOT silently bypass E_JSONL_TRUNCATED!
+        let .Some(clamped_call) = parse(["q", "SELECT Id FROM Account", "--limit", "500", "--jsonl"]) else { assert false; return }
+        assert outer_trunc.emit(clamped_call.format())? == 8
+        let clamped_doc = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert clamped_doc.get("error")?.get("code")? == .Str("E_JSONL_TRUNCATED")
+        assert clamped_doc.get("error")?.get("message")?.encode().contains("--limit 500")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Child subquery truncation still fails under `--limit 1` unless `--allow-truncated` is passed.
+        assert sub_trunc.emit(limited_call.format())? == 8
         std.sys.Stdio.Capture.clear_stdout()
 
         let .Some(allowed_call) = parse(["q", "SELECT Id FROM Account", "--allow-truncated", "--jsonl"]) else { assert false; return }
@@ -125,7 +138,11 @@ test "jsonl streams plain records, preserves malformed grids and emits failures 
         assert success(.None, move list, .{}).emit(.Jsonl)? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "{\"a\":1}\n{\"b\":true}\n"
         std.sys.Stdio.Capture.clear_stdout()
-        for raw in [r#"{"cols":["A","A"],"rows":[[1,2]]}"#, r#"{"cols":["A"],"rows":[[1,2]]}"#] {
+        for raw in [
+            r#"{"cols":["A","A"],"rows":[[1,2]]}"#,
+            r#"{"cols":["A"],"rows":[[1,2]]}"#,
+            r#"{"cols":[],"rows":[[]]}"#
+        ] {
             assert success(.None, std.json.Value.parse(raw)?, .{}).emit(.Jsonl)? == 0
             assert std.sys.Stdio.Capture.stdout_text()? == "$raw\n"
             std.sys.Stdio.Capture.clear_stdout()

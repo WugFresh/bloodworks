@@ -8,6 +8,8 @@ pub struct Invocation {
     input: Option<str> = .None,
     priv output: Format = .Auto,
     priv help_name: Option<str> = .None,
+    priv has_limit: bool = false,
+    priv limit_rows: Option<u64> = .None,
 }
 
 pub fn Invocation.format(call: Invocation) -> Format {
@@ -18,8 +20,50 @@ pub fn Invocation.ascii(call: Invocation) -> bool {
     call.switches.contains("--ascii")
 }
 
+pub fn Invocation.csv_safe(call: Invocation) -> bool {
+    call.switches.contains("--csv-safe")
+}
+
 pub fn Invocation.help_topic(call: Invocation) -> Option<str> {
     call.help_name.clone()
+}
+
+pub fn Invocation.has_explicit_limit(call: Invocation) -> bool {
+    call.has_limit
+}
+
+pub fn Invocation.requested_limit(call: Invocation) -> Option<u64> {
+    call.limit_rows
+}
+
+/// True when an explicit `--limit` is invalid/zero or exceeds `max_rows` (e.g. `lens.limits.max_rows`).
+pub fn Invocation.limit_clamped(call: Invocation, max_rows: u64) -> bool {
+    if !call.has_limit { return false }
+    let .Some(requested) = call.limit_rows else { return true }
+    requested > max_rows
+}
+
+/// Resolve the stream format against a configured `max_rows` cap so a clamped `--limit N`
+/// never silently bypasses `E_JSONL_TRUNCATED`.
+pub fn Invocation.effective_format(call: Invocation, max_rows: u64) -> Format {
+    if !call.limit_clamped(max_rows) { return call.output }
+    match call.output {
+        .JsonlLimited { ascii, .. } => if ascii { .JsonlAscii } else { .Jsonl },
+        .Csv { bounded, ascii, safe, .. } if !bounded => .Csv { bounded: false, limit: .None, ascii, safe },
+        .Tsv { bounded, ascii, safe, .. } if !bounded => .Tsv { bounded: false, limit: .None, ascii, safe },
+        _ => call.output,
+    }
+}
+
+priv fn parse_positive_limit(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return .None }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    let .Some(n) = parsed else { return .None }
+    if n == 0 { return .None }
+    .Some(n)
 }
 
 priv fn cli_short_alias(flag: str) -> str {
@@ -29,7 +73,10 @@ priv fn cli_short_alias(flag: str) -> str {
 }
 
 priv fn is_leading_switch(flag: str) -> bool {
-    for known in ["--compact", "--json", "--jsonl", "--ascii", "--allow-truncated", "--token-stdin", "--refresh"] {
+    for known in [
+        "--compact", "--json", "--jsonl", "--csv", "--tsv",
+        "--ascii", "--csv-safe", "--allow-truncated", "--token-stdin", "--refresh"
+    ] {
         if flag == known { return true }
     }
     false
@@ -42,7 +89,9 @@ priv fn is_leading_option(flag: str) -> bool {
 @derive(Copy, Eq)
 priv struct FormatModifiers {
     ascii: bool,
-    bounded_jsonl: bool,
+    allow_truncated: bool,
+    limit_rows: Option<u64>,
+    csv_safe: bool,
 }
 
 priv fn finalize_format(base: Format, mods: FormatModifiers) -> Format {
@@ -51,11 +100,25 @@ priv fn finalize_format(base: Format, mods: FormatModifiers) -> Format {
         .Compact => if mods.ascii { .CompactAscii } else { .Compact },
         .Json => if mods.ascii { .JsonAscii } else { .Json },
         .Jsonl => {
-            if mods.bounded_jsonl {
+            if mods.allow_truncated {
                 if mods.ascii { .JsonlBoundedAscii } else { .JsonlBounded }
+            } else if mods.limit_rows is .Some(n) {
+                .JsonlLimited { limit: n, ascii: mods.ascii }
             } else {
                 if mods.ascii { .JsonlAscii } else { .Jsonl }
             }
+        },
+        .Csv { .. } => .Csv {
+            bounded: mods.allow_truncated,
+            limit: if mods.allow_truncated { .None } else { mods.limit_rows },
+            ascii: mods.ascii,
+            safe: mods.csv_safe,
+        },
+        .Tsv { .. } => .Tsv {
+            bounded: mods.allow_truncated,
+            limit: if mods.allow_truncated { .None } else { mods.limit_rows },
+            ascii: mods.ascii,
+            safe: mods.csv_safe,
         },
         _ => base,
     }
@@ -83,9 +146,19 @@ priv fn validate_invocation_arity(move call: Invocation) -> Option<Invocation> {
         && !(call.spec.optional_operand.is_some() && call.operands.len() == required + 1)) {
         return .None
     }
-    let ascii = call.switches.contains("--ascii")
-    let bounded = call.options.contains("--limit") || call.switches.contains("--allow-truncated")
-    call.output = finalize_format(call.output, .{ ascii, bounded_jsonl: bounded })
+    call.has_limit = call.options.contains("--limit")
+    call.limit_rows = if call.options.lookup("--limit") is .Some(raw) {
+        parse_positive_limit(raw)
+    } else {
+        .None
+    }
+    let mods = FormatModifiers {
+        ascii: call.switches.contains("--ascii"),
+        allow_truncated: call.switches.contains("--allow-truncated"),
+        limit_rows: call.limit_rows,
+        csv_safe: call.switches.contains("--csv-safe"),
+    }
+    call.output = finalize_format(call.output, mods)
     .Some(call)
 }
 
@@ -193,8 +266,7 @@ priv fn route_cli(move spec: CommandSpec, pre_args: [str], post_args: [str]) -> 
     validate_invocation_arity(move call)
 }
 
-priv fn make_subcommand_help(index: u8, topic: str, base_fmt: Format, ascii: bool) -> Invocation {
-    let specs = catalog()
+priv fn make_subcommand_help(specs: [CommandSpec], index: u64, topic: str, base_fmt: Format, ascii: bool) -> Invocation {
     let fmt = match base_fmt {
         .Json => Format.HelpJson { index, style: if ascii { .PrettyAscii } else { .Pretty } },
         .Compact | .Jsonl => Format.HelpJson { index, style: if ascii { .CompactAscii } else { .Compact } },
@@ -202,8 +274,10 @@ priv fn make_subcommand_help(index: u8, topic: str, base_fmt: Format, ascii: boo
     }
     let switches = Vec.new<str>()
     if ascii { switches.push("--ascii") }
+    let fallback = CommandSpec { name: "help", effect: .Read }
+    let help_spec = if !specs.is_empty() { specs[0].clone() } else { fallback }
     Invocation {
-        spec: specs[0].clone(),
+        spec: help_spec,
         switches,
         output: fmt,
         help_name: .Some(topic.clone()),
@@ -283,22 +357,36 @@ priv fn has_help_flag(args: [str]) -> bool {
     false
 }
 
-priv fn match_command_at(specs: [CommandSpec], args: [str]) -> Option<u64> {
+/// Select the longest matching command prefix in `specs` so a shorter prefix
+/// (e.g. `report`) never shadows a multi-token subcommand (`report run`) regardless of catalog order.
+pub fn match_longest_command(specs: [CommandSpec], args: [str]) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_len = 0u64
     for idx in 0..specs.len() {
         let parts = specs[idx].name.split(" ")
-        if parts.len() > args.len() { continue }
-        let ok = true
-        for j in 0..parts.len() {
-            if parts[j] != args[j] { ok = false }
+        let n = parts.len()
+        if n == 0 || n > args.len() || n <= best_len { continue }
+        let ok = for j in 0..n {
+            if parts[j] != args[j] { break false }
+        } else {
+            true
         }
-        if ok { return .Some(idx) }
+        if ok {
+            best_idx = .Some(idx)
+            best_len = n
+        }
     }
-    .None
+    best_idx
+}
+
+priv fn match_command_at(specs: [CommandSpec], args: [str]) -> Option<u64> {
+    match_longest_command(specs, args)
 }
 
 priv fn parse_explicit_help_subcommand(
     specs: [CommandSpec], pre_args: [str], tail: [str], saw_leading_help: bool
 ) -> Option<Invocation> {
+    if specs.is_empty() { return .None }
     let words = Vec.new<str>()
     let flags = Vec.new<str>()
     let saw_tail_help = false
@@ -317,7 +405,7 @@ priv fn parse_explicit_help_subcommand(
     if words.is_empty() {
         if saw_leading_help || saw_tail_help {
             let (base, ascii) = parse_help_flags_and_target(specs[0], pre_args, flags)?
-            return .Some(make_subcommand_help(0, "help", base, ascii))
+            return .Some(make_subcommand_help(specs, 0, "help", base, ascii))
         }
         return route_cli(specs[0].clone(), pre_args, flags)
     }
@@ -329,14 +417,12 @@ priv fn parse_explicit_help_subcommand(
     }
     let .Some(cmd_idx) = found else { return .None }
     let (base, ascii) = parse_help_flags_and_target(specs[0], pre_args, flags)?
-    .Some(make_subcommand_help(cmd_idx.to_u8(), topic, base, ascii))
+    .Some(make_subcommand_help(specs, cmd_idx, topic, base, ascii))
 }
 
-/// Syntactic CLI routing. Rejects secrets in argv up front; supports leading global flags,
-/// `-o`/`-f` short aliases, `--opt=value` splitting, `--` operand separator, `--ascii`,
-/// and offline `bsf <cmd> --help` / `-h` / `bsf help <cmd> [--json]`.
-pub fn parse(args: [str]) -> Option<Invocation> {
-    if args.is_empty() { return .None }
+/// Syntactic CLI routing against an explicit `CommandSpec` catalog.
+pub fn parse_with(specs: [CommandSpec], args: [str]) -> Option<Invocation> {
+    if args.is_empty() || specs.is_empty() { return .None }
     if (try wug_vault.reject_secret_args(args)).is_err() { return .None }
     let pre_args = Vec.new<str>()
     let saw_help = false
@@ -370,7 +456,6 @@ pub fn parse(args: [str]) -> Option<Invocation> {
         }
         return .None
     }
-    let specs = catalog()
     if pos == args.len() {
         if !saw_help { return .None }
         return route_cli(specs[0].clone(), pre_args, [])
@@ -383,26 +468,42 @@ pub fn parse(args: [str]) -> Option<Invocation> {
     let rest = args[pos + word_count .. args.len()]
     if saw_help || has_help_flag(rest) {
         let (base, ascii) = parse_help_flags_and_target(specs[idx], pre_args, rest)?
-        return .Some(make_subcommand_help(idx.to_u8(), specs[idx].name.clone(), base, ascii))
+        return .Some(make_subcommand_help(specs, idx, specs[idx].name.clone(), base, ascii))
     }
     route_cli(specs[idx].clone(), pre_args, rest)
+}
+
+/// Syntactic CLI routing against the default `catalog()`.
+pub fn parse(args: [str]) -> Option<Invocation> {
+    parse_with(catalog(), args)
+}
+
+/// Strict MCP tool routing against an explicit `CommandSpec` catalog.
+/// Rejects host file/target/stdio flags (`--file`, `--out`, `--config`, `--target-org`, `--stdin`).
+pub fn parse_tool_with(specs: [CommandSpec], tool: str, command: str, args: [str]) -> Option<Invocation> {
+    for arg in args {
+        if arg == "--token-stdin" || arg == "--stdin" || arg == "--config"
+            || arg == "--target-org" || arg == "--file" || arg == "--out"
+            || arg == "-o" || arg == "-f"
+            || arg == "-h" || arg == "--help" || arg == "--"
+            || arg.starts_with("--config=") || arg.starts_with("--target-org=")
+            || arg.starts_with("--file=") || arg.starts_with("--out=")
+            || arg.starts_with("-o=") || arg.starts_with("-f=") {
+            return .None
+        }
+    }
+    for spec in specs {
+        if spec.name == command {
+            let .Some(name) = spec.tool else { return .None }
+            if name != tool { return .None }
+            return route_strict(spec.clone(), args)
+        }
+    }
+    .None
 }
 
 /// A tool may only dispatch operations assigned to it. The effect comes
 /// from the catalog even if the client ignores the advertised JSON schema.
 pub fn parse_tool(tool: str, command: str, args: [str]) -> Option<Invocation> {
-    // Stdio belongs to framing. The host owns target, files and policy.
-    for arg in args {
-        if arg == "--token-stdin" || arg == "--stdin" || arg == "--config"
-            || arg == "--target-org" || arg == "--file" || arg == "-o" || arg == "-f"
-            || arg == "-h" || arg == "--help" || arg == "--"
-            || arg.starts_with("--config=") || arg.starts_with("--target-org=")
-            || arg.starts_with("--file=") || arg.starts_with("-o=") || arg.starts_with("-f=") {
-            return .None
-        }
-    }
-    let .Some(spec) = lookup(command) else { return .None }
-    let .Some(name) = spec.tool else { return .None }
-    if name != tool { return .None }
-    route_strict(move spec, args)
+    parse_tool_with(catalog(), tool, command, args)
 }

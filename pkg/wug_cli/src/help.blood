@@ -124,13 +124,15 @@ priv fn command_summary(name: str) -> (str, str) {
     }
 }
 
-priv fn effect_label(effect: EffectClass) -> str {
-    match effect {
-        .Read => "read",
-        .CheckOnly => "check-only",
-        .MutateData => "mutate-data",
-        .MutateCodeOrExec => "mutate-code-or-exec",
+priv fn is_universal_flag(flag: str) -> bool {
+    for common in [
+        "--compact", "--json", "--jsonl", "--csv", "--tsv",
+        "--ascii", "--csv-safe", "--allow-truncated",
+        "--target-org", "--config", "--token-stdin", "--refresh"
+    ] {
+        if flag == common { return true }
     }
+    false
 }
 
 priv fn build_usage(spec: CommandSpec) -> str {
@@ -140,6 +142,60 @@ priv fn build_usage(spec: CommandSpec) -> str {
     if spec.variadic { u.push("...") }
     u.push(" [options]")
     u
+}
+
+/// Render a concise 1-line command usage synopsis (including operands and command-specific
+/// options/switches) suitable for attaching to MCP `USAGE` diagnostics and CLI hints.
+pub fn spec_usage(spec: CommandSpec) -> str {
+    let u = "bsf ${spec.name}"
+    for op in spec.operands { u.push(" <$op>") }
+    if spec.optional_operand is .Some(opt) { u.push(" [$opt]") }
+    if spec.variadic { u.push("...") }
+    let has_specific = false
+    for opt in spec.options {
+        if !is_universal_flag(opt) {
+            u.push(" [$opt <value>]")
+            has_specific = true
+        }
+    }
+    for sw in spec.switches {
+        if !is_universal_flag(sw) {
+            u.push(" [$sw]")
+            has_specific = true
+        }
+    }
+    if !has_specific { u.push(" [options]") }
+    u
+}
+
+/// Look up `name` in `specs` (defaulting to `catalog()` when empty) and return a 1-line usage synopsis.
+pub fn command_usage(name: str, specs: [CommandSpec] = []) -> Option<str> {
+    if specs.is_empty() {
+        for spec in catalog() {
+            if spec.name == name { return .Some(spec_usage(spec)) }
+        }
+        return .None
+    }
+    for spec in specs {
+        if spec.name == name { return .Some(spec_usage(spec)) }
+    }
+    .None
+}
+
+/// Render a 1-line synopsis of valid `command` values for an MCP `tool` when `command` is missing or unknown.
+pub fn tool_usage(tool: str, specs: [CommandSpec] = []) -> Option<str> {
+    let cmds = Vec.new<str>()
+    if specs.is_empty() {
+        for spec in catalog() {
+            if spec.tool == .Some(tool.clone()) { cmds.push(spec.name.clone()) }
+        }
+    } else {
+        for spec in specs {
+            if spec.tool == .Some(tool.clone()) { cmds.push(spec.name.clone()) }
+        }
+    }
+    if cmds.is_empty() { return .None }
+    .Some("$tool commands: ${std.text.join(cmds, " | ")}")
 }
 
 priv fn build_help_doc(spec: CommandSpec) -> CommandHelpDoc {
@@ -175,7 +231,7 @@ priv fn render_spec_help_text(spec: CommandSpec, ascii: bool) -> str {
     if doc.name == "schema field" {
         out.push("  bsf schema field <object.field> [options]\n")
     }
-    out.push("\nEffect: ${effect_label(doc.effect)}\n")
+    out.push("\nEffect: ${doc.effect.label()}\n")
     if doc.tool is .Some(tool) {
         out.push("MCP tool: $tool\n")
     }
@@ -207,18 +263,16 @@ priv fn render_spec_help_text(spec: CommandSpec, ascii: bool) -> str {
     out
 }
 
-priv fn render_help_by_index(index: u8, ascii: bool) -> str {
+priv fn render_help_by_index(index: u64, ascii: bool) -> str {
     let specs = catalog()
-    let idx = index.to_u64()
-    if idx >= specs.len() { return "" }
-    render_spec_help_text(specs[idx], ascii)
+    if index >= specs.len() { return "" }
+    render_spec_help_text(specs[index], ascii)
 }
 
-priv fn render_help_json_by_index(index: u8, style: JsonHelpStyle) -> str {
+priv fn render_help_json_by_index(index: u64, style: JsonHelpStyle) -> str {
     let specs = catalog()
-    let idx = index.to_u64()
-    if idx >= specs.len() { return "{}\n" }
-    let doc = build_help_doc(specs[idx])
+    if index >= specs.len() { return "{}\n" }
+    let doc = build_help_doc(specs[index])
     let val = std.json.Value.parse(std.json.encode(doc)) ?? .Null
     let resp = success(.None, move val, .{ rows: 1 })
     let ascii = style == .PrettyAscii || style == .CompactAscii
@@ -246,7 +300,7 @@ pub fn command_help_json(name: str) -> Option<str> {
     let specs = catalog()
     for i in 0..specs.len() {
         if specs[i].name == name {
-            let text = render_help_json_by_index(i.to_u8(), .Compact)
+            let text = render_help_json_by_index(i, .Compact)
             return .Some(text[0..text.len() - 1].clone())
         }
     }
