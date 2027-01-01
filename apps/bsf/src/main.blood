@@ -43,13 +43,13 @@ fn usage() -> str {
     USAGE_TEXT
 }
 
-// Uncataloged < 1 ms fast-path: "bsf 0.2.0\n" on pipes/non-TTY; <= 550B 7-bit
+// Uncataloged < 1 ms fast-path: "bsf 0.2.1\n" on pipes/non-TTY; <= 550B 7-bit
 // ASCII Bloodforce crest on interactive TTY (honoring NO_COLOR / TERM=dumb).
 fn banner_text(plain: bool) -> str {
     let red = if plain { "" } else { "\x1b[1;31m" }
     let bold = if plain { "" } else { "\x1b[1m" }
     let reset = if plain { "" } else { "\x1b[0m" }
-    "${red}  /\\${reset}      ${bold}BLOODFORCE${reset}  bsf 0.2.0\n${red} /  \\${reset}     native org cli + mcp\n${red}< () >${reset}    blood 0.0.30 | bsf/1 wire\n${red} \\  /${reset}     compact. deterministic. guarded.\n${red}  \\/${reset}\n"
+    "${red}  /\\${reset}      ${bold}BLOODFORCE${reset}  bsf 0.2.1\n${red} /  \\${reset}     native org cli + mcp\n${red}< () >${reset}    blood 0.0.30 | bsf/1 wire\n${red} \\  /${reset}     compact. deterministic. guarded.\n${red}  \\/${reset}\n"
 }
 
 fn windows_ansi_capable() -> bool needs { std.sys.Env } {
@@ -63,7 +63,7 @@ fn windows_ansi_capable() -> bool needs { std.sys.Env } {
 
 fn blood_banner() -> str needs { std.sys.Env, std.sys.Stdio } {
     if !std.sys.Stdio.is_tty(1) {
-        return "bsf 0.2.0\n"
+        return "bsf 0.2.1\n"
     }
     let no_color = std.sys.Env.var("NO_COLOR").is_some()
         || (std.sys.Env.var("TERM") ?? "") == "dumb"
@@ -82,7 +82,7 @@ pub fn main() -> u8
     }
     if std.sys.Env.arg(1).is_none() && first_arg is .Some(only) {
         if only == "--version" {
-            std.sys.Stdio.write_out("bsf 0.2.0\n")?
+            std.sys.Stdio.write_out("bsf 0.2.1\n")?
             return 0
         }
         if only == "--help" || only == "-h" || only == "help" {

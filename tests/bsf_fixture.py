@@ -89,7 +89,7 @@ def main():
         trace("login")
         respond(dict(instance_url=ORIGIN, access_token="synthetic-only"))
     assert url.netloc == urlsplit(os.getenv("BSF_INSTANCE_URL", ORIGIN)).netloc
-    assert "Sforce-Call-Options: client=bloodforce/0.2.0" in headers
+    assert "Sforce-Call-Options: client=bloodforce/0.2.1" in headers
     if mode == "renew":
         if cfg["header"] == "Authorization: Bearer synthetic-only":
             trace("expired")

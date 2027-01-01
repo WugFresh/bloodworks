@@ -44,7 +44,7 @@ test "curl config attaches call/query options before Authorization and skips CWD
     config.zeroize()
     assert text.contains("\\\"\\nurl = ")
     assert !text.contains("\nurl = ")
-    assert text.contains("Sforce-Call-Options: client=bloodforce/0.2.0")
+    assert text.contains("Sforce-Call-Options: client=bloodforce/0.2.1")
     assert text.contains("Sforce-Query-Options: batchSize=200")
     assert text.trim().ends_with("Authorization: Bearer synthetic\"")
     text.zeroize()

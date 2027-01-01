@@ -42,7 +42,7 @@ priv fn mcp_session(read_only: bool = false) -> mcp.Session fails { std.json.Bad
         })
     }
     let catalog = mcp.Catalog.new(.{ tools: move tools })?
-    mcp.Session.new(mcp.Session.Config.new("bsf", "0.2.0"), move catalog)?
+    mcp.Session.new(mcp.Session.Config.new("bsf", "0.2.1"), move catalog)?
 }
 
 // Session validates the outer JSON-RPC message, not the tool's input schema.

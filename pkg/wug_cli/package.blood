@@ -1,6 +1,6 @@
 Package {
     name: "wug_cli"
-    version: "0.2.0"
+    version: "0.2.1"
     src: "src"
     caps: [.Stdio]
     deps: [Dep { name: "wug_vault" }]

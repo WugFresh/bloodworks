@@ -8,7 +8,7 @@
 
 <br>
 
-[![Release bsf-v0.2.0](https://img.shields.io/badge/release-bsf--v0.2.0-E11D48?style=flat-square)](https://github.com/WugFresh/bloodworks/releases/tag/bsf-v0.2.0)
+[![Release bsf-v0.2.1](https://img.shields.io/badge/release-bsf--v0.2.1-E11D48?style=flat-square)](https://github.com/WugFresh/bloodworks/releases/tag/bsf-v0.2.1)
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-0F172A?style=flat-square)](LICENSE)
 [![Language Blood 0.0.30](https://img.shields.io/badge/language-Blood%200.0.30-BE123C?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
 [![Dependencies 0 npm packages](https://img.shields.io/badge/dependencies-0%20npm%20packages-1E293B?style=flat-square)](#head-to-head-vs-sf-cli)
@@ -73,7 +73,7 @@ Prebuilt native archives include `bsf` (`bsf.exe`), `LICENSE`, `NOTICE`, and `TH
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $ver = '0.2.0'
+    $ver = '0.2.1'
     $base = 'https://github.com/WugFresh/bloodworks/releases/latest/download'
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "bsf-install-$PID"
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -116,7 +116,7 @@ Prebuilt native archives include `bsf` (`bsf.exe`), `LICENSE`, `NOTICE`, and `TH
 ```sh
 (
   set -eu
-  ver="0.2.0"
+  ver="0.2.1"
   case "$(uname -s)-$(uname -m)" in
     Linux-x86_64)                target="linux-x64" ;;
     Linux-aarch64|Linux-arm64)   target="linux-arm64" ;;
