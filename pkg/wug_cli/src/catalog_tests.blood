@@ -23,6 +23,9 @@ test "catalog generates CLI and tool routing with identical effects and flags" {
         assert call.format() == .Json
         assert spec.switches.contains("--compact")
         assert spec.switches.contains("--jsonl")
+        assert spec.switches.contains("--csv")
+        assert spec.switches.contains("--tsv")
+        assert spec.switches.contains("--csv-safe")
         assert spec.switches.contains("--ascii")
         assert spec.switches.contains("--allow-truncated")
         if spec.tool is .Some(name) {
@@ -63,6 +66,127 @@ test "tool schema groups retain all command names and conservative annotations" 
     }
 }
 
+test "effect-pure MCP tool builder partitions read vs destructive groups with zero read contamination" {
+    // Legacy catalog mixes `data get` and `apex logs`/`apex log` into destructive tools.
+    assert !validate_effect_pure(catalog())
+    assert effect_pure_tools(catalog())?.is_none()
+
+    let partitioned = partition_effect_pure(catalog())
+    // Add the v0.3.0 effect-pure report/find/record/contract commands from Ruling D1.
+    partitioned.push(.{ name: "find", effect: .Read, tool: .Some("bsf_query"), operands: ["query"] })
+    partitioned.push(.{ name: "record plan", effect: .Read, tool: .Some("bsf_query"), switches: ["--stdin"] })
+    partitioned.push(.{ name: "schema contract", effect: .Read, tool: .Some("bsf_schema"), operands: ["object"] })
+    partitioned.push(.{ name: "schema rules", effect: .Read, tool: .Some("bsf_schema"), operands: ["target"] })
+    partitioned.push(.{ name: "report list", effect: .Read, tool: .Some("bsf_report") })
+    partitioned.push(.{ name: "report types", effect: .Read, tool: .Some("bsf_report") })
+    partitioned.push(.{ name: "report columns", effect: .Read, tool: .Some("bsf_report"), operands: ["type"] })
+    partitioned.push(.{ name: "report describe", effect: .Read, tool: .Some("bsf_report"), operands: ["report"] })
+    partitioned.push(.{ name: "report plan", effect: .Read, tool: .Some("bsf_report"), switches: ["--stdin"] })
+    partitioned.push(.{ name: "report run", effect: .Read, tool: .Some("bsf_report"), operands: ["report"] })
+    partitioned.push(.{ name: "record apply", effect: .MutateData, tool: .Some("bsf_data"), switches: ["--stdin"] })
+    partitioned.push(.{ name: "record reconcile", effect: .MutateData, tool: .Some("bsf_data") })
+    partitioned.push(.{ name: "report clone", effect: .MutateData, tool: .Some("bsf_data"), operands: ["report"] })
+    partitioned.push(.{ name: "report create", effect: .MutateData, tool: .Some("bsf_data"), switches: ["--stdin"] })
+    partitioned.push(.{ name: "code status", effect: .CheckOnly, tool: .Some("bsf_code"), operands: ["job_id"] })
+
+    assert validate_effect_pure(partitioned)
+    let .Some(pure_tools) = effect_pure_tools(partitioned)? else { assert false; return }
+    assert pure_tools.len() == 7
+    let by_name = Map.new<str, CommandSpec>()
+    for spec in partitioned { by_name.insert(spec.name.clone(), spec.clone()) }
+
+    for tool in pure_tools {
+        let is_write = tool.name == "bsf_data" || tool.name == "bsf_code" || tool.name == "bsf_apex"
+        if is_write {
+            assert !tool.annotations.read_only_hint
+            assert tool.annotations.destructive_hint
+            assert !tool.annotations.idempotent_hint
+        } else {
+            assert tool.annotations.read_only_hint
+            assert !tool.annotations.destructive_hint
+            assert tool.annotations.idempotent_hint
+        }
+        let cmds = tool.input_schema.get("properties")?.get("command")?.get("enum")?
+        for k in 0..cmds.len() {
+            let .Str(cmd_name) = cmds.at(k)? else { assert false; return }
+            let .Some(cmd_spec) = by_name.lookup(cmd_name) else { assert false; return }
+            if is_write {
+                assert !cmd_spec.effect.is_read_only()
+            } else {
+                assert cmd_spec.effect.is_read_only()
+            }
+        }
+    }
+    let report_tool = tools_from(partitioned)?
+    let found_report_input = false
+    for t in report_tool {
+        if t.name == "bsf_report" {
+            found_report_input = t.input_schema.get("properties")?.get_view("input").is_some()
+        }
+    }
+    assert found_report_input
+}
+
+test "longest-prefix command matching never lets shorter prefixes shadow multi-token subcommands" {
+    // Deliberately place 1-token `report` BEFORE 2-token `report run` and 3-token `report run preview`.
+    let custom: Vec<CommandSpec> = [
+        .{ name: "help", effect: .Read, switches: ["--json", "--compact"] },
+        .{ name: "report", effect: .Read, optional_operand: .Some("id"), switches: ["--json"] },
+        .{ name: "report run", effect: .Read, operands: ["id"], switches: ["--json", "--csv"] },
+        .{ name: "report run preview", effect: .Read, operands: ["id"], switches: ["--json"] },
+    ]
+    assert match_longest_command(custom, ["report", "--json"]) == .Some(1)
+    assert match_longest_command(custom, ["report", "00O000000000001"]) == .Some(1)
+    assert match_longest_command(custom, ["report", "run", "00O000000000001"]) == .Some(2)
+    assert match_longest_command(custom, ["report", "run", "preview", "00O000000000001"]) == .Some(3)
+
+    let .Some(c1) = parse_with(custom, ["report", "--json"]) else { assert false; return }
+    assert c1.spec.name == "report" && c1.operands.is_empty()
+
+    let .Some(c2) = parse_with(custom, ["report", "run", "00O000000000001", "--csv"]) else { assert false; return }
+    assert c2.spec.name == "report run" && c2.operands == ["00O000000000001"]
+    assert c2.format().is_delimited()
+
+    let .Some(c3) = parse_with(custom, ["report", "run", "preview", "00O000000000001", "--json"]) else { assert false; return }
+    assert c3.spec.name == "report run preview" && c3.operands == ["00O000000000001"]
+}
+
+test "u64 catalog and help indices above 255 never wrap or truncate" {
+    let big = Vec.with_capacity<CommandSpec>(265)
+    big.push(.{ name: "help", effect: .Read, switches: ["--json", "--compact", "--ascii"] })
+    for i in 1u64..265u64 {
+        big.push(.{
+            name: "ext sub$i",
+            effect: .Read,
+            operands: ["arg"],
+            switches: ["--json", "--compact", "--ascii"],
+        })
+    }
+    let .Some(h_flag) = parse_with(big, ["ext", "sub260", "--help"]) else { assert false; return }
+    assert h_flag.help_topic() == .Some("ext sub260")
+    assert h_flag.format() == Format.HelpText { index: 260, ascii: false }
+
+    let .Some(h_topic) = parse_with(big, ["help", "ext", "sub260", "--json"]) else { assert false; return }
+    assert h_topic.help_topic() == .Some("ext sub260")
+    assert h_topic.format() == Format.HelpJson { index: 260, style: .Pretty }
+}
+
+test "command_usage and tool_usage render 1-line usage synopses for MCP USAGE diagnostics" {
+    for spec in catalog() {
+        let line = spec_usage(spec)
+        assert !line.is_empty() && !line.contains("\n")
+        assert line.starts_with("bsf ${spec.name}")
+        assert command_usage(spec.name) == .Some(line)
+    }
+    let .Some(sf_usage) = command_usage("schema fields") else { assert false; return }
+    assert sf_usage.contains("<object>") && sf_usage.contains("--match <value>") && !sf_usage.contains("--token-stdin")
+    assert command_usage("missing cmd").is_none()
+
+    let .Some(schema_cmds) = tool_usage("bsf_schema") else { assert false; return }
+    assert schema_cmds == "bsf_schema commands: schema objects | schema fields | schema field | schema rels | schema path"
+    assert tool_usage("nonexistent_tool").is_none()
+}
+
 test "route rejects malformed flags and wrong tool even for valid operations" {
     assert parse([]).is_none()
     assert parse(["org"]).is_none()
@@ -72,13 +196,20 @@ test "route rejects malformed flags and wrong tool even for valid operations" {
     assert parse(["q", "force://invalid"]).is_none()
     assert parse_tool("bsf_ctx", "ctx", ["--token-stdin"]).is_none()
     assert parse_tool("bsf_ctx", "ctx", ["--config", "other.toml"]).is_none()
+    assert parse_tool("bsf_query", "q", ["--out", "dump.csv"]).is_none()
+    assert parse_tool("bsf_query", "q", ["--out=dump.csv"]).is_none()
     assert parse(["ctx", "--target-org"]).is_none()
     assert parse(["ctx", "--target-org", "--json"]).is_none()
     assert parse(["ctx", "--compact", "--compact"]).is_none()
     assert parse(["ctx", "--compact", "--jsonl"]).is_none()
+    assert parse(["ctx", "--csv", "--tsv"]).is_none()
+    assert parse(["ctx", "--csv", "--json"]).is_none()
     assert parse_tool("bsf_ctx", "ctx", ["--json", "--jsonl"]).is_none()
     let .Some(lines) = parse(["q", "--jsonl", "--stdin"]) else { assert false; return }
-    assert lines.format() == .Jsonl
+    assert lines.format() == .Jsonl && lines.format().is_jsonl()
+    let .Some(csv_call) = parse(["--csv", "--csv-safe", "q", "--stdin"]) else { assert false; return }
+    assert csv_call.csv_safe()
+    assert csv_call.format() == Format.Csv { bounded: false, limit: .None, ascii: false, safe: true }
     assert parse(["ctx", "--target-org", "a", "--target-org", "b"]).is_none()
     assert parse(["schema", "fields"]).is_none()
     assert parse(["schema", "fields", "Account", "extra"]).is_none()
@@ -98,11 +229,13 @@ test "route rejects malformed flags and wrong tool even for valid operations" {
     assert check.spec.effect == .CheckOnly
 }
 
-test "flexible CLI supports -o/-f aliases, --opt=value, leading global flags, -- and --ascii while MCP stays strict" {
+test "flexible CLI preserves explicit requested --limit N distinctly from --allow-truncated" {
     let .Some(leading) = parse(["-o", "dev", "q", "SELECT Id FROM Account", "--json"]) else { assert false; return }
     assert leading.spec.name == "q"
     assert leading.options.get("--target-org")? == "dev"
     assert leading.operands == ["SELECT Id FROM Account"]
+    assert !leading.has_explicit_limit() && leading.requested_limit().is_none()
+    assert !leading.limit_clamped(200)
     assert leading.format() == .Json && !leading.ascii()
 
     let .Some(eq_split) = parse(["--target-org=sandbox", "q", "-f=query.soql", "--limit=5", "--jsonl", "--ascii"]) else { assert false; return }
@@ -110,8 +243,24 @@ test "flexible CLI supports -o/-f aliases, --opt=value, leading global flags, --
     assert eq_split.options.get("--target-org")? == "sandbox"
     assert eq_split.options.get("--file")? == "query.soql"
     assert eq_split.options.get("--limit")? == "5"
+    assert eq_split.has_explicit_limit()
+    assert eq_split.requested_limit() == .Some(5)
+    assert !eq_split.limit_clamped(200)
+    assert eq_split.limit_clamped(2)
     assert eq_split.ascii()
-    assert eq_split.format() == .JsonlBoundedAscii
+    assert eq_split.format() == Format.JsonlLimited { limit: 5, ascii: true }
+    assert eq_split.effective_format(200) == Format.JsonlLimited { limit: 5, ascii: true }
+    assert eq_split.effective_format(2) == .JsonlAscii
+
+    let .Some(zero_lim) = parse(["q", "SELECT Id FROM Account", "--limit", "0", "--jsonl"]) else { assert false; return }
+    assert zero_lim.has_explicit_limit()
+    assert zero_lim.requested_limit().is_none()
+    assert zero_lim.limit_clamped(200)
+    assert zero_lim.format() == .Jsonl
+
+    let .Some(allow_trunc) = parse(["q", "SELECT Id FROM Account", "--limit=500", "--allow-truncated", "--jsonl", "--ascii"]) else { assert false; return }
+    assert allow_trunc.has_explicit_limit() && allow_trunc.requested_limit() == .Some(500)
+    assert allow_trunc.format() == .JsonlBoundedAscii
 
     let .Some(short_file) = parse(["data", "create", "Account", "-o=dev", "-f", "acc.json"]) else { assert false; return }
     assert short_file.options.get("--target-org")? == "dev"
@@ -121,17 +270,16 @@ test "flexible CLI supports -o/-f aliases, --opt=value, leading global flags, --
     assert ddash.operands == ["-weird-soql-operand"]
     assert ddash.options.get("--target-org")? == "dev"
 
-    // Leading -o on commands without --target-org or duplicate -o / --target-org must fail.
     assert parse(["-o", "dev", "doctor"]).is_none()
     assert parse(["-o", "dev", "q", "--target-org", "prod"]).is_none()
     assert parse(["q", "--json=true"]).is_none()
     assert parse(["q", "--limit="]).is_none()
     assert parse(["q", "--limit=-1"]).is_none()
 
-    // MCP parse_tool remains strict against CLI-only aliases, = splitting, and --.
     let forbidden: Vec<Vec<str>> = [
         ["-o", "dev"], ["--target-org=dev"], ["-o=dev"],
         ["-f", "x.soql"], ["--file=x.soql"], ["-f=x.soql"],
+        ["--out", "x.csv"], ["--out=x.csv"],
         ["--config=bsf.toml"], ["--", "SELECT 1"], ["--help"], ["-h"]
     ]
     for item in forbidden {

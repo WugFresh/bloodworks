@@ -1,0 +1,139 @@
+namespace wug_cli
+
+test "0-row grids emit 0 bytes on --jsonl, (0 rows) on TTY, and keep bsf/1 envelopes valid" {
+    provide { std.sys.Stdio.Capture } {
+        for raw_grid in [r#"{"cols":[],"rows":[]}"#, r#"{"cols":["Id","Name"],"rows":[]}"#] {
+            let empty_resp = success(
+                .Some(.{ id: "00D000000000001AAA", tier: "sandbox", read_only: true }),
+                std.json.Value.parse(raw_grid)?,
+                .{ rows: 0, total: .Some(0) }
+            )
+            // --jsonl and --jsonl --ascii emit strictly 0 bytes (never `{"cols":[],"rows":[]}`).
+            std.sys.Stdio.Capture.set_tty(false)
+            assert empty_resp.emit(.Jsonl)? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+            assert empty_resp.emit(.JsonlAscii)? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == ""
+
+            // --compact and --json emit valid bsf/1 envelopes.
+            assert empty_resp.emit(.Compact)? == 0
+            let compact_doc = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert compact_doc.get("ok")? == .Bool(true)
+            assert compact_doc.get("v")? == .Str("bsf/1")
+            assert compact_doc.get("meta")?.get("rows")?.encode() == "0"
+            std.sys.Stdio.Capture.clear_stdout()
+
+            assert empty_resp.emit(.Json)? == 0
+            let pretty_doc = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pretty_doc.get("v")? == .Str("bsf/1")
+            std.sys.Stdio.Capture.clear_stdout()
+
+            // Interactive TTY renders `(0 rows)\n`.
+            std.sys.Stdio.Capture.set_tty(true)
+            assert empty_resp.emit(.Auto)? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "(0 rows)\n"
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+    }
+}
+
+test "RFC 4180 --csv, --tsv, --csv-safe and streaming row helpers preserve nulls, decimals and formula safety" {
+    provide { std.sys.Stdio.Capture } {
+        let payload = std.json.Value.parse(
+            r#"{"cols":["Id","Amount","Delta","Stage","LiteralNull","Formula","TabCr"],"rows":[["006A",1234567890123456789.123400,-1250.75,null,"null","=SUM(A1:A2)","\t+cmd\r\nquote\"x"]]}"#
+        )?
+        let resp = success(.None, move payload, .{ rows: 1, total: .Some(1) })
+
+        // Standard `--csv`: null -> empty cell, `.Str("null")` -> `null`, verbatim decimals, raw formula string.
+        let .Some(csv_call) = parse(["q", "SELECT 1", "--csv"]) else { assert false; return }
+        assert resp.emit(csv_call.format())? == 0
+        let csv_out = std.sys.Stdio.Capture.stdout_text()?
+        let expected_raw = "Id,Amount,Delta,Stage,LiteralNull,Formula,TabCr\n006A,1234567890123456789.123400,-1250.75,,null,=SUM(A1:A2),\"\t+cmd\r\nquote\"\"x\"\n"
+        assert csv_out == expected_raw
+        assert csv.count_rows(std.bytes.of_str(csv_out), csv.Options.rfc4180())? == 2
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // `--csv --csv-safe`: string cells starting with `=`, `+`, `-`, `@`, `\t`, `\r` prefixed with `'`,
+        // while negative JSON `.Number` `-1250.75` stays a pure numeric decimal!
+        let .Some(safe_call) = parse(["q", "SELECT 1", "--csv", "--csv-safe"]) else { assert false; return }
+        assert resp.emit(safe_call.format())? == 0
+        let safe_out = std.sys.Stdio.Capture.stdout_text()?
+        let expected_safe = "Id,Amount,Delta,Stage,LiteralNull,Formula,TabCr\n006A,1234567890123456789.123400,-1250.75,,null,'=SUM(A1:A2),\"'\t+cmd\r\nquote\"\"x\"\n"
+        assert safe_out == expected_safe
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // `--tsv --csv-safe`: tab-delimited with RFC 4180 quote escaping on tabs/newlines/quotes.
+        let .Some(tsv_call) = parse(["q", "SELECT 1", "--tsv", "--csv-safe"]) else { assert false; return }
+        assert resp.emit(tsv_call.format())? == 0
+        let tsv_out = std.sys.Stdio.Capture.stdout_text()?
+        assert tsv_out.starts_with("Id\tAmount\tDelta\tStage\tLiteralNull\tFormula\tTabCr\n")
+        assert csv.count_rows(std.bytes.of_str(tsv_out), csv.Options.tsv())? == 2
+        std.sys.Stdio.Capture.clear_stdout()
+
+        // Verify all 6 formula triggers on `csv_safe_cell`.
+        for danger in ["=1+1", "+cmd", "-flag", "@SUM(1)", "\tlead", "\rlead"] {
+            assert csv_safe_cell(danger) == "'$danger"
+        }
+        assert csv_safe_cell("") == ""
+        assert csv_safe_cell("Normal, Text") == "Normal, Text"
+
+        // Direct streaming helpers for O(1) RAM page-by-page `--out` export:
+        let rec = std.json.Value.parse(r#"{"Amount":99.9500,"Id":"001X","Extra":"ignored"}"#)?
+        let cols: Vec<str> = ["Id", "Amount", "Missing"]
+        assert csv_header_line(cols) == "Id,Amount,Missing\n"
+        assert csv_record_line(cols, rec) == "001X,99.9500,\n"
+        assert jsonl_record_line(cols, rec) == "{\"Id\":\"001X\",\"Amount\":99.9500,\"Missing\":null}\n"
+
+        // Single-column null row emits `""\n` so CSV readers parse 1 empty column, not 0 columns.
+        assert csv_row_line([.Null]) == "\"\"\n"
+        let rec_1col = csv.OwnedRecord.new()
+        assert csv.parse_record(std.bytes.of_str("\"\"\n"), 0, csv.Options.rfc4180(), 1, mut rec_1col)?.is_some()
+        assert rec_1col.len() == 1 && rec_1col.field(0).len() == 0
+
+        // Unbounded `--csv` refuses silent truncation unless `--allow-truncated` or satisfied `--limit`.
+        let trunc_resp = success(
+            .None,
+            std.json.Value.parse(r#"{"cols":["Id"],"rows":[["001"]]}"#)?,
+            .{ rows: 1, total: .Some(10), truncated: true, next_cursor: .Some("c2") }
+        )
+        assert trunc_resp.emit(csv_call.format())? == 8
+        let err_json = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert err_json.get("error")?.get("code")? == .Str("E_JSONL_TRUNCATED")
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let .Some(csv_lim_ok) = parse(["q", "SELECT Id FROM Account", "--limit", "1", "--csv"]) else { assert false; return }
+        assert trunc_resp.emit(csv_lim_ok.format())? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Id\n001\n"
+    }
+}
+
+test "csv_row_line and tsv roundtrip arbitrary strings and nulls through csv.parse_record" {
+    verify.property(.{ name: "csv_tsv_roundtrip", trials: 256 }) { mut tape =>
+        let tsv = tape.bool()
+        let safe = tape.bool()
+        let col_count = 1u64 + (if tape.bool() { 2u64 } else { 0u64 }) + (if tape.bool() { 1u64 } else { 0u64 })
+        let cells = Vec.with_capacity<std.json.Value>(col_count)
+        let expected = Vec.with_capacity<str>(col_count)
+        for _ in 0..col_count {
+            if tape.bool() {
+                let s = tape.utf8(24)
+                expected.push(if safe { csv_safe_cell(s) } else { s.clone() })
+                cells.push(.Str(s))
+            } else {
+                expected.push("")
+                cells.push(.Null)
+            }
+        }
+        let line = csv_row_line(cells, .{ tsv, safe })
+        let opts = if tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+        let parsed = csv.OwnedRecord.new()
+        let .Ok(.Some(row_meta)) = try csv.parse_record(std.bytes.of_str(line), 0, opts, 1, mut parsed) else {
+            return false
+        }
+        if row_meta.next != line.len() || parsed.len() != col_count { return false }
+        for i in 0..col_count {
+            if parsed.field(i) != std.bytes.of_str(expected[i]) { return false }
+        }
+        true
+    }
+}

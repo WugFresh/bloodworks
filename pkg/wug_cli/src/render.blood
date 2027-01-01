@@ -18,7 +18,8 @@ pub fn escape_json_ascii(raw: str) -> str {
 }
 
 /// Only treat a complete, rectangular set of tuples as a query result.
-/// Never zip mismatched rows or overwrite duplicate column names.
+/// Empty `{cols, rows}` grids (`rows.is_empty()`, with `cols` empty or populated)
+/// remain valid grids so `--jsonl` emits 0 bytes and TTY tables render `(0 rows)`.
 @derive(std.Json)
 priv struct Grid {
     cols: Vec<str>,
@@ -28,7 +29,7 @@ priv struct Grid {
 priv fn grid(data: std.json.Value) -> Option<Grid> {
     if data.get_view("cols").is_none() || data.get_view("rows").is_none() { return .None }
     let .Ok(result) = try std.json.decode<Grid>(data.encode()) else { return .None }
-    if result.cols.is_empty() { return .None }
+    if result.cols.is_empty() && !result.rows.is_empty() { return .None }
     let seen = Set.new<str>()
     for name in result.cols {
         if !seen.insert(name.clone()) { return .None }
@@ -39,13 +40,138 @@ priv fn grid(data: std.json.Value) -> Option<Grid> {
     .Some(result)
 }
 
-/// Refuse silent truncation on unbounded `--jsonl` unless `--limit` or `--allow-truncated` was passed.
-priv fn jsonl_truncation_failure(response: Response, ascii: bool) -> Option<str> {
+/// Prefix string cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with `'`
+/// when `--csv-safe` is enabled to neutralize spreadsheet formula injection.
+pub fn csv_safe_cell(text: str) -> str {
+    if text.is_empty() { return text.clone() }
+    let first = text.byte(0)
+    if first == '=' || first == '+' || first == '-' || first == '@' || first == '\t' || first == '\r' {
+        return "'$text"
+    }
+    text.clone()
+}
+
+priv fn csv_value_text(value: std.json.Value, safe: bool) -> str {
+    match value {
+        .Null => "",
+        .Str(text) => if safe { csv_safe_cell(text) } else { text.clone() },
+        .Bool(flag) => if flag { "true" } else { "false" },
+        _ => value.encode(),
+    }
+}
+
+priv fn write_delimited_line(fields: [str], opts: csv.Options) -> str {
+    if fields.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(fields.len() * 16)
+    if fields.len() == 1 && fields[0].is_empty() {
+        out.push_byte(opts.quote)
+        out.push_byte(opts.quote)
+        out.push_byte('\n')
+        return out.to_str_range(0, out.len()) ?? "\"\"\n"
+    }
+    for i in 0..fields.len() {
+        if i > 0 { out.push_byte(opts.delimiter) }
+        csv.write_field(mut out, std.bytes.of_str(fields[i]), opts)
+    }
+    out.push_byte('\n')
+    out.to_str_range(0, out.len()) ?? ""
+}
+
+@derive(Copy, Eq)
+pub struct CsvRenderOptions {
+    tsv: bool = false,
+    safe: bool = false,
+}
+
+@derive(Copy)
+priv struct DelimitedViewOptions {
+    csv: CsvRenderOptions,
+    ascii: bool,
+}
+
+/// Encode one RFC 4180 CSV (`options.tsv == false`) or TSV (`options.tsv == true`) header row with trailing LF.
+pub fn csv_header_line(cols: [str], options: CsvRenderOptions = .{}) -> str {
+    if cols.is_empty() { return "" }
+    let dialect = if options.tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    if !options.safe { return write_delimited_line(cols, dialect) }
+    let guarded = Vec.with_capacity<str>(cols.len())
+    for col in cols { guarded.push(csv_safe_cell(col)) }
+    write_delimited_line(guarded, dialect)
+}
+
+/// Encode one RFC 4180 CSV or TSV data row in O(1) row RAM:
+/// JSON `null` -> empty cell `""` (distinct from `.Str("null")` -> `"null"`),
+/// verbatim JSON numbers/decimals (never float64 re-rounded), and optional `--csv-safe` string guard.
+pub fn csv_row_line(cells: [std.json.Value], options: CsvRenderOptions = .{}) -> str {
+    if cells.is_empty() { return "" }
+    let dialect = if options.tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let fields = Vec.with_capacity<str>(cells.len())
+    for cell_val in cells {
+        fields.push(csv_value_text(cell_val, options.safe))
+    }
+    write_delimited_line(fields, dialect)
+}
+
+/// Encode one JSON `.Object` record aligned to `cols` as a single RFC 4180 CSV or TSV line.
+pub fn csv_record_line(cols: [str], record: std.json.Value, options: CsvRenderOptions = .{}) -> str {
+    if cols.is_empty() { return "" }
+    let dialect = if options.tsv { csv.Options.tsv() } else { csv.Options.rfc4180() }
+    let fields = Vec.with_capacity<str>(cols.len())
+    for col in cols {
+        let text = if record.get_view(col) is .Some(val) {
+            csv_value_text(val, options.safe)
+        } else {
+            ""
+        }
+        fields.push(move text)
+    }
+    write_delimited_line(fields, dialect)
+}
+
+/// Encode one tuple row aligned to `cols` as a single JSONL object line preserving exact column order and decimals.
+pub fn jsonl_row_line(cols: [str], cells: [std.json.Value], ascii: bool = false) -> str {
+    if cols.is_empty() { return "" }
+    let obj = std.json.object()
+    for i in 0..cols.len() {
+        let val: std.json.Value = if i < cells.len() { cells[i].clone() } else { .Null }
+        obj.push(cols[i].clone(), val)
+    }
+    let encoded = obj.finish().encode()
+    let line = if ascii { escape_json_ascii(encoded) } else { move encoded }
+    "$line\n"
+}
+
+/// Encode one JSON `.Object` record projected to `cols` as a single JSONL object line.
+pub fn jsonl_record_line(cols: [str], record: std.json.Value, ascii: bool = false) -> str {
+    if cols.is_empty() { return "" }
+    let obj = std.json.object()
+    for col in cols {
+        obj.push(col.clone(), record.get(col) ?? .Null)
+    }
+    let encoded = obj.finish().encode()
+    let line = if ascii { escape_json_ascii(encoded) } else { move encoded }
+    "$line\n"
+}
+
+/// Refuse silent truncation on unbounded stream output (`--jsonl`, `--csv`, `--tsv`)
+/// or when an explicit `--limit N` was clamped below `N` (`meta.rows < N`).
+priv fn stream_truncation_failure(response: Response, ascii: bool, requested_limit: Option<u64>) -> Option<str> {
     let .Ok(parsed) = try std.json.decode<Success>(response.json) else { return .None }
-    let trunc = parsed.meta.truncated
     let trunc_sub = parsed.meta.truncated_subqueries
-    if !trunc && !trunc_sub { return .None }
-    let message = if trunc && trunc_sub {
+    let trunc_outer = if parsed.meta.truncated {
+        if requested_limit is .Some(limit) {
+            parsed.meta.rows < limit
+        } else {
+            true
+        }
+    } else {
+        false
+    }
+    if !trunc_outer && !trunc_sub { return .None }
+    let message = if trunc_outer && requested_limit.is_some() {
+        let req = requested_limit ?? 0
+        "Stream output is incomplete because results were clamped to ${parsed.meta.rows} rows below --limit $req; pass --cursor, a smaller --limit, or --allow-truncated"
+    } else if trunc_outer && trunc_sub {
         "JSONL output is incomplete because outer rows and child subqueries were truncated; pass --cursor, --limit, or --allow-truncated"
     } else if trunc_sub {
         "JSONL output is incomplete because child subqueries were truncated; pass --limit or --allow-truncated"
@@ -68,7 +194,7 @@ priv fn jsonl_truncation_failure(response: Response, ascii: bool) -> Option<str>
 }
 
 /// One JSON value per record. Restore tuple column names so each line is
-/// independently usable. Errors use the original compact failure envelope.
+/// independently usable. Empty `{cols, rows}` grids emit 0 bytes.
 priv fn json_lines(response: Response, ascii: bool) -> str {
     let .Ok(root) = try std.json.Value.parse(response.json) else {
         let fallback = if ascii { escape_json_ascii(response.json) } else { response.json.clone() }
@@ -80,14 +206,9 @@ priv fn json_lines(response: Response, ascii: bool) -> str {
     }
     let out = ""
     if grid(data) is .Some(result) {
+        if result.rows.is_empty() || result.cols.is_empty() { return "" }
         for row in result.rows {
-            let record = Map.new<str, std.json.Value>()
-            for i in 0..result.cols.len() {
-                record.insert(result.cols[i].clone(), row[i].clone())
-            }
-            let encoded = std.json.encode(record)
-            let line = if ascii { escape_json_ascii(encoded) } else { move encoded }
-            out.push("$line\n")
+            out.push(jsonl_row_line(result.cols, row, ascii))
         }
     } else if data is .List { items } {
         for i in 0..items.len() {
@@ -100,6 +221,72 @@ priv fn json_lines(response: Response, ascii: bool) -> str {
         let line = if ascii { escape_json_ascii(encoded) } else { move encoded }
         out.push("$line\n")
     }
+    out
+}
+
+priv fn homogeneous_object_cols(value: std.json.Value) -> Option<Vec<str>> {
+    let .List { items } = value else { return .None }
+    if items.len() == 0 { return .None }
+    let .Object { keys, .. } = items.get(0) else { return .None }
+    if keys.len() == 0 { return .None }
+    let names = Set.new<str>()
+    let cols = Vec.new<str>()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !names.insert(key.clone()) { return .None }
+        cols.push(key.clone())
+    }
+    for i in 0..items.len() {
+        let record = items.get(i)
+        if record.len() != cols.len() { return .None }
+        for col in cols {
+            if record.get_view(col).is_none() { return .None }
+        }
+    }
+    .Some(cols)
+}
+
+priv fn delimited_output(response: Response, view_opts: DelimitedViewOptions) -> str {
+    let csv_opts = view_opts.csv
+    let ascii = view_opts.ascii
+    let .Ok(root) = try std.json.Value.parse(response.json) else {
+        let fallback = if ascii { escape_json_ascii(response.json) } else { response.json.clone() }
+        return "$fallback\n"
+    }
+    let .Some(data) = root.get_view("data") else {
+        let fallback = if ascii { escape_json_ascii(response.json) } else { response.json.clone() }
+        return "$fallback\n"
+    }
+    let out = ""
+    if grid(data) is .Some(result) {
+        if result.cols.is_empty() { return "" }
+        out.push(csv_header_line(result.cols, csv_opts))
+        for row in result.rows {
+            out.push(csv_row_line(row, csv_opts))
+        }
+    } else if data is .List { items } {
+        if items.len() == 0 { return "" }
+        if homogeneous_object_cols(data) is .Some(cols) {
+            out.push(csv_header_line(cols, csv_opts))
+            for i in 0..items.len() {
+                out.push(csv_record_line(cols, items.get(i), csv_opts))
+            }
+        } else {
+            out.push(csv_header_line(["Value"], csv_opts))
+            for i in 0..items.len() {
+                out.push(csv_row_line([items.get(i).clone()], csv_opts))
+            }
+        }
+    } else if data is .Object { keys, values } {
+        out.push(csv_header_line(["Field", "Value"], csv_opts))
+        for i in 0..keys.len() {
+            out.push(csv_row_line([.Str(keys.get(i).clone()), values.get(i).clone()], csv_opts))
+        }
+    } else {
+        out.push(csv_header_line(["Value"], csv_opts))
+        out.push(csv_row_line([root.get("data") ?? .Null], csv_opts))
+    }
+    if ascii { return escape_json_ascii(out) }
     out
 }
 
@@ -118,23 +305,16 @@ priv fn cell(value: std.json.Value) -> str {
 /// Use the first object's field order for homogeneous lists, even if a
 /// subsequent record supplies the same keys in a different order.
 priv fn object_rows(value: std.json.Value) -> Option<Vec<Vec<str>>> {
+    let cols = homogeneous_object_cols(value)?
     let .List { items } = value else { return .None }
-    if items.len() == 0 { return .None }
-    let .Object { keys, .. } = items.get(0) else { return .None }
-    if keys.len() == 0 { return .None }
-    let names = Set.new<str>()
     let headers = Vec.new<str>()
-    for i in 0..keys.len() {
-        if !names.insert(keys.get(i).clone()) { return .None }
-        headers.push(label(keys.get(i)))
-    }
+    for col in cols { headers.push(label(col)) }
     let rows: Vec<Vec<str>> = [headers]
     for i in 0..items.len() {
         let record = items.get(i)
-        if record.len() != keys.len() { return .None }
         let row = Vec.new<str>()
-        for j in 0..keys.len() {
-            let .Some(entry) = record.get_view(keys.get(j)) else { return .None }
+        for col in cols {
+            let .Some(entry) = record.get_view(col) else { return .None }
             row.push(cell(entry))
         }
         rows.push(move row)
@@ -171,6 +351,17 @@ priv fn table_rows(value: std.json.Value) -> Vec<Vec<str>> {
     rows
 }
 
+priv fn append_truncation_notices(mut out: str, root: std.json.Value) {
+    if root.get_view("meta") is .Some(meta) {
+        if (meta.get("truncated") ?? .Null) == .Bool(true) {
+            out.push("Results truncated\n")
+        }
+        if (meta.get("truncatedSubqueries") ?? .Null) == .Bool(true) {
+            out.push("Child subqueries truncated\n")
+        }
+    }
+}
+
 priv fn human_table(response: Response, ascii: bool) -> str {
     let .Ok(root) = try std.json.Value.parse(response.json) else {
         let raw = if ascii { escape_json_ascii(response.json) } else { response.json.clone() }
@@ -180,6 +371,16 @@ priv fn human_table(response: Response, ascii: bool) -> str {
     let .Some(value) = root.get_view(key) else {
         let raw = if ascii { escape_json_ascii(response.json) } else { response.json.clone() }
         return "$raw\n"
+    }
+    if response.status == 0 {
+        if grid(value) is .Some(result) {
+            if result.rows.is_empty() {
+                let empty_out = "(0 rows)\n"
+                append_truncation_notices(mut empty_out, root)
+                if ascii { return escape_json_ascii(empty_out) }
+                return empty_out
+            }
+        }
     }
     let rows = table_rows(value)
     let widths = std.text.column_widths(rows)
@@ -194,14 +395,7 @@ priv fn human_table(response: Response, ascii: bool) -> str {
         std.text.push_row(mut out, rows[i], widths)
         if i == 0 { std.text.push_row(mut out, rule, widths) }
     }
-    if root.get_view("meta") is .Some(meta) {
-        if (meta.get("truncated") ?? .Null) == .Bool(true) {
-            out.push("Results truncated\n")
-        }
-        if (meta.get("truncatedSubqueries") ?? .Null) == .Bool(true) {
-            out.push("Child subqueries truncated\n")
-        }
-    }
+    append_truncation_notices(mut out, root)
     if ascii { return escape_json_ascii(out) }
     out
 }

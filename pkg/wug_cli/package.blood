@@ -3,6 +3,9 @@ Package {
     version: "0.2.0"
     src: "src"
     caps: [.Stdio]
-    deps: [Dep { name: "wug_vault" }]
+    deps: [
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "wug_vault" }
+    ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

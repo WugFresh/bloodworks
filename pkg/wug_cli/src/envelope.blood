@@ -143,17 +143,28 @@ pub fn failure(kind: FailureKind, move org: Option<Org>, move diagnostic: Diagno
     Response { json, status: kind.exit_code(), code: failure_code }
 }
 
+priv fn truncation_check_params(format: Format) -> Option<(bool, Option<u64>)> {
+    match format {
+        .Jsonl => .Some((false, .None)),
+        .JsonlAscii => .Some((true, .None)),
+        .JsonlLimited { limit, ascii } => .Some((ascii, .Some(limit))),
+        .Csv { bounded, limit, ascii, .. } | .Tsv { bounded, limit, ascii, .. } if !bounded => .Some((ascii, limit)),
+        _ => .None,
+    }
+}
+
 /// Machine defaults to compact bsf/1. Explicit flags take precedence over TTY detection.
 pub fn Response.emit(response: Response, format: Format) -> u8
     needs { std.sys.Stdio }
     fails { std.sys.IoError }
 {
     let interactive = (format == .Auto || format == .AutoAscii) && std.sys.Stdio.is_tty(1)
-    if (format == .Jsonl || format == .JsonlAscii) && response.status == 0 {
-        let ascii = format == .JsonlAscii
-        if jsonl_truncation_failure(response, ascii) is .Some(err_line) {
-            std.sys.Stdio.write_out(err_line)?
-            return FailureKind.Partial.exit_code()
+    if response.status == 0 {
+        if truncation_check_params(format) is .Some((ascii, req_limit)) {
+            if stream_truncation_failure(response, ascii, req_limit) is .Some(err_line) {
+                std.sys.Stdio.write_out(err_line)?
+                return FailureKind.Partial.exit_code()
+            }
         }
     }
     let status = match format {
@@ -171,10 +182,16 @@ pub fn Response.emit(response: Response, format: Format) -> u8
                 ?? escape_json_ascii(response.json)
             "$pretty\n"
         },
-        .Jsonl | .JsonlBounded if response.status == 0 => json_lines(response, false),
-        .JsonlAscii | .JsonlBoundedAscii if response.status == 0 => json_lines(response, true),
-        .CompactAscii | .AutoAscii | .JsonlAscii | .JsonlBoundedAscii => "${escape_json_ascii(response.json)}\n",
-        .Compact | .Auto | .Jsonl | .JsonlBounded => "${response.json}\n",
+        .Jsonl | .JsonlBounded | .JsonlLimited { ascii: false, .. } if response.status == 0 =>
+            json_lines(response, false),
+        .JsonlAscii | .JsonlBoundedAscii | .JsonlLimited { ascii: true, .. } if response.status == 0 =>
+            json_lines(response, true),
+        .Csv { ascii, safe, .. } if response.status == 0 =>
+            delimited_output(response, .{ csv: .{ tsv: false, safe }, ascii }),
+        .Tsv { ascii, safe, .. } if response.status == 0 =>
+            delimited_output(response, .{ csv: .{ tsv: true, safe }, ascii }),
+        _ if format.is_ascii() => "${escape_json_ascii(response.json)}\n",
+        _ => "${response.json}\n",
     }
     std.sys.Stdio.write_out(text)?
     status
