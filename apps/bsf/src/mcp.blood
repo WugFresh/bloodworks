@@ -1,48 +1,83 @@
 namespace bsf
 
-priv fn mcp_description(name: str) -> Option<str> {
-    match name {
-        "bsf_ctx" => .Some("Inspect org before writes"),
-        "bsf_limits" => .Some("Show org limits"),
-        "bsf_schema" => .Some("Explore schema. For fields put object in args"),
-        "bsf_query" => .Some("SOQL in input; --limit or --cursor and value in args"),
-        "bsf_data" => .Some("Read/write records. args: object, optional ID; input: JSON or JSONL"),
-        "bsf_code" => .Some("Check/deploy existing Apex classes or triggers; paths in args"),
-        "bsf_apex" => .Some("Run Apex from input, run tests or inspect logs"),
-        _ => .None,
-    }
+priv struct McpToolDef {
+    name: str,
+    description: str,
+    read_only: bool,
+    takes_input: bool,
 }
 
-priv fn mcp_session(read_only: bool = false) -> mcp.Session fails { std.json.Bad, mcp.Error } {
-    let tools = Vec.new<mcp.Tool>()
-    for tool in move wug_cli.tools()? {
-        let hints = tool.annotations
-        if read_only && !hints.read_only_hint { continue }
-        let description = mcp_description(tool.name)
-        let raw_schema = if tool.name == "bsf_code" {
-            std.json.Value.parse(
-                tool.input_schema.encode().replace(
-                    r#""enum":["code check","code push"]"#,
-                    r#""enum":["code check","code push","code status"]"#,
-                ),
-            )?
-        } else {
-            tool.input_schema
+priv fn mcp_tool_defs() -> Vec<McpToolDef> {
+    [
+        .{ name: "bsf_ctx", description: "Org context, map, limits & logs", read_only: true, takes_input: false },
+        .{ name: "bsf_schema", description: "Schema, contracts & rules", read_only: true, takes_input: false },
+        .{ name: "bsf_query", description: "SOQL, find, get & plan", read_only: true, takes_input: true },
+        .{ name: "bsf_report", description: "List, plan & run reports", read_only: true, takes_input: true },
+        .{ name: "bsf_data", description: "Write records, plans & reports", read_only: false, takes_input: true },
+        .{ name: "bsf_code", description: "Deploy or check code", read_only: false, takes_input: false },
+        .{ name: "bsf_apex", description: "Run Apex or tests", read_only: false, takes_input: true },
+    ]
+}
+
+fn build_mcp_tool_schema(tool_name: str, takes_input: bool, specs: [wug_cli.CommandSpec]) -> std.json.Value {
+    let cmds = std.buf.new<std.json.Value>()
+    for spec in specs {
+        if spec.tool is .Some(st) && st == tool_name {
+            cmds.push(.Str(spec.name.clone()))
         }
+    }
+    let cmd_prop = std.json.object()
+    cmd_prop.push("enum", .List(cmds))
+
+    let str_item = std.json.object()
+    str_item.push("type", .Str("string"))
+    let args_prop = std.json.object()
+    args_prop.push("type", .Str("array"))
+    args_prop.push("items", str_item.finish())
+
+    let props = std.json.object()
+    props.push("command", cmd_prop.finish())
+    props.push("args", args_prop.finish())
+    if takes_input {
+        let in_prop = std.json.object()
+        in_prop.push("type", .Str("string"))
+        props.push("input", in_prop.finish())
+    }
+
+    let req_arr = std.buf.new<std.json.Value>()
+    req_arr.push(.Str("command"))
+
+    let schema = std.json.object()
+    schema.push("type", .Str("object"))
+    schema.push("properties", props.finish())
+    schema.push("required", .List(req_arr))
+    schema.push("additionalProperties", .Bool(false))
+    schema.finish()
+}
+
+priv fn mcp_session(read_only: bool = false) -> mcp.Session fails { mcp.Error } {
+    let specs = extended_command_specs()
+    if !wug_cli.validate_effect_pure(specs) {
+        let _ = mcp.Schema.from_value(.Null)?
+    }
+    let tools = Vec.new<mcp.Tool>()
+    for def in move mcp_tool_defs() {
+        if read_only && !def.read_only { continue }
+        let raw_schema = build_mcp_tool_schema(def.name, def.takes_input, specs)
         // Text envelopes are not structuredContent; do not advertise outputSchema.
         tools.push(.{
-            name: tool.name,
-            description,
+            name: def.name,
+            description: .Some(def.description),
             input_schema: mcp.Schema.from_value(raw_schema)?,
             annotations: .Some(.{
-                read_only_hint: .Some(hints.read_only_hint),
-                destructive_hint: .Some(hints.destructive_hint),
-                idempotent_hint: .Some(hints.idempotent_hint),
+                read_only_hint: .Some(def.read_only),
+                destructive_hint: .Some(!def.read_only),
+                idempotent_hint: .Some(def.read_only),
             }),
         })
     }
     let catalog = mcp.Catalog.new(.{ tools: move tools })?
-    mcp.Session.new(mcp.Session.Config.new("bsf", "0.2.1"), move catalog)?
+    mcp.Session.new(mcp.Session.Config.new("bsf", "0.3.0"), move catalog)?
 }
 
 // Session validates the outer JSON-RPC message, not the tool's input schema.
@@ -68,7 +103,9 @@ priv fn mcp_invocation(name: str, raw: str, read_only: bool = false) -> Option<w
                 args.push(item.as_str()?)
             }
         } else if field.key_eq("input") && input.is_none() {
-            if name != "bsf_query" && name != "bsf_data" && name != "bsf_apex" { return .None }
+            if name != "bsf_query" && name != "bsf_report" && name != "bsf_data" && name != "bsf_apex" {
+                return .None
+            }
             input = .Some(field.value.as_str()?)
         } else {
             return .None
@@ -79,6 +116,26 @@ priv fn mcp_invocation(name: str, raw: str, read_only: bool = false) -> Option<w
     if read_only && call.spec.effect != .Read { return .None }
     call.input = move input
     .Some(call)
+}
+
+priv fn mcp_usage_issue(raw: str) -> Reply {
+    if (try std.json.Value.parse(raw)) is .Ok(v) {
+        if v.get_view("command") is .Some(cv) && cv is .Str(cmd) {
+            let arg_list = Vec.new<str>()
+            if v.get_view("args") is .Some(av) && av is .List { items } {
+                for i in 0..items.len() {
+                    if items.get(i) is .Str(as_v) { arg_list.push(as_v.clone()) }
+                }
+            }
+            if mcp_has_cli_only_stream_flag(cmd, arg_list) {
+                return issue(2, "E_STREAM_CLI_ONLY")
+            }
+            if command_synopsis_for(cmd) is .Some(syn) {
+                return custom_failure(.Usage, .None, .None, "USAGE", diagnostic_message(2, "USAGE"), .None, .None, [], [syn])
+            }
+        }
+    }
+    issue(2, "USAGE")
 }
 
 priv fn mcp_result(response: Reply) -> mcp.Tool.Result {
@@ -101,7 +158,6 @@ fn serve(mut provider: wug_vault.SessionProvider, mcp_call: wug_cli.Invocation) 
     let runner = mcp.stdio.Runner.new()
     let cache = Identities {}
     loop {
-        // next flushes queued replies before reading again, including at EOF.
         let event = runner.next(mut session) ?? return 1
         let .Some(message) = move event else { return 0 }
         if message is .CallTool(request) {
@@ -121,7 +177,7 @@ fn serve(mut provider: wug_vault.SessionProvider, mcp_call: wug_cli.Invocation) 
                         dispatch(mut provider, mut cache, inv, project_dir)
                     }
                 },
-                .None => issue(2, "USAGE"),
+                .None => mcp_usage_issue(request.arguments_raw),
             }
             let _ = session.reply_tool(request.id, mcp_result(response))
         }

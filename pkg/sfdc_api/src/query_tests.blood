@@ -254,3 +254,28 @@ test "query propagates transport errors instead of claiming partial data is comp
         assert result.rows == 0 && sfdc_core.Recorder.calls() == 2
     }
 }
+
+test "query handles unaliased SELECT COUNT(), AggregateResult, and query_page_step" {
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: r#"{"totalSize":1842,"done":true,"records":[]}"# },
+        .{ body: r#"{"totalSize":0,"done":true,"records":[]}"# },
+        .{ body: r#"{"totalSize":2500,"done":false,"nextRecordsUrl":"query/agg","records":[{"attributes":{"type":"AggregateResult"},"expr0":1}]}"# },
+        .{ body: r#"{"totalSize":2,"done":false,"nextRecordsUrl":"/services/data/v63.0/query/step-2","records":[{"attributes":{"type":"Account"},"Id":"001A"}]}"# },
+    ]
+    provide { sfdc_core.StubTransport(move replies) } {
+        let cnt = query("  select count( ) from Account ")
+        assert cnt.response.exit == 0 && cnt.rows == 1 && cnt.total_size == 1842
+        assert cnt.response.body == r#"[{"count":1842}]"# && sfdc_core.Recorder.last().batch_size == 0
+
+        let zero_cnt = query("SELECT COUNT() FROM Account WHERE Name = 'None'")
+        assert zero_cnt.response.exit == 0 && zero_cnt.rows == 1 && zero_cnt.response.body == r#"[{"count":0}]"#
+
+        let overflow = query("SELECT StageName, COUNT(Id) FROM Opportunity GROUP BY StageName")
+        assert overflow.response.exit == 5 && overflow.response.code == "E_AGGREGATE_TOO_LARGE"
+
+        let step = query_page_step("SELECT Id FROM Account", "", false, 2000)
+        assert step.response.exit == 0 && step.rows == 1 && step.response.body == r#"[{"Id":"001A"}]"#
+        assert (step.next_cursor ?? QueryCursor {}).locator == "query/step-2"
+        assert sfdc_core.Recorder.last().batch_size == 2000
+    }
+}

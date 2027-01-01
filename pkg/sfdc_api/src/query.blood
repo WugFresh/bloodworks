@@ -42,8 +42,78 @@ pub struct QueryPage {
     next_cursor: Option<QueryCursor> = .None
 }
 
-// Never forward a server URL. Accept only Salesforce query locators and
-// rebuild the path relative to the configured origin and API version.
+/// Detect unaliased `SELECT COUNT() FROM ...` queries (`records: []`, `totalSize: N`).
+pub fn is_unaliased_count_query(soql: str) -> bool {
+    let n = soql.len()
+    let i = 0u64
+    while i < n && std.text.is_ascii_space(soql.byte(i)) { i += 1 }
+    if i + 6 > n || !std.text.eq_ignore_ascii_case(soql[i..i + 6], "select") { return false }
+    i += 6
+    if i >= n || !std.text.is_ascii_space(soql.byte(i)) { return false }
+    while i < n && std.text.is_ascii_space(soql.byte(i)) { i += 1 }
+    if i + 5 > n || !std.text.eq_ignore_ascii_case(soql[i..i + 5], "count") { return false }
+    i += 5
+    while i < n && std.text.is_ascii_space(soql.byte(i)) { i += 1 }
+    if i >= n || soql.byte(i) != '(' { return false }
+    i += 1
+    while i < n && std.text.is_ascii_space(soql.byte(i)) { i += 1 }
+    if i >= n || soql.byte(i) != ')' { return false }
+    i += 1
+    if i >= n || !std.text.is_ascii_space(soql.byte(i)) { return false }
+    while i < n && std.text.is_ascii_space(soql.byte(i)) { i += 1 }
+    if i + 4 > n || !std.text.eq_ignore_ascii_case(soql[i..i + 4], "from") { return false }
+    i += 4
+    i < n && std.text.is_ascii_space(soql.byte(i))
+}
+
+/// Detect top-level `GROUP BY` or aggregate functions (`COUNT(x)`, `SUM(`, `AVG(`, `MIN(`, `MAX(`, `COUNT_DISTINCT(`).
+pub fn is_aggregate_query(soql: str) -> bool {
+    if is_unaliased_count_query(soql) { return false }
+    let n = soql.len()
+    let pos = 0u64
+    let depth = 0u64
+    let before_from = true
+    let prev_group = false
+    loop {
+        if pos >= n { break }
+        let b = soql.byte(pos)
+        if b == '\'' {
+            pos += 1
+            loop {
+                if pos >= n { return false }
+                if soql.byte(pos) == '\\' { pos += 2; continue }
+                if soql.byte(pos) == '\'' { pos += 1; break }
+                pos += 1
+            }
+            continue
+        }
+        if b == '(' { depth += 1; pos += 1; continue }
+        if b == ')' { if depth > 0 { depth -= 1 }; pos += 1; continue }
+        if std.text.is_ascii_alnum(b) || b == '_' {
+            let start = pos
+            while pos < n && (std.text.is_ascii_alnum(soql.byte(pos)) || soql.byte(pos) == '_') {
+                pos += 1
+            }
+            if depth == 0 {
+                let low = std.text.ascii_lower_str(soql[start..pos].clone())
+                if prev_group && low == "by" { return true }
+                prev_group = low == "group"
+                if low == "from" {
+                    before_from = false
+                } else if before_from && (low == "count" || low == "count_distinct"
+                    || low == "sum" || low == "avg" || low == "min" || low == "max") {
+                    let k = pos
+                    while k < n && std.text.is_ascii_space(soql.byte(k)) { k += 1 }
+                    if k < n && soql.byte(k) == '(' { return true }
+                }
+            }
+            continue
+        }
+        pos += 1
+    }
+    false
+}
+
 priv fn rest_locator(value: str) -> Option<str> {
     if value.is_empty() || value.len() > 512 { return .None }
     let parts = value.split("/")
@@ -188,20 +258,65 @@ priv fn rest_project(value: std.json.Cursor, mut row: std.bytes.Bytes, budget: u
 
 // Read one validated server page with borrowed cursors. The accumulator
 // contains only records that fit; reserve one byte for its closing bracket.
-priv fn rest_collect(body: str, cursor: QueryCursor, opts: QueryOptions, mut page: QueryPage, mut out: std.bytes.Bytes) -> bool
-    fails { std.json.Bad, ChildError }
-{
+@derive(Copy)
+priv enum CollectOutcome { Ok, Invalid, AggregateTooLarge }
+
+@derive(Copy)
+priv enum QueryShape { Rows, CountOnly, Aggregate }
+
+priv fn is_aggregate_row(row: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if row.get_field("attributes")? is .Some(attr) {
+        if attr.kind()? == .Object {
+            if attr.get_field("type")? is .Some(t) {
+                if (try t.as_str()) == .Ok("AggregateResult") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn rest_collect(
+    body: str,
+    cursor: QueryCursor,
+    opts: QueryOptions,
+    shape: QueryShape,
+    mut page: QueryPage,
+    mut out: std.bytes.Bytes,
+) -> CollectOutcome fails { std.json.Bad, ChildError } {
+    let count_only = shape is .CountOnly
+    let aggregate_hint = shape is .Aggregate
     let stream = std.json.Cursor.new(body)
-    let .Some(doc) = stream.next_doc()? else { return false }
-    if !stream.at_end() { return false }
+    let .Some(doc) = stream.next_doc()? else { return .Invalid }
+    if !stream.at_end() { return .Invalid }
     let done = doc.field("done")?.as_bool()?
     page.total_size = doc.field("totalSize")?.as_u64()?
     let records = doc.field("records")?
+    if count_only && cursor.locator.is_empty() {
+        if !done || records.next_elem()?.is_some() || cursor.skip > 1 { return .Invalid }
+        if cursor.skip == 1 {
+            page.next_cursor = .None
+            return .Ok
+        }
+        let cell = "{\"count\":${page.total_size}}"
+        if page.rows >= opts.max_rows || out.len() + 1 + cell.len() > opts.max_bytes {
+            page.next_cursor = .Some(QueryCursor { locator: "", skip: 0 })
+            page.truncated = true
+            return .Ok
+        }
+        out.push_str(cell)
+        page.rows = 1
+        page.next_cursor = .None
+        return .Ok
+    }
+    let saw_agg = aggregate_hint
     let index: u64 = 0
     let projected = std.bytes.Bytes.new()
     loop {
         let .Some(row) = records.next_elem()? else { break }
-        if row.kind()? != .Object { return false }
+        if row.kind()? != .Object { return .Invalid }
+        if is_aggregate_row(row)? { saw_agg = true }
         if index < cursor.skip {
             index += 1
             continue
@@ -214,7 +329,7 @@ priv fn rest_collect(body: str, cursor: QueryCursor, opts: QueryOptions, mut pag
            !rest_project(row, mut projected, opts.max_bytes - reserved, mut unfinished, true)? {
             page.next_cursor = .Some(QueryCursor { locator: cursor.locator.clone(), skip: index })
             page.truncated = true
-            return true
+            return .Ok
         }
         if separator != 0 { out.push_str(",") }
         out.push_bytes(projected.view_of())
@@ -222,14 +337,75 @@ priv fn rest_collect(body: str, cursor: QueryCursor, opts: QueryOptions, mut pag
         index += 1
         if unfinished { page.truncated_subqueries = true }
     }
-    if index < cursor.skip { return false }
+    if index < cursor.skip { return .Invalid }
+    if saw_agg && !done { return .AggregateTooLarge }
     if done {
         page.next_cursor = .None
     } else {
-        let .Some(locator) = rest_locator(doc.field("nextRecordsUrl")?.as_str()?) else { return false }
+        let .Some(locator) = rest_locator(doc.field("nextRecordsUrl")?.as_str()?) else { return .Invalid }
+        if saw_agg { return .AggregateTooLarge }
         page.next_cursor = .Some(QueryCursor { locator })
     }
-    true
+    .Ok
+}
+
+/// Validated single-page step shared by bounded `query()` and CLI `--all` streaming.
+pub fn query_page_step(
+    soql: str,
+    locator: str = "",
+    include_deleted: bool = false,
+    batch_size: u16 = 2000,
+    max_bytes: u64 = 67_108_864,
+) -> QueryPage needs { sfdc_core.Transport } {
+    if locator.is_empty() && soql.trim().is_empty() {
+        return QueryPage { response: rest_invalid("INVALID_QUERY_OPTIONS") }
+    }
+    let resolved_locator = if locator.is_empty() {
+        ""
+    } else {
+        let .Some(p) = rest_locator(locator) else {
+            return QueryPage { response: rest_invalid("INVALID_QUERY_CURSOR") }
+        }
+        p
+    }
+    let count_only = resolved_locator.is_empty() && is_unaliased_count_query(soql)
+    let agg = resolved_locator.is_empty() && is_aggregate_query(soql)
+    let path = if resolved_locator.is_empty() {
+        let p = if include_deleted { "queryAll?q=" } else { "query?q=" }
+        std.url.encode_component(mut p, soql)
+        p
+    } else {
+        resolved_locator.clone()
+    }
+    let eff_batch: u16 = if count_only || agg { 0 } else { batch_size }
+    let reply = rest_send(.{ path, batch_size: eff_batch })
+    if reply.exit != 0 { return QueryPage { response: reply } }
+    let page = QueryPage { response: sfdc_core.Response { status: reply.status } }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[")
+    let step_opts = QueryOptions {
+        include_deleted,
+        max_rows: 100_000,
+        max_bytes,
+        max_pages: 1,
+        cursor: QueryCursor { locator: resolved_locator, skip: 0 },
+    }
+    let shape: QueryShape = if count_only { .CountOnly } else if agg { .Aggregate } else { .Rows }
+    let outcome = rest_collect(reply.body, step_opts.cursor, step_opts, shape, mut page, mut out) ?? .Invalid
+    if outcome is .AggregateTooLarge {
+        return QueryPage { response: sfdc_core.Response { status: reply.status, exit: 5, code: "E_AGGREGATE_TOO_LARGE" } }
+    }
+    if !(outcome is .Ok) {
+        return QueryPage { response: sfdc_core.Response { status: reply.status, exit: 7, code: "INVALID_QUERY_RESPONSE" } }
+    }
+    page.truncated = page.next_cursor.is_some()
+    out.push_str("]")
+    let text: Option<str> = try out.to_str()
+    let .Some(body) = text else {
+        return QueryPage { response: sfdc_core.Response { exit: 7, code: "INVALID_QUERY_RESPONSE" } }
+    }
+    page.response.body = body
+    page
 }
 
 pub fn query(soql: str, options: QueryOptions = QueryOptions {}) -> QueryPage needs { sfdc_core.Transport } {
@@ -243,6 +419,8 @@ pub fn query(soql: str, options: QueryOptions = QueryOptions {}) -> QueryPage ne
         }
         cursor.locator = path
     }
+    let count_only = is_unaliased_count_query(soql)
+    let agg = is_aggregate_query(soql)
     let page = QueryPage { response: sfdc_core.Response {} }
     let out = std.bytes.Bytes.new()
     out.push_str("[")
@@ -256,10 +434,15 @@ pub fn query(soql: str, options: QueryOptions = QueryOptions {}) -> QueryPage ne
             path = if options.include_deleted { "queryAll?q=" } else { "query?q=" }
             std.url.encode_component(mut path, soql)
         }
-        let batch_size: u16 = if options.max_rows <= 200 { 200 } else { 0 }
+        let batch_size: u16 = if count_only || agg { 0 } else if options.max_rows <= 200 { 200 } else { 0 }
         let reply = rest_send(.{ path, batch_size })
         if reply.exit != 0 { return QueryPage { response: reply } }
-        if !(rest_collect(reply.body, cursor, options, mut page, mut out) ?? false) {
+        let shape: QueryShape = if count_only { .CountOnly } else if agg { .Aggregate } else { .Rows }
+        let outcome = rest_collect(reply.body, cursor, options, shape, mut page, mut out) ?? .Invalid
+        if outcome is .AggregateTooLarge {
+            return QueryPage { response: sfdc_core.Response { status: reply.status, exit: 5, code: "E_AGGREGATE_TOO_LARGE" } }
+        }
+        if !(outcome is .Ok) {
             return QueryPage { response: sfdc_core.Response { status: reply.status, exit: 7, code: "INVALID_QUERY_RESPONSE" } }
         }
         page.response.status = reply.status

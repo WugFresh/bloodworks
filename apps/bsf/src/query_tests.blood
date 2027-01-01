@@ -18,14 +18,17 @@ test "query command compacts sparse reordered rows and flags unfinished child pa
         let ctx = slice_context()
         ctx.lens.limits.max_rows = 2
         let soql = "SELECT Id,N,(SELECT Id FROM Contacts) FROM Account"
+        let tag = query_cursor_tag(ctx, false, soql)
         let response = run_query(ctx, ["q", soql.clone(), "--limit", "99"])
         let compact = response.compact()
         assert response.exit_code() == 0 && !compact.contains("attributes")
         assert compact.contains(r#""cols":["Id","N","Contacts"]"#)
         assert compact.contains(r#"["a",1234567890123456789.1234,null],["b",null,{"done":false,"records":[{"Id":1}],"truncated":true}]"#)
         assert compact.contains(r#""total":3"#) && compact.contains(r#""truncatedSubqueries":true"#)
-        assert compact.contains(r#""next_cursor":"1:query/two""#)
-        let resume = run_query(ctx, ["q", soql, "--cursor", "1:query/two"])
+        assert compact.contains("\"next_cursor\":\"$tag:1:query/two\"")
+        // Reject pasting a cursor onto a modified query or different org!
+        assert run_query(ctx, ["q", "SELECT Id FROM Account", "--cursor", "$tag:1:query/two"]).exit_code() == 2
+        let resume = run_query(ctx, ["q", soql, "--cursor", "$tag:1:query/two"])
         assert sfdc_core.Recorder.calls() == 3 && sfdc_core.Recorder.last().path == "query/two"
         assert resume.compact().contains(r#""rows":[["c"]]"#) && resume.compact().contains(r#""truncatedSubqueries":false"#)
     }
@@ -57,15 +60,16 @@ test "query command retains deeply nested child continuations when cutting the o
     let replies = Vec.filled<sfdc_core.Response>(2, .{ body })
     provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
         let ctx = slice_context()
-        ctx.lens.limits.max_output_bytes = 530
+        ctx.lens.limits.max_output_bytes = 550
         let soql = "SELECT Name,(SELECT Owner.Name,(SELECT Id FROM Tasks) FROM Contacts) FROM Account"
+        let tag = query_cursor_tag(ctx, false, soql)
         let page = run_query(ctx, ["q", soql.clone()])
         let compact = page.compact()
-        assert page.exit_code() == 0 && compact.len() < 530 && !compact.contains("attributes")
+        assert page.exit_code() == 0 && compact.len() < 550 && !compact.contains("attributes")
         assert compact.contains(r#""cols":["Name","Contacts"]"#)
         assert compact.contains(r#"[{"Owner":{"Name":null},"Tasks":{"done":true,"records":[],"nextRecordsUrl":"query/child-1","truncated":true}}]"#)
-        assert compact.contains(r#""next_cursor":"1:""#) && compact.contains(r#""truncatedSubqueries":true"#)
-        let resumed = run_query(ctx, ["q", soql, "--cursor", "1:"])
+        assert compact.contains("\"next_cursor\":\"$tag:1:\"") && compact.contains(r#""truncatedSubqueries":true"#)
+        let resumed = run_query(ctx, ["q", soql, "--cursor", "$tag:1:"])
         assert resumed.exit_code() == 0 && resumed.compact().contains(",[]]]")
         assert resumed.compact().contains(r#""truncatedSubqueries":false"#)
         assert sfdc_core.Recorder.calls() == 2
@@ -153,11 +157,13 @@ test "query command budgets full UTF-8 envelopes and resumes without skipping an
     let replies = Vec.filled<sfdc_core.Response>(3, .{ body })
     provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
         let ctx = slice_context()
-        ctx.lens.limits.max_output_bytes = 480
-        let result = run_query(ctx, ["q", "SELECT Name FROM Account"])
-        assert result.exit_code() == 0 && result.compact().len() < 480
-        assert result.compact().contains(r#""next_cursor":"1:""#) && result.compact().contains(r#""truncatedSubqueries":false"#)
-        let resumed = run_query(ctx, ["q", "SELECT Name FROM Account", "--cursor", "1:"])
+        ctx.lens.limits.max_output_bytes = 500
+        let soql = "SELECT Name FROM Account"
+        let tag = query_cursor_tag(ctx, false, soql)
+        let result = run_query(ctx, ["q", soql.clone()])
+        assert result.exit_code() == 0 && result.compact().len() < 500
+        assert result.compact().contains("\"next_cursor\":\"$tag:1:\"") && result.compact().contains(r#""truncatedSubqueries":false"#)
+        let resumed = run_query(ctx, ["q", soql, "--cursor", "$tag:1:"])
         assert resumed.exit_code() == 0 && resumed.compact().contains(r#""truncatedSubqueries":true"#)
         ctx.lens.limits.max_output_bytes = 100
         let tiny = run_query(ctx, ["q", "SELECT Name FROM Account"])
@@ -177,4 +183,42 @@ test "query command refuses ambiguous columns and server locator loops" {
         assert cycle.exit_code() == 7 && cycle.compact().contains("QUERY_CURSOR_LOOP")
         assert sfdc_core.Recorder.calls() == 3
     }
+}
+
+test "query command handles SELECT COUNT(), AggregateResult, E_AGGREGATE_TOO_LARGE, and 0-byte empty JSONL" {
+    let count_body = r#"{"totalSize":1842,"done":true,"records":[]}"#
+    let agg_body = r#"{"totalSize":2,"done":true,"records":[
+        {"attributes":{"type":"AggregateResult"},"StageName":"Prospecting","cnt":11,"expr0":55000.5},
+        {"attributes":{"type":"AggregateResult"},"StageName":"Closed Won","cnt":7,"expr0":120000.0}
+    ]}"#
+    let agg_overflow = r#"{"totalSize":2500,"done":false,"nextRecordsUrl":"query/agg-more","records":[
+        {"attributes":{"type":"AggregateResult"},"StageName":"Prospecting","cnt":2000}
+    ]}"#
+    let empty_body = r#"{"totalSize":0,"done":true,"records":[]}"#
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: count_body }, .{ body: agg_body }, .{ body: agg_overflow }, .{ body: empty_body },
+    ]
+    provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
+        let ctx = slice_context()
+        let cnt = run_query(ctx, ["q", "SELECT COUNT() FROM Account WHERE BillingState = 'TX'"])
+        assert cnt.exit_code() == 0
+        assert cnt.compact().contains(r#""cols":["count"],"rows":[[1842]]"#)
+        assert sfdc_core.Recorder.last().batch_size == 0
+
+        let agg = run_query(ctx, ["q", "SELECT StageName, COUNT(Id) cnt, SUM(Amount) FROM Opportunity GROUP BY StageName"])
+        assert agg.exit_code() == 0
+        assert agg.compact().contains(r#""cols":["StageName","cnt","expr0"]"#)
+        assert agg.compact().contains(r#"["Prospecting",11,55000.5]"#)
+        assert sfdc_core.Recorder.last().batch_size == 0
+
+        let too_large = run_query(ctx, ["q", "SELECT Name, COUNT(Id) FROM Account GROUP BY Name"])
+        assert too_large.exit_code() == 5 && too_large.compact().contains("E_AGGREGATE_TOO_LARGE")
+
+        let zero = run_query(ctx, ["q", "SELECT Id FROM Account WHERE Name = 'NoMatch'", "--jsonl"])
+        assert zero.exit_code() == 0
+        assert zero.emit(.Jsonl)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+    assert parse_mcp_tool("bsf_query", "q", ["--all"]).is_none()
+    assert parse_mcp_tool("bsf_query", "q", ["--out", "rows.csv"]).is_none()
 }

@@ -1,0 +1,305 @@
+namespace sfdc_api
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LayoutFieldRule {
+    pub name: str,
+    pub required_create: bool = false,
+    pub required_update: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RtPicklistField {
+    pub field_name: str,
+    pub values: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub controlling_map: Map<str, Vec<str>> = Map.new(),
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ValidationRuleItem {
+    pub id: str,
+    pub name: str,
+    pub active: bool = true,
+    @std.Json(omit_empty)
+    pub error_field: Option<str> = .None,
+    pub message: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FlowRuleItem {
+    pub api_name: str,
+    pub label: str = "",
+    pub process_type: str = "",
+    pub trigger_type: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TriggerRuleItem {
+    pub name: str,
+    pub events: Vec<str> = [],
+}
+
+/// Decode Salesforce's Base64 big-endian `validFor` bitmask against `controller_values`.
+/// Bit `k` (`byte[k / 8] & (0x80 >> (k % 8))`) indicates validity when controller == `controller_values[k]`.
+pub fn decode_valid_for_map(
+    controller_values: [str],
+    items: [sfdc_project.PicklistEntry],
+) -> Map<str, Vec<str>> {
+    let out = Map.new<str, Vec<str>>()
+    if controller_values.is_empty() || items.is_empty() { return out }
+    for item in items {
+        if !item.active { continue }
+        let .Some(vf) = item.valid_for else { continue }
+        if vf.is_empty() { continue }
+        for k in 0..controller_values.len() {
+            if sfdc_project.valid_for_matches(vf, k) {
+                let ctrl_val = controller_values[k].clone()
+                let bucket = out.lookup(ctrl_val) ?? []
+                bucket.push(item.value.clone())
+                out.insert(ctrl_val, move bucket)
+            }
+        }
+    }
+    out
+}
+
+priv fn collect_layout_sections(sections_val: std.json.Value, mut map: Map<str, LayoutFieldRule>) {
+    let .List { items: sections } = sections_val else { return }
+    for s in 0..sections.len() {
+        let sec = sections.get(s)
+        let .Some(rows_v) = sec.get_view("layoutRows") else { continue }
+        let .List { items: rows } = rows_v else { continue }
+        for r in 0..rows.len() {
+            let row = rows.get(r)
+            let .Some(items_v) = row.get_view("layoutItems") else { continue }
+            let .List { items: litems } = items_v else { continue }
+            for li in 0..litems.len() {
+                let litem = litems.get(li)
+                let req = (litem.get("required") ?? .Null) == .Bool(true)
+                if !req { continue }
+                let edit_new = (litem.get("editableForNew") ?? .Bool(true)) == .Bool(true)
+                let edit_upd = (litem.get("editableForUpdate") ?? .Bool(true)) == .Bool(true)
+                let .Some(comps_v) = litem.get_view("layoutComponents") else { continue }
+                let .List { items: comps } = comps_v else { continue }
+                for c in 0..comps.len() {
+                    let comp = comps.get(c)
+                    let .Some(val_v) = comp.get_view("value") else { continue }
+                    let .Str(fname) = val_v else { continue }
+                    if !rest_name(fname) { continue }
+                    let prev = map.lookup(fname) ?? LayoutFieldRule { name: fname.clone() }
+                    prev.required_create = prev.required_create || edit_new
+                    prev.required_update = prev.required_update || edit_upd
+                    map.insert(fname.clone(), move prev)
+                }
+            }
+        }
+    }
+}
+
+/// Fetch page-layout required fields (`GET sobjects/<SObject>/describe/layouts[/<rtId>]`).
+pub fn fetch_layout_required(object: str, record_type_id: str) -> Option<Vec<LayoutFieldRule>>
+    needs { sfdc_core.Transport }
+{
+    if !rest_name(object) { return .None }
+    let path = if !record_type_id.is_empty() && rest_id(record_type_id) {
+        "sobjects/$object/describe/layouts/$record_type_id"
+    } else {
+        "sobjects/$object/describe/layouts"
+    }
+    let rep = rest_send(.{ path })
+    if rep.exit != 0 { return .None }
+    let .Ok(root) = try std.json.Value.parse(rep.body) else { return .None }
+    let map = Map.new<str, LayoutFieldRule>()
+    if root.get_view("editLayoutSections") is .Some(sec) {
+        collect_layout_sections(sec.to_owned(), mut map)
+    } else if root.get_view("layouts") is .Some(layouts_v) {
+        if layouts_v is .List { items } && items.len() > 0 {
+            if items.get(0).get_view("editLayoutSections") is .Some(sec0) {
+                collect_layout_sections(sec0.to_owned(), mut map)
+            }
+        }
+    }
+    let out = Vec.new<LayoutFieldRule>()
+    for (_k, rule) in map.entries() { out.push(rule.clone()) }
+    .Some(out)
+}
+
+/// Fetch Quick Action layout required fields (`GET sobjects/<SObject>/quickActions/<action>/describe`).
+pub fn fetch_quick_action_required(object: str, action_name: str) -> Option<Vec<LayoutFieldRule>>
+    needs { sfdc_core.Transport }
+{
+    if !rest_name(object) || !rest_name(action_name) { return .None }
+    let rep = rest_send(.{ path: "sobjects/$object/quickActions/$action_name/describe" })
+    if rep.exit != 0 { return .None }
+    let .Ok(root) = try std.json.Value.parse(rep.body) else { return .None }
+    let .Some(layout_v) = root.get_view("layout") else { return .None }
+    let map = Map.new<str, LayoutFieldRule>()
+    if layout_v.get_view("layoutRows") is .Some(rows_v) {
+        let sec = std.json.object()
+        sec.push("layoutRows", rows_v.to_owned())
+        let arr = std.buf.new<std.json.Value>()
+        arr.push(sec.finish())
+        collect_layout_sections(.List(arr), mut map)
+    }
+    let out = Vec.new<LayoutFieldRule>()
+    for (_k, rule) in map.entries() { out.push(rule.clone()) }
+    .Some(out)
+}
+
+/// Fetch record-type-scoped picklist values via UI-API accelerator (`GET ui-api/object-info/<SObject>/picklist-values/<rtId>`).
+pub fn fetch_ui_api_picklists(object: str, record_type_id: str) -> Option<Vec<RtPicklistField>>
+    needs { sfdc_core.Transport }
+{
+    if !rest_name(object) || !rest_id(record_type_id) { return .None }
+    let rep = rest_send(.{ path: "ui-api/object-info/$object/picklist-values/$record_type_id" })
+    if rep.exit != 0 { return .None }
+    let .Ok(root) = try std.json.Value.parse(rep.body) else { return .None }
+    let .Some(p_obj) = root.get_view("picklistFieldValues") else { return .None }
+    let .Object { keys, values } = p_obj else { return .None }
+    let out = Vec.new<RtPicklistField>()
+    for i in 0..keys.len() {
+        let fname = keys.get(i)
+        if !rest_name(fname) { continue }
+        let f_node = values.get(i)
+        let idx_to_ctrl = Map.new<i64, str>()
+        if f_node.get_view("controllerValues") is .Some(cv) {
+            if cv is .Object { keys: ckeys, values: cvals } {
+                for c in 0..ckeys.len() {
+                    let parsed_c: Option<i64> = try std.num.parse_i64(cvals.get(c).encode())
+                    if parsed_c is .Some(c_idx) {
+                        idx_to_ctrl.insert(c_idx, ckeys.get(c).clone())
+                    }
+                }
+            }
+        }
+        let vals = Vec.new<str>()
+        let ctrl_map = Map.new<str, Vec<str>>()
+        if f_node.get_view("values") is .Some(vv) {
+            if vv is .List { items } {
+                for v_i in 0..items.len() {
+                    let entry = items.get(v_i)
+                    let .Some(val_v) = entry.get_view("value") else { continue }
+                    let .Str(val_s) = val_v else { continue }
+                    if vals.len() < 128 { vals.push(val_s.clone()) }
+                    if entry.get_view("validFor") is .Some(vf_list) {
+                        if vf_list is .List { items: vf_items } {
+                            for m in 0..vf_items.len() {
+                                let parsed_m: Option<i64> = try std.num.parse_i64(vf_items.get(m).encode())
+                                if parsed_m is .Some(c_idx) {
+                                    if idx_to_ctrl.lookup(c_idx) is .Some(ctrl_key) {
+                                        let bucket = ctrl_map.lookup(ctrl_key) ?? []
+                                        bucket.push(val_s.clone())
+                                        ctrl_map.insert(ctrl_key, move bucket)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(RtPicklistField { field_name: fname.clone(), values: vals, controlling_map: ctrl_map })
+    }
+    .Some(out)
+}
+
+/// Query active ValidationRule definitions on `object` (never selecting Metadata so multi-row Tooling queries succeed).
+pub fn fetch_validation_rules(object: str, field_filter: str = "") -> (sfdc_core.Response, Vec<ValidationRuleItem>)
+    needs { sfdc_core.Transport }
+{
+    if !rest_name(object) { return (rest_invalid("INVALID_OBJECT"), []) }
+    let soql = "SELECT Id, ValidationName, Active, ErrorDisplayField, ErrorMessage, Description FROM ValidationRule WHERE EntityDefinition.QualifiedApiName = '$object' AND Active = true"
+    let path = "tooling/query?q="
+    std.url.encode_component(mut path, soql)
+    let rep = rest_send(.{ path })
+    if rep.exit != 0 { return (rep, []) }
+    let .Ok(root) = try std.json.Value.parse(rep.body) else {
+        return (sfdc_core.Response { status: rep.status, exit: 7, code: "E_RESPONSE" }, [])
+    }
+    let .Some(recs_v) = root.get_view("records") else {
+        return (sfdc_core.Response { status: rep.status, exit: 7, code: "E_RESPONSE" }, [])
+    }
+    let .List { items } = recs_v else {
+        return (sfdc_core.Response { status: rep.status, exit: 7, code: "E_RESPONSE" }, [])
+    }
+    let f_low = std.text.ascii_lower_str(field_filter)
+    let out = Vec.new<ValidationRuleItem>()
+    for i in 0..items.len() {
+        let rec = items.get(i)
+        let id = if rec.get_view("Id") is .Some(iv) { if iv is .Str(s) { s.clone() } else { "" } } else { "" }
+        let name = if rec.get_view("ValidationName") is .Some(nv) { if nv is .Str(s) { s.clone() } else { "" } } else { "" }
+        if name.is_empty() { continue }
+        let err_field: Option<str> = if rec.get_view("ErrorDisplayField") is .Some(ev) {
+            if ev is .Str(s) && !s.is_empty() { .Some(s.clone()) } else { .None }
+        } else { .None }
+        let raw_msg = if rec.get_view("ErrorMessage") is .Some(mv) { if mv is .Str(s) { s.clone() } else { "" } } else { "" }
+        let desc = if rec.get_view("Description") is .Some(dv) { if dv is .Str(s) { s.clone() } else { "" } } else { "" }
+        if !f_low.is_empty() {
+            let ef_match = if err_field is .Some(ef) { std.text.ascii_lower_str(ef).contains(f_low) } else { false }
+            let msg_match = std.text.ascii_lower_str(raw_msg).contains(f_low) || std.text.ascii_lower_str(desc).contains(f_low) || std.text.ascii_lower_str(name).contains(f_low)
+            if !ef_match && !msg_match { continue }
+        }
+        out.push(ValidationRuleItem {
+            id,
+            name,
+            active: true,
+            error_field: err_field,
+            message: tooling_short(raw_msg, 256),
+        })
+    }
+    (rep, out)
+}
+
+pub fn fetch_active_flows(object: str) -> (sfdc_core.Response, Vec<FlowRuleItem>)
+    needs { sfdc_core.Transport }
+{
+    if !rest_name(object) { return (rest_invalid("INVALID_OBJECT"), []) }
+    let soql = "SELECT ApiName, Label, ProcessType, TriggerType FROM FlowDefinitionView WHERE TriggerObjectOrEvent.QualifiedApiName = '$object' AND IsActive = true LIMIT 100"
+    let step = query_page_step(soql, "", false, 0)
+    if step.response.exit != 0 { return (step.response, []) }
+    let .Ok(rows) = try std.json.decode<Vec<std.json.Value>>(step.response.body) else {
+        return (sfdc_core.Response { exit: 7, code: "E_RESPONSE" }, [])
+    }
+    let out = Vec.new<FlowRuleItem>()
+    for row in rows {
+        let api = if row.get_view("ApiName") is .Some(av) { if av is .Str(s) { s.clone() } else { "" } } else { "" }
+        if api.is_empty() { continue }
+        let label = if row.get_view("Label") is .Some(lv) { if lv is .Str(s) { s.clone() } else { "" } } else { "" }
+        let ptype = if row.get_view("ProcessType") is .Some(pv) { if pv is .Str(s) { s.clone() } else { "" } } else { "" }
+        let ttype = if row.get_view("TriggerType") is .Some(tv) { if tv is .Str(s) { s.clone() } else { "" } } else { "" }
+        out.push(FlowRuleItem { api_name: api, label, process_type: ptype, trigger_type: ttype })
+    }
+    (step.response, out)
+}
+
+pub fn fetch_active_triggers(object: str) -> (sfdc_core.Response, Vec<TriggerRuleItem>)
+    needs { sfdc_core.Transport }
+{
+    if !rest_name(object) { return (rest_invalid("INVALID_OBJECT"), []) }
+    let soql = "SELECT Name, UsageBeforeInsert, UsageAfterInsert, UsageBeforeUpdate, UsageAfterUpdate, UsageBeforeDelete, UsageAfterDelete FROM ApexTrigger WHERE TableEnumOrId = '$object' AND Status = 'Active' LIMIT 100"
+    let step = query_page_step(soql, "", false, 0)
+    if step.response.exit != 0 { return (step.response, []) }
+    let .Ok(rows) = try std.json.decode<Vec<std.json.Value>>(step.response.body) else {
+        return (sfdc_core.Response { exit: 7, code: "E_RESPONSE" }, [])
+    }
+    let out = Vec.new<TriggerRuleItem>()
+    for row in rows {
+        let name = if row.get_view("Name") is .Some(nv) { if nv is .Str(s) { s.clone() } else { "" } } else { "" }
+        if name.is_empty() { continue }
+        let events = Vec.new<str>()
+        for (col, tag) in [
+            ("UsageBeforeInsert", "beforeInsert"), ("UsageAfterInsert", "afterInsert"),
+            ("UsageBeforeUpdate", "beforeUpdate"), ("UsageAfterUpdate", "afterUpdate"),
+            ("UsageBeforeDelete", "beforeDelete"), ("UsageAfterDelete", "afterDelete"),
+        ] {
+            if (row.get(col) ?? .Null) == .Bool(true) { events.push(tag.clone()) }
+        }
+        out.push(TriggerRuleItem { name, events })
+    }
+    (step.response, out)
+}

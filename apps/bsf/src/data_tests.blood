@@ -161,7 +161,6 @@ test "data rejects malformed or ambiguous batches before any mutation" {
         ("data upsert", ["Account", "Ext__c", "key"], r#"[{"Ext__c":"key"}]"#),
         ("data delete", ["Account"], r#"["001000000000001","invalid"]"#),
         ("data delete", ["Account", "001000000000001"], "[]"),
-        ("data get", ["Account", "001000000000001"], "{}"),
     ]
     provide { DataHarness, sfdc_core.StubTransport([]) } {
         for example in cases {
@@ -169,7 +168,136 @@ test "data rejects malformed or ambiguous batches before any mutation" {
             call.input = .Some(example.2.clone())
             assert data_command(data_context(), call).exit_code() == 2
         }
+        // data get is rejected on destructive bsf_data and lives on read-only bsf_query.
+        assert parse_mcp_tool("bsf_data", "data get", ["Account", "001000000000001"]).is_none()
+        let .Some(get_call) = parse_mcp_tool("bsf_query", "data get", ["Account", "001000000000001"]) else { assert false; return }
+        get_call.input = .Some("{}")
+        assert data_command(data_context(), get_call).exit_code() == 2
         assert sfdc_core.Recorder.calls() == 0
+    }
+}
+
+test "record plan mints digest-bound ticket and record apply compiles ContentNote and rolls back on inner 400" {
+    let ctx = data_context()
+    ctx.scope.user_id = "005000000000001AAA"
+    let plan_json = r#"{"steps":[
+        {"id":"opp","op":"update","object":"Opportunity","recordId":"006000000000001AAA","fields":{"StageName":"Proposal"}},
+        {"id":"note1","op":"note","parent":"@opp","title":"Call Summary","body":"Line 1 & <tag>\nLine 2"}
+    ]}"#
+    let opp_desc = r#"{"name":"Opportunity","keyPrefix":"006","fields":[
+        {"name":"Id","type":"id","nillable":false,"createable":false,"updateable":false,"defaultedOnCreate":true,"calculated":false},
+        {"name":"StageName","type":"picklist","nillable":false,"createable":true,"updateable":true,"defaultedOnCreate":false,"calculated":false,"restrictedPicklist":true,"picklistValues":[{"value":"Proposal","active":true}]}
+    ]}"#
+    let plan_replies: Vec<sfdc_core.Response> = [
+        .{ body: opp_desc },
+        .{ exit: 5, code: "NOT_FOUND" },
+        .{ body: r#"{"done":true,"totalSize":1,"records":[{"RecordId":"006000000000001AAA","HasEditAccess":true}]}"# },
+        .{ body: r#"{"StageName":"Prospecting"}"# },
+    ]
+    provide { DataHarness, sfdc_core.StubTransport(move plan_replies) } {
+        let .Some(plan_call) = parse_mcp_tool("bsf_query", "record plan", []) else { assert false; return }
+        plan_call.input = .Some(plan_json.clone())
+        let planned = record_command(ctx, plan_call)
+        assert planned.exit_code() == 0
+        let p_data = std.json.Value.parse(planned.compact())?.get("data")?
+        assert p_data.get("ready")? == .Bool(true)
+        assert p_data.get("subrequests")?.encode() == "3"
+        let ticket = p_data.get("writeTicket")?.as_str() ?? ""
+        assert ticket.starts_with("wt1:")
+
+        // Mutated plan with same ticket is rejected before any network write!
+        provide { sfdc_core.StubTransport([]) } {
+            let .Some(bad_apply) = parse_mcp_tool("bsf_data", "record apply", ["--ticket", ticket.clone()]) else { assert false; return }
+            bad_apply.input = .Some(r#"{"steps":[{"id":"opp","op":"update","object":"Opportunity","recordId":"006000000000001AAA","fields":{"StageName":"Closed Won"}}]}"#)
+            let rejected = record_command(ctx, bad_apply)
+            assert rejected.exit_code() == 4 && rejected.compact().contains("E_TICKET_INVALID")
+            assert sfdc_core.Recorder.calls() == 0
+        }
+
+        // Valid ticket executes POST composite with allOrNone: true and concrete LinkedEntityId on PATCH ref!
+        let ok_comp = r#"{"compositeResponse":[
+            {"referenceId":"opp","httpStatusCode":204,"body":null},
+            {"referenceId":"note1_note","httpStatusCode":201,"body":{"id":"069000000000001AAA","success":true}},
+            {"referenceId":"note1","httpStatusCode":201,"body":{"id":"06A000000000001AAA","success":true}}
+        ]}"#
+        provide { sfdc_core.StubTransport([.{ body: ok_comp }]) } {
+            let .Some(apply_call) = parse_mcp_tool("bsf_data", "record apply", ["--ticket", ticket.clone()]) else { assert false; return }
+            apply_call.input = .Some(plan_json.clone())
+            let applied = record_command(ctx, apply_call)
+            assert applied.exit_code() == 0
+            let req = sfdc_core.Recorder.last()
+            assert req.method == .Post && req.path == "composite"
+            assert req.body.contains("\"allOrNone\":true")
+            // PATCH returns 204 null body, so note's LinkedEntityId uses concrete recordId directly!
+            assert req.body.contains("\"LinkedEntityId\":\"006000000000001AAA\"")
+            assert req.body.contains("\"Visibility\":\"InternalUsers\"")
+            // XHTML-escaped Base64 ContentNote: "<p>Line 1 &amp; &lt;tag&gt;<br/>Line 2</p>"
+            let expected_b64 = std.enc.base64_str(std.bytes.of_str("<p>Line 1 &amp; &lt;tag&gt;<br/>Line 2</p>"), .Standard)
+            assert req.body.contains(expected_b64)
+        }
+
+        // Inner subrequest 400 fails closed as COMPOSITE_ROLLED_BACK (exit 8) and names matching ValidationRule!
+        let fail_comp = r#"{"compositeResponse":[
+            {"referenceId":"opp","httpStatusCode":400,"body":[{"errorCode":"FIELD_CUSTOM_VALIDATION_EXCEPTION","message":"Stage requires Amount","fields":["Amount"]}]},
+            {"referenceId":"note1_note","httpStatusCode":400,"body":[{"errorCode":"PROCESSING_HALTED","message":"halted","fields":[]}]},
+            {"referenceId":"note1","httpStatusCode":400,"body":[{"errorCode":"PROCESSING_HALTED","message":"halted","fields":[]}]}
+        ]}"#
+        let vr_resp = r#"{"done":true,"totalSize":1,"records":[{"ValidationName":"Require_Amount_On_Proposal","ErrorDisplayField":"Amount","ErrorMessage":"Stage requires Amount"}]}"#
+        provide { sfdc_core.StubTransport([.{ body: fail_comp }, .{ body: vr_resp }]) } {
+            let .Some(apply_fail) = parse_mcp_tool("bsf_data", "record apply", ["--ticket", ticket.clone()]) else { assert false; return }
+            apply_fail.input = .Some(plan_json.clone())
+            let rolled = record_command(ctx, apply_fail)
+            assert rolled.exit_code() == 8
+            let err_v = std.json.Value.parse(rolled.compact())?.get("error")?
+            assert err_v.get("code")? == .Str("COMPOSITE_ROLLED_BACK")
+            assert err_v.get("sfCode")? == .Str("FIELD_CUSTOM_VALIDATION_EXCEPTION")
+            assert err_v.get("details")?.get("failedStep")? == .Str("opp")
+            assert err_v.get("details")?.get("validationRules")?.at(0)? == .Str("Require_Amount_On_Proposal")
+        }
+
+        // Exit 77 writes payload-free SHA-256 probe sidecar and record reconcile recovers status!
+        let intent_hex = "0123456789abcdef0123456789abcdef"
+        ctx.state = if std.os.target() is .Windows { "C:\\bsf_state" } else { "/bsf_state" }
+        let .Ok((_, plan_sha)) = parse_plan_steps(plan_json) else { assert false; return }
+        let ticket_st = mint_write_ticket(ctx, 0, plan_sha)
+        provide { sfdc_core.StubTransport([.{ exit: 77, code: "OUTCOME_UNKNOWN", intent_id: intent_hex.clone() }]) } {
+            let .Some(apply_77) = parse_mcp_tool("bsf_data", "record apply", ["--ticket", ticket_st]) else { assert false; return }
+            apply_77.input = .Some(plan_json)
+            let unk = record_command(ctx, apply_77)
+            assert unk.exit_code() == 77
+            assert unk.compact().contains("bsf record reconcile --intent $intent_hex")
+        }
+        provide { sfdc_core.StubTransport([.{ body: r#"{"StageName":"Proposal"}"# }]) } {
+            let .Some(rec_call) = parse_mcp_tool("bsf_data", "record reconcile", ["--intent", intent_hex]) else { assert false; return }
+            let rec_res = record_command(ctx, rec_call)
+            assert rec_res.exit_code() == 0
+            let rec_data = std.json.Value.parse(rec_res.compact())?.get("data")?
+            assert rec_data.get("status")? == .Str("committed")
+            assert rec_data.get("safeToRetry")? == .Bool(false)
+        }
+    }
+}
+
+test "record plan rejects Task combining Lead WhoId and WhatId and caller-supplied URLs" {
+    let ctx = data_context()
+    let task_desc = r#"{"name":"Task","keyPrefix":"00T","fields":[
+        {"name":"Subject","type":"string","nillable":false,"createable":true,"updateable":true,"defaultedOnCreate":false,"calculated":false},
+        {"name":"WhoId","type":"reference","nillable":true,"createable":true,"updateable":true,"defaultedOnCreate":false,"calculated":false},
+        {"name":"WhatId","type":"reference","nillable":true,"createable":true,"updateable":true,"defaultedOnCreate":false,"calculated":false}
+    ]}"#
+    provide { DataHarness, sfdc_core.StubTransport([.{ body: task_desc }, .{ exit: 5, code: "NOT_FOUND" }]) } {
+        let .Some(url_call) = parse_mcp_tool("bsf_query", "record plan", []) else { assert false; return }
+        url_call.input = .Some(r#"{"steps":[{"op":"create","object":"Task","url":"/services/data/v63.0/tooling","fields":{"Subject":"Hi"}}]}"#)
+        let url_rep = record_command(ctx, url_call)
+        assert url_rep.exit_code() == 2 && url_rep.compact().contains("E_FORBIDDEN_STEP_URL")
+
+        let .Some(lead_task) = parse_mcp_tool("bsf_query", "record plan", []) else { assert false; return }
+        lead_task.input = .Some(r#"{"steps":[{"op":"create","object":"Task","fields":{"Subject":"Follow up","WhoId":"00Q000000000001AAA","WhatId":"001000000000001AAA"}}]}"#)
+        let lt_rep = record_command(ctx, lead_task)
+        assert lt_rep.exit_code() == 0
+        let lt_data = std.json.Value.parse(lt_rep.compact())?.get("data")?
+        assert lt_data.get("ready")? == .Bool(false)
+        assert lt_data.get("invalid")?.at(0)?.get("field")? == .Str("WhatId")
     }
 }
 

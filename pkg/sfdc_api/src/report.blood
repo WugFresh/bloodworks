@@ -1,0 +1,278 @@
+namespace sfdc_api
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReportColumnInfo {
+    pub key: str,
+    pub label: str,
+    pub data_type: str,
+    @std.Json(omit_empty)
+    pub entity_column_name: str = "",
+    pub filterable: bool = false,
+    @std.Json(omit_empty)
+    pub filter_values: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ReportTypeItem {
+    pub report_type: str,
+    pub label: str,
+    @std.Json(omit_empty)
+    pub category: str = "",
+}
+
+pub fn valid_report_id(id: str) -> bool {
+    if (id.len() != 15 && id.len() != 18) || !id.starts_with("00O") { return false }
+    for i in 3..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn valid_report_folder_id(id: str) -> bool {
+    if id.len() != 15 && id.len() != 18 { return false }
+    if !id.starts_with("00l") && !id.starts_with("005") { return false }
+    for i in 3..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn valid_report_type_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 80 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '$' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+/// Build a deterministic Salesforce DeveloperName (`[A-Za-z][A-Za-z0-9_]{0,39}`) with a 6-hex suffix.
+pub fn sanitize_report_developer_name(name: str, seed: str) -> str {
+    let base = std.bytes.Bytes.new()
+    let prev_under = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            if base.len() == 0 && b >= '0' && b <= '9' {
+                base.push_byte('R')
+            }
+            base.push_byte(b)
+            prev_under = false
+        } else if base.len() > 0 && !prev_under {
+            base.push_byte('_')
+            prev_under = true
+        }
+        if base.len() >= 31 { break }
+    }
+    let clean_opt: Option<str> = try base.to_str()
+    let clean = clean_opt ?? ""
+    while clean.ends_with("_") && clean.len() > 0 {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    if clean.is_empty() { clean = "Bsf_Report" }
+
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("$name|$seed"))
+    let digest = h.finish()
+    let suf_str = std.enc.hex_str(digest[0..3])
+    "${clean}_${suf_str}"
+}
+
+priv fn escape_report_like(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32 { continue }
+        if b == '\'' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '%' || b == '_' {
+            continue
+        } else {
+            out.push_byte(b)
+        }
+        if out.len() >= 80 { break }
+    }
+    let res_opt: Option<str> = try out.to_str()
+    res_opt ?? ""
+}
+
+priv fn escape_report_literal(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32 { continue }
+        if b == '\'' || b == '\\' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        if out.len() >= 80 { break }
+    }
+    let res_opt: Option<str> = try out.to_str()
+    res_opt ?? ""
+}
+
+pub fn list_reports(search: str, folder: str, limit: u64) -> sfdc_core.Response
+    needs { sfdc_core.Transport }
+{
+    let cap = if limit == 0 || limit > 200 { 50u64 } else { limit }
+    let clauses = Vec.new<str>()
+    let clean_s = escape_report_like(search.trim())
+    if !clean_s.is_empty() {
+        clauses.push("(Name LIKE '%$clean_s%' OR DeveloperName LIKE '%$clean_s%')")
+    }
+    let clean_f = escape_report_literal(folder.trim())
+    if !clean_f.is_empty() {
+        clauses.push("FolderName = '$clean_f'")
+    }
+    let where_part = if clauses.is_empty() { "" } else { " WHERE ${std.text.join(clauses, " AND ")}" }
+    let soql = "SELECT Id, Name, DeveloperName, FolderName, Format, LastRunDate FROM Report${where_part} ORDER BY LastRunDate DESC NULLS LAST, Name ASC LIMIT $cap"
+    query_page_step(soql, "", false, 0).response
+}
+
+pub fn resolve_report_id_by_dev_name(dev_name: str) -> Option<str>
+    needs { sfdc_core.Transport }
+{
+    if valid_report_id(dev_name) { return .Some(dev_name.clone()) }
+    if !valid_report_type_key(dev_name) { return .None }
+    let clean = escape_report_literal(dev_name)
+    let soql = "SELECT Id FROM Report WHERE DeveloperName = '$clean' LIMIT 1"
+    let step = query_page_step(soql, "", false, 0)
+    if step.response.exit != 0 { return .None }
+    let .Ok(rows) = try std.json.decode<Vec<std.json.Value>>(step.response.body) else { return .None }
+    if rows.is_empty() { return .None }
+    if rows[0].get_view("Id") is .Some(iv) && iv is .Str(s) && valid_report_id(s) {
+        return .Some(s.clone())
+    }
+    .None
+}
+
+pub fn fetch_report_types() -> sfdc_core.Response needs { sfdc_core.Transport } {
+    rest_send(.{ path: "analytics/reportTypes" })
+}
+
+pub fn parse_report_types(body: str) -> Vec<ReportTypeItem> {
+    let out = Vec.new<ReportTypeItem>()
+    let .Ok(root) = try std.json.Value.parse(body) else { return out }
+    let .List { items: groups } = root else { return out }
+    for g_idx in 0..groups.len() {
+        let grp = groups.get(g_idx)
+        let cat_label = if grp.get_view("label") is .Some(lv) && lv is .Str(s) { s.clone() } else { "" }
+        if grp.get_view("reportTypes") is .Some(rts) {
+            if rts is .List { items: rt_items } {
+                for r_idx in 0..rt_items.len() {
+                    let rt = rt_items.get(r_idx)
+                    let key = if rt.get_view("type") is .Some(tv) && tv is .Str(s) { s.clone() } else { "" }
+                    let lbl = if rt.get_view("label") is .Some(rlv) && rlv is .Str(s) { s.clone() } else { key.clone() }
+                    if !key.is_empty() {
+                        out.push(ReportTypeItem { report_type: key, label: lbl, category: cat_label.clone() })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn fetch_report_type_describe(report_type: str) -> sfdc_core.Response
+    needs { sfdc_core.Transport }
+{
+    if !valid_report_type_key(report_type) { return rest_invalid("INVALID_REPORT_TYPE") }
+    let path = "analytics/reportTypes/"
+    std.url.encode_component(mut path, report_type)
+    rest_send(.{ path })
+}
+
+pub fn parse_report_type_columns(body: str) -> Vec<ReportColumnInfo> {
+    let out = Vec.new<ReportColumnInfo>()
+    let .Ok(root) = try std.json.Value.parse(body) else { return out }
+    let cats_opt = if root.get_view("reportTypeMetadata") is .Some(mv) {
+        mv.get_view("categories")
+    } else {
+        root.get_view("categories")
+    }
+    let .Some(cats_v) = cats_opt else { return out }
+    let .List { items: cats } = cats_v else { return out }
+    let seen = Set.new<str>()
+    for c_idx in 0..cats.len() {
+        let cat = cats.get(c_idx)
+        let .Some(cols_v) = cat.get_view("columns") else { continue }
+        let .Object { keys, values } = cols_v else { continue }
+        for k_idx in 0..keys.len() {
+            let col_key = keys.get(k_idx).clone()
+            if !seen.insert(col_key.clone()) { continue }
+            let col_obj = values.get(k_idx)
+            let label = if col_obj.get_view("label") is .Some(lv) && lv is .Str(s) { s.clone() } else { col_key.clone() }
+            let dtype = if col_obj.get_view("dataType") is .Some(dv) && dv is .Str(s) { s.clone() } else { "string" }
+            let entity = if col_obj.get_view("entityColumnName") is .Some(ev) && ev is .Str(s) { s.clone() } else { "" }
+            let filterable = (col_obj.get("filterable") ?? .Null) == .Bool(true)
+            let fvals = Vec.new<str>()
+            if col_obj.get_view("filterValues") is .Some(fvv) {
+                if fvv is .List { items: fv_items } {
+                    for f_i in 0..fv_items.len() {
+                        if f_i >= 50 { break }
+                        let f_it = fv_items.get(f_i)
+                        if f_it.get_view("name") is .Some(nv) && nv is .Str(ns) {
+                            fvals.push(ns.clone())
+                        } else if f_it is .Str(raw_s) {
+                            fvals.push(raw_s.clone())
+                        }
+                    }
+                }
+            }
+            out.push(ReportColumnInfo {
+                key: col_key, label, data_type: dtype,
+                entity_column_name: entity, filterable, filter_values: fvals,
+            })
+        }
+    }
+    out
+}
+
+pub fn describe_report(report_id: str) -> sfdc_core.Response needs { sfdc_core.Transport } {
+    if !valid_report_id(report_id) { return rest_invalid("INVALID_REPORT_ID") }
+    rest_send(.{ path: "analytics/reports/$report_id/describe" })
+}
+
+pub fn run_report(report_id: str, include_details: bool, override_body_json: str = "") -> sfdc_core.Response
+    needs { sfdc_core.Transport }
+{
+    if !valid_report_id(report_id) { return rest_invalid("INVALID_REPORT_ID") }
+    if override_body_json.is_empty() {
+        return rest_send(.{
+            path: "analytics/reports/$report_id?includeDetails=$include_details",
+            timeout_tier: .Some(.LongRead),
+        })
+    }
+    rest_send(.{
+        method: .Post,
+        path: "analytics/reports/$report_id",
+        body: override_body_json.clone(),
+        timeout_tier: .Some(.LongRead),
+    })
+}
+
+pub fn clone_report(template_id: str, body_json: str) -> sfdc_core.Response
+    needs { sfdc_core.Transport }
+{
+    if !valid_report_id(template_id) { return rest_invalid("INVALID_REPORT_ID") }
+    rest_send(.{
+        method: .Post,
+        path: "analytics/reports?cloneId=$template_id",
+        body: body_json.clone(),
+    })
+}
+
+pub fn create_report(body_json: str) -> sfdc_core.Response
+    needs { sfdc_core.Transport }
+{
+    rest_send(.{
+        method: .Post,
+        path: "analytics/reports",
+        body: body_json.clone(),
+    })
+}

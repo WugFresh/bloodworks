@@ -56,16 +56,42 @@ fn Reply.compact_len(reply: Reply) -> u64 { reply.json.len() }
 fn Reply.exit_code(reply: Reply) -> u8 { reply.status }
 fn Reply.session_expired(reply: Reply) -> bool { reply.status == 3 && reply.code == "E_SESSION" }
 
+fn hex_lower(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_empty_grid_envelope(raw_json: str) -> bool {
+    let .Ok(root) = try std.json.Value.parse(raw_json) else { return false }
+    if root.get_view("meta") is .Some(meta) {
+        if (meta.get("truncated") ?? .Null) == .Bool(true) { return false }
+        if (meta.get("truncatedSubqueries") ?? .Null) == .Bool(true) { return false }
+    }
+    let .Some(data) = root.get_view("data") else { return false }
+    if data.get_view("cols").is_none() { return false }
+    let .Some(rows) = data.get_view("rows") else { return false }
+    if rows is .List { items } { return items.len() == 0 }
+    false
+}
+
 fn Reply.emit(reply: Reply, format: wug_cli.Format) -> u8
     needs { std.sys.Stdio }
     fails { std.sys.IoError }
 {
     let interactive = (format == .Auto || format == .AutoAscii) && std.sys.Stdio.is_tty(1)
+    if interactive && reply.status == 0 && is_empty_grid_envelope(reply.json) {
+        std.sys.Stdio.write_out("(0 rows)\n")?
+        return 0
+    }
     if interactive || format is .HelpText { .. } | .HelpJson { .. } {
         return reply.base.emit(format)?
     }
-    if (format == .Jsonl || format == .JsonlBounded || format == .JsonlAscii || format == .JsonlBoundedAscii)
-        && reply.status == 0 {
+    if (format.is_jsonl() || format.is_delimited()) && reply.status == 0 {
         return reply.base.emit(format)?
     }
     let text = match format {
@@ -75,7 +101,8 @@ fn Reply.emit(reply: Reply, format: wug_cli.Format) -> u8
                 ?? wug_cli.escape_json_ascii(reply.json)
             "$pretty\n"
         },
-        .CompactAscii | .AutoAscii | .JsonlAscii | .JsonlBoundedAscii =>
+        .CompactAscii | .AutoAscii | .JsonlAscii | .JsonlBoundedAscii
+            | .JsonlLimited { ascii: true, .. } | .Csv { ascii: true, .. } | .Tsv { ascii: true, .. } =>
             "${wug_cli.escape_json_ascii(reply.json)}\n",
         _ => "${reply.json}\n",
     }
@@ -199,6 +226,13 @@ fn diagnostic_message(exit: u8, code: str) -> str {
     if code == "E_SESSION_CACHE" { return "Invalid BSF_SESSION_CACHE mode; expected auto, keyring, or none." }
     if code == "E_LENS_REQUIRED" { return "BSF_REQUIRE_LENS=1 requires a bloodforce.toml lens." }
     if code == "E_MCP_READ_ONLY" { return "MCP server is running in --read-only mode." }
+    if code == "E_AGGREGATE_TOO_LARGE" { return "Aggregate query exceeded 2,000 groups; narrow with WHERE, HAVING, or LIMIT 2000." }
+    if code == "E_STREAM_CLI_ONLY" { return "Streaming flags (--all, --out, --csv, --tsv) are CLI-only; run bsf q --all --out <path> in a terminal." }
+    if code == "E_STREAM_FORMAT_REQUIRED" { return "Streaming --all requires --out <path.{csv,tsv,jsonl}> or --jsonl, --csv, or --tsv." }
+    if code == "E_EXPORT_PATH" { return "Export --out path must be a relative workspace file ending in .csv, .tsv, or .jsonl with no .. or symlink segments." }
+    if code == "E_EXPORT_IO" { return "Failed to stage or commit export file." }
+    if code == "E_TICKET_INVALID" { return "WriteTicket is missing, expired, or does not match the normalized plan and org." }
+    if code == "E_PLAN_NOT_READY" { return "Record plan has missing or invalid fields; resolve issues reported by bsf record plan first." }
     match exit {
         2 => "Check command arguments and project configuration."
         3 => "Check the selected session, permissions and Salesforce origin."
@@ -280,7 +314,7 @@ fn extract_invalid_column(message: str) -> str {
     ""
 }
 
-fn failed_with_schema(ctx: Context, reply: sfdc_core.Response, object_hint: str) -> Reply
+fn failed_with_schema(ctx: Context, reply: sfdc_core.Response, object_hint: str, validation_rules: Vec<str> = []) -> Reply
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
     if reply.exit == 4 && reply.code == "E_PROD_WRITE_BLOCKED" {
@@ -329,6 +363,15 @@ fn failed_with_schema(ctx: Context, reply: sfdc_core.Response, object_hint: str)
         for f in info.fields { arr.push(.Str(f.clone())) }
         details_obj.push("fields", .List(arr))
         has_details = true
+    }
+    if !validation_rules.is_empty() {
+        let vr_arr = std.buf.new<std.json.Value>()
+        for vr in validation_rules { vr_arr.push(.Str(vr.clone())) }
+        details_obj.push("validationRules", .List(vr_arr))
+        has_details = true
+        if next.is_empty() && wug_cli.is_api_name(object_hint) {
+            next.push("bsf schema rules $object_hint")
+        }
     }
     let details: Option<std.json.Value> = if has_details { .Some(details_obj.finish()) } else { .None }
     custom_failure(

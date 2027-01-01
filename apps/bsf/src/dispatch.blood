@@ -37,7 +37,7 @@ fn tier_name(tier: sfdc_core.Tier) -> str {
     }
 }
 
-priv fn lens_required_env() -> bool needs { std.sys.Env } {
+fn lens_required_env() -> bool needs { std.sys.Env } {
     let val = std.text.ascii_lower_str(std.sys.Env.var("BSF_REQUIRE_LENS") ?? "")
     val == "1" || val == "true"
 }
@@ -58,9 +58,13 @@ fn command(ctx: Context, call: wug_cli.Invocation, resolved_target: ResolvedTarg
 {
     let name = call.spec.name
     if name == "doctor" { return doctor_probe(ctx, resolved_target) }
+    if name == "org map" { return org_map_command(ctx, call) }
+    if name == "find" { return find_command(ctx, call) }
     if name.starts_with("schema ") { return schema_command(ctx, call) }
     if name == "q" { return query_command(ctx, call) }
     if name.starts_with("data ") { return data_command(ctx, call) }
+    if name.starts_with("record ") { return record_command(ctx, call) }
+    if name.starts_with("report ") { return report_command(ctx, call) }
     if name.starts_with("code ") { return code_command(ctx, call, resolved_target.alias) }
     if name.starts_with("apex ") { return apex_command(ctx, call) }
     org_command(ctx, name)
@@ -160,7 +164,9 @@ fn execute(mut cache: Identities, session: wug_vault.Session, call: wug_cli.Invo
         }
     }
     provide { sfdc_core.Bound(session, target) } {
-        if user.is_empty() && (call.spec.name == "q" || (call.spec.name.starts_with("schema ") && call.spec.name != "schema objects")
+        if user.is_empty() && (call.spec.name == "q" || call.spec.name == "org map" || call.spec.name == "find"
+            || call.spec.name.starts_with("record ") || call.spec.name.starts_with("report ")
+            || (call.spec.name.starts_with("schema ") && call.spec.name != "schema objects")
             || call.spec.name == "apex run") {
             ctx.scope.user_id = principal_id(org.id)
         }
@@ -187,7 +193,7 @@ fn execute(mut cache: Identities, session: wug_vault.Session, call: wug_cli.Invo
     }
 }
 
-priv fn vault_error_reply(error: wug_vault.VaultError, alias: str) -> Reply {
+fn vault_error_reply(error: wug_vault.VaultError, alias: str) -> Reply {
     let code = error.code()
     let msg = error.message()
     if error is .SfTimeout {
@@ -256,6 +262,7 @@ fn dispatch(
     needs { sfdc_core.Gateway, wug_vault.Keyring, std.sys.Env, std.sys.Fs, std.sys.Clock,
         std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
+    if call.spec.name == "help" { return help() }
     let root = project_root_from(project_override) ?? return issue(2, "E_PROJECT_ROOT")
     if call.spec.name == "init" { return init_command(root, call) }
     let state = state_dir()

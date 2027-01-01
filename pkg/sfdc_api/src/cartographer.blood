@@ -1,0 +1,190 @@
+namespace sfdc_api
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TabSignal {
+    pub sobject_name: str,
+    pub label: str = "",
+    pub custom: bool = false,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct AppSignal {
+    pub name: str,
+    pub label: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TypeActivity {
+    pub sobject: str,
+    pub count: u64,
+}
+
+/// Fetch SObject-level RecentlyViewed counts without retaining any record IDs or names.
+pub fn fetch_recent_type_counts() -> Vec<TypeActivity> needs { sfdc_core.Transport } {
+    let agg_soql = "SELECT Type, COUNT(Id) cnt FROM RecentlyViewed WHERE Type != null GROUP BY Type ORDER BY COUNT(Id) DESC LIMIT 50"
+    let step = query_page_step(agg_soql, "", false, 0)
+    if step.response.exit == 0 {
+        if (try std.json.decode<Vec<std.json.Value>>(step.response.body)) is .Ok(rows) {
+            let out = Vec.new<TypeActivity>()
+            for row in rows {
+                let .Some(t_val) = row.get_view("Type") else { continue }
+                let .Str(sobj) = t_val else { continue }
+                if !rest_name(sobj) { continue }
+                let cnt = if row.get_view("cnt") is .Some(c_val) {
+                    std.num.parse_u64(c_val.encode()) ?? 1u64
+                } else if row.get_view("expr0") is .Some(e_val) {
+                    std.num.parse_u64(e_val.encode()) ?? 1u64
+                } else {
+                    1u64
+                }
+                out.push(TypeActivity { sobject: sobj.clone(), count: cnt })
+            }
+            return out
+        }
+    }
+    // Fallback for org shapes that disallow GROUP BY on RecentlyViewed:
+    // select ONLY `Type` (zero Name/Id PII) and aggregate counts locally.
+    let raw_soql = "SELECT Type FROM RecentlyViewed WHERE Type != null ORDER BY LastViewedDate DESC LIMIT 200"
+    let fb = query_page_step(raw_soql, "", false, 200)
+    if fb.response.exit != 0 { return [] }
+    let .Ok(rows) = try std.json.decode<Vec<std.json.Value>>(fb.response.body) else { return [] }
+    let counts = Map.new<str, u64>()
+    let order = Vec.new<str>()
+    for row in rows {
+        let .Some(t_val) = row.get_view("Type") else { continue }
+        let .Str(sobj) = t_val else { continue }
+        if !rest_name(sobj) { continue }
+        let prev = counts.lookup(sobj) ?? 0u64
+        if prev == 0 { order.push(sobj.clone()) }
+        counts.insert(sobj.clone(), prev + 1)
+    }
+    let out = Vec.new<TypeActivity>()
+    for name in order {
+        out.push(TypeActivity { sobject: name.clone(), count: counts.lookup(name) ?? 1 })
+    }
+    out
+}
+
+/// Fetch visible Lightning/Classic SObject tabs (`GET tabs`).
+pub fn fetch_tab_signals() -> Vec<TabSignal> needs { sfdc_core.Transport } {
+    let rep = rest_send(.{ path: "tabs" })
+    if rep.exit != 0 { return [] }
+    let .Ok(root) = try std.json.Value.parse(rep.body) else { return [] }
+    let .List { items } = root else { return [] }
+    let out = Vec.new<TabSignal>()
+    let seen = Set.new<str>()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let .Some(sobj_v) = item.get_view("sobjectName") else { continue }
+        let sobj = if sobj_v is .Str(s) { s.clone() } else { continue }
+        if !rest_name(sobj) || !seen.insert(std.text.ascii_lower_str(sobj)) { continue }
+        let label = if item.get_view("label") is .Some(lv) {
+            if lv is .Str(ls) { ls.clone() } else { sobj.clone() }
+        } else {
+            sobj.clone()
+        }
+        let custom = (item.get("custom") ?? .Null) == .Bool(true)
+        out.push(TabSignal { sobject_name: sobj, label, custom })
+    }
+    out
+}
+
+/// Fetch visible Lightning apps (`GET appMenu/AppSwitcher`).
+pub fn fetch_app_signals() -> Vec<AppSignal> needs { sfdc_core.Transport } {
+    let rep = rest_send(.{ path: "appMenu/AppSwitcher" })
+    if rep.exit != 0 { return [] }
+    let .Ok(root) = try std.json.Value.parse(rep.body) else { return [] }
+    let .Some(list_v) = root.get_view("appMenuItems") else { return [] }
+    let .List { items } = list_v else { return [] }
+    let out = Vec.new<AppSignal>()
+    for i in 0..items.len() {
+        if out.len() >= 24 { break }
+        let item = items.get(i)
+        let name = if item.get_view("name") is .Some(nv) {
+            if nv is .Str(ns) { ns.clone() } else { "" }
+        } else { "" }
+        if name.is_empty() { continue }
+        let label = if item.get_view("label") is .Some(lv) {
+            if lv is .Str(ls) { ls.clone() } else { name.clone() }
+        } else { name.clone() }
+        out.push(AppSignal { name, label })
+    }
+    out
+}
+
+pub fn is_noise_sobject(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for suffix in ["share", "history", "feed", "tag", "changeevent", "__e", "__mdt", "__x", "__b", "__ka", "__kav"] {
+        if low.ends_with(suffix) && low != "case" { return true }
+    }
+    for prefix in [
+        "apex", "auth", "setup", "login", "oauth", "cors", "csp", "cron",
+        "datacloud", "duplicate", "email", "entity", "eventbus", "external",
+        "fieldpermissions", "flow", "group", "holiday", "ide", "installed",
+        "lightning", "listemail", "listview", "macro", "mailmerge", "matching",
+        "metadata", "namedcredential", "network", "objectpermissions", "orgwide",
+        "package", "permission", "platform", "process", "profile", "push",
+        "queue", "recentlyviewed", "recordaction", "recordtype", "report",
+        "saml", "scontrol", "security", "session", "site", "solution",
+        "stamp", "staticresource", "streaming", "tenant", "today", "topic",
+        "transaction", "translation", "twofactor", "userapp", "userentity",
+        "userfield", "userlist", "userlogin", "userpackage", "userperm",
+        "userpref", "userprov", "userrecordaccess", "userrole", "usershare",
+        "verification", "visualforce", "vote", "wave",
+    ] {
+        if low.starts_with(prefix) { return true }
+    }
+    false
+}
+
+pub fn core_crm_weight(name: str) -> u64 {
+    match std.text.ascii_lower_str(name) {
+        "account" | "contact" | "opportunity" | "lead" | "case" => 30,
+        "task" | "event" | "campaign" | "contract" | "order" | "product2" | "quote" | "asset" => 18,
+        "user" | "contentnote" | "contentdocumentlink" => 10,
+        _ => 0,
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct GlobalObjectMeta {
+    pub name: str,
+    pub label: Option<str> = .None,
+    pub label_plural: Option<str> = .None,
+    pub custom: bool = false,
+    pub queryable: bool = false,
+    pub layoutable: bool = false,
+}
+
+/// Parse `GET sobjects` global describe metadata (`name`, `label`, `labelPlural`, `custom`, `queryable`, `layoutable`).
+pub fn parse_global_objects(body: str) -> Option<Vec<GlobalObjectMeta>> {
+    let .Ok(root) = try std.json.Value.parse(body) else { return .None }
+    let .Some(list_v) = root.get_view("sobjects") else { return .None }
+    let .List { items } = list_v else { return .None }
+    let out = Vec.new<GlobalObjectMeta>()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        let .Some(nv) = item.get_view("name") else { continue }
+        let .Str(name) = nv else { continue }
+        if !rest_name(name) { continue }
+        let label: Option<str> = if item.get_view("label") is .Some(lv) && lv is .Str(ls) && !ls.is_empty() {
+            .Some(ls.clone())
+        } else {
+            .None
+        }
+        let label_plural: Option<str> = if item.get_view("labelPlural") is .Some(pv) && pv is .Str(ps) && !ps.is_empty() {
+            .Some(ps.clone())
+        } else {
+            .None
+        }
+        let custom = (item.get("custom") ?? .Null) == .Bool(true)
+        let queryable = (item.get("queryable") ?? .Null) == .Bool(true)
+        let layoutable = (item.get("layoutable") ?? .Null) == .Bool(true)
+        out.push(GlobalObjectMeta { name: name.clone(), label, label_plural, custom, queryable, layoutable })
+    }
+    .Some(out)
+}

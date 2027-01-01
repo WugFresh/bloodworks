@@ -1,10 +1,11 @@
 Package {
     name: "bsf"
-    version: "0.2.1"
+    version: "0.3.0"
     entry: "bsf.main"
     src: "src"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "bsf_engine" }
         Dep { name: "wug_cli", caps: [.Stdio] }
         Dep { name: "wug_vault" }
         Dep { name: "sfdc_project", caps: [.Env, .Stdio, .Clock, .Fs, .Random] }

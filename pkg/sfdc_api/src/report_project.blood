@@ -1,0 +1,480 @@
+namespace sfdc_api
+
+pub struct ProjectedReport {
+    pub value: std.json.Value,
+    pub rows: u64,
+    pub truncated: bool,
+}
+
+priv struct GroupingLeaf {
+    key: str,
+    labels: Vec<std.json.Value>,
+}
+
+priv struct GroupingSubtotal {
+    key: str,
+    label: str,
+}
+
+pub fn is_report_column_hidden(lens: sfdc_project.Lens, include_hidden: bool, col_key: str, entity_col: str) -> bool {
+    if include_hidden { return false }
+    if !entity_col.is_empty() {
+        let parts = entity_col.split(".")
+        if parts.len() >= 2 {
+            let obj_part = parts[0]
+            let field_part = parts[parts.len() - 1]
+            let scoped = lens.object_for(obj_part)
+            if bsf_engine.is_hidden_by_globs(field_part, scoped.hidden_fields) { return true }
+            for obj_lens in lens.objects {
+                if std.text.eq_ignore_ascii_case(obj_lens.name, obj_part)
+                    && bsf_engine.is_hidden_by_globs(field_part, obj_lens.hidden_fields) {
+                    return true
+                }
+            }
+        }
+    }
+    for obj_lens in lens.objects {
+        if bsf_engine.is_hidden_by_globs(col_key, obj_lens.hidden_fields) { return true }
+    }
+    false
+}
+
+priv fn agg_base_column(agg_key: str) -> str {
+    if agg_key.contains("!") {
+        let parts = agg_key.split("!")
+        if parts.len() >= 2 { return parts[1].clone() }
+    }
+    agg_key.clone()
+}
+
+priv fn looks_like_sf_id(s: str) -> bool {
+    if s.len() != 15 && s.len() != 18 { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_alnum(s.byte(i)) { return false }
+    }
+    // Require at least one digit so 15-letter English words aren't misidentified as Salesforce IDs.
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { return true }
+    }
+    false
+}
+
+priv fn extract_cell_value(cell: std.json.Value, col_key: str, dtype: str) -> std.json.Value {
+    let val_opt = cell.get_view("value")
+    let lbl_opt = cell.get_view("label")
+    if val_opt is .Some(vv) {
+        if vv is .Number(_) | .Bool(_) | .Null {
+            return vv.to_owned()
+        }
+        if vv is .Str(vs) {
+            if dtype != "id" && !col_key.ends_with("_ID") && looks_like_sf_id(vs) {
+                if lbl_opt is .Some(lv) && lv is .Str(ls) && !ls.is_empty() && ls != "-" {
+                    return .Str(ls.clone())
+                }
+            }
+            return .Str(vs.clone())
+        }
+        return vv.to_owned()
+    }
+    if lbl_opt is .Some(lv2) {
+        return lv2.to_owned()
+    }
+    .Null
+}
+
+priv fn extract_agg_value(agg_cell: std.json.Value) -> std.json.Value {
+    if agg_cell.get_view("value") is .Some(vv) {
+        if !(vv is .Null) { return vv.to_owned() }
+    }
+    if agg_cell.get_view("label") is .Some(lv) {
+        return lv.to_owned()
+    }
+    .Null
+}
+
+priv fn collect_grouping_tree(
+    node_list: std.json.Value,
+    prefix_labels: [std.json.Value],
+    mut leaves: Vec<GroupingLeaf>,
+    mut subtotals: Vec<GroupingSubtotal>,
+) {
+    let .List { items } = node_list else { return }
+    for idx in 0..items.len() {
+        let g = items.get(idx)
+        let key = if g.get_view("key") is .Some(kv) && kv is .Str(ks) { ks.clone() } else { "$idx" }
+        let label_v: std.json.Value = if g.get_view("label") is .Some(lv) && !(lv is .Null) {
+            lv.to_owned()
+        } else if g.get_view("value") is .Some(vv) {
+            vv.to_owned()
+        } else {
+            .Str("-")
+        }
+        let next_labels = prefix_labels.to_vec()
+        next_labels.push(label_v.clone())
+
+        let has_children = if g.get_view("groupings") is .Some(ch) {
+            if ch is .List { items: ch_items } { ch_items.len() > 0 } else { false }
+        } else {
+            false
+        }
+        if has_children {
+            let lbl_str = if label_v is .Str(s) { s.clone() } else { label_v.encode() }
+            subtotals.push(GroupingSubtotal { key, label: lbl_str })
+            if g.get_view("groupings") is .Some(ch2) {
+                collect_grouping_tree(ch2, next_labels, mut leaves, mut subtotals)
+            }
+        } else {
+            leaves.push(GroupingLeaf { key, labels: next_labels })
+        }
+    }
+}
+
+priv fn read_fact_aggregates(
+    fact_entry: std.json.Value,
+    visible_agg_indices: [u64],
+) -> Vec<std.json.Value> {
+    let out = Vec.new<std.json.Value>()
+    let .Some(aggs_v) = fact_entry.get_view("aggregates") else {
+        for _ in visible_agg_indices { out.push(.Null) }
+        return out
+    }
+    let .List { items } = aggs_v else {
+        for _ in visible_agg_indices { out.push(.Null) }
+        return out
+    }
+    for idx in visible_agg_indices {
+        if idx < items.len() {
+            out.push(extract_agg_value(items.get(idx)))
+        } else {
+            out.push(.Null)
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct ReportProjectOptions {
+    pub include_hidden: bool = false,
+    pub include_details: bool = false,
+    pub row_limit: u64 = 0,
+}
+
+/// Project a raw Salesforce Analytics REST report payload (`TABULAR`, `SUMMARY`, `MATRIX`)
+/// into a compact `bsf/1` `{cols, rows, grandTotals, subtotals}` structure.
+pub fn project_report_result(
+    raw_body: str,
+    lens: sfdc_project.Lens,
+    options: ReportProjectOptions = .{},
+) -> Result<ProjectedReport, (str, str)> {
+    let include_hidden = options.include_hidden
+    let include_details = options.include_details
+    let row_limit = options.row_limit
+    let .Ok(root) = try std.json.Value.parse(raw_body) else {
+        return .Err(("INVALID_REPORT_RESPONSE", "Malformed Analytics REST report JSON."))
+    }
+    let .Some(rmeta) = root.get_view("reportMetadata") else {
+        return .Err(("INVALID_REPORT_RESPONSE", "Missing reportMetadata in Analytics response."))
+    }
+    let fmt = if rmeta.get_view("reportFormat") is .Some(fv) && fv is .Str(fs) {
+        std.text.ascii_upper_str(fs.clone())
+    } else {
+        "TABULAR"
+    }
+    if fmt == "MULTI_BLOCK" || fmt == "JOINED" {
+        return .Err(("E_UNSUPPORTED_REPORT_FORMAT", "Joined/multi-block reports cannot be projected as a single grid."))
+    }
+    let all_data = (root.get("allData") ?? .Bool(true)) == .Bool(true)
+    let report_name = if rmeta.get_view("name") is .Some(nv) && nv is .Str(ns) { ns.clone() } else { "" }
+    let report_id = if rmeta.get_view("id") is .Some(iv) && iv is .Str(ids) { ids.clone() } else { "" }
+
+    let ext = root.get_view("reportExtendedMetadata")
+    let detail_info: Option<std.json.Value> = if ext is .Some(ev) && ev.get_view("detailColumnInfo") is .Some(dv) { .Some(dv.to_owned()) } else { .None }
+    let agg_info: Option<std.json.Value> = if ext is .Some(ev2) && ev2.get_view("aggregateColumnInfo") is .Some(av) { .Some(av.to_owned()) } else { .None }
+    let grp_info: Option<std.json.Value> = if ext is .Some(ev3) && ev3.get_view("groupingColumnInfo") is .Some(gv) { .Some(gv.to_owned()) } else { .None }
+
+    // Map every detail column key -> entityColumnName & dataType so hidden_fields apply to detail AND aggregates.
+    let col_entity = Map.new<str, str>()
+    let col_dtype = Map.new<str, str>()
+    if detail_info is .Some(di) && di is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i).clone()
+            let v = values.get(i)
+            let ent = if v.get_view("entityColumnName") is .Some(ecv) && ecv is .Str(ecs) { ecs.clone() } else { "" }
+            let dt = if v.get_view("dataType") is .Some(dtv) && dtv is .Str(dts) { dts.clone() } else { "string" }
+            col_entity.insert(k.clone(), ent)
+            col_dtype.insert(k, dt)
+        }
+    }
+
+    // Visible detail columns
+    let visible_detail_idx = Vec.new<u64>()
+    let visible_detail_keys = Vec.new<str>()
+    let visible_detail_cols = Vec.new<str>()
+    if rmeta.get_view("detailColumns") is .Some(dcv) && dcv is .List { items: dc_items } {
+        for idx in 0..dc_items.len() {
+            let ck = if dc_items.get(idx) is .Str(s) { s.clone() } else { continue }
+            let ent = col_entity.lookup(ck) ?? ""
+            if is_report_column_hidden(lens, include_hidden, ck, ent) { continue }
+            visible_detail_idx.push(idx)
+            visible_detail_keys.push(ck.clone())
+            visible_detail_cols.push(if !ent.is_empty() { ent } else { ck })
+        }
+    }
+
+    // Visible aggregate columns
+    let visible_agg_idx = Vec.new<u64>()
+    let visible_agg_cols = Vec.new<str>()
+    if rmeta.get_view("aggregates") is .Some(agv) && agv is .List { items: ag_items } {
+        for idx in 0..ag_items.len() {
+            let ak = if ag_items.get(idx) is .Str(s) { s.clone() } else { continue }
+            let base_ck = agg_base_column(ak)
+            let ent = col_entity.lookup(base_ck) ?? ""
+            if ak != "RowCount" && is_report_column_hidden(lens, include_hidden, base_ck, ent) {
+                continue
+            }
+            visible_agg_idx.push(idx)
+            let clean_label = if agg_info is .Some(ai) && ai.get_view(ak) is .Some(aobj) {
+                if aobj.get_view("label") is .Some(alv) && alv is .Str(als) && !als.is_empty() {
+                    als.clone()
+                } else { ak.clone() }
+            } else { ak.clone() }
+            visible_agg_cols.push(if ak == "RowCount" { "RowCount" } else if !ent.is_empty() && ak.contains("!") {
+                "${ak.split("!")[0]}!$ent"
+            } else { clean_label })
+        }
+    }
+
+    // Grouping column headers
+    let down_cols = Vec.new<str>()
+    let down_hidden = Vec.new<bool>()
+    if rmeta.get_view("groupingsDown") is .Some(gdv) && gdv is .List { items: gd_items } {
+        for idx in 0..gd_items.len() {
+            let g_obj = gd_items.get(idx)
+            let gk = if g_obj.get_view("name") is .Some(nv) && nv is .Str(ns) { ns.clone() } else { "group_$idx" }
+            let ent = if grp_info is .Some(gi) && gi.get_view(gk) is .Some(ginfo) {
+                if ginfo.get_view("entityColumnName") is .Some(ge) && ge is .Str(ges) { ges.clone() } else { "" }
+            } else { col_entity.lookup(gk) ?? "" }
+            down_hidden.push(is_report_column_hidden(lens, include_hidden, gk, ent))
+            down_cols.push(if !ent.is_empty() { ent } else { gk })
+        }
+    }
+
+    let across_cols = Vec.new<str>()
+    let across_hidden = Vec.new<bool>()
+    if rmeta.get_view("groupingsAcross") is .Some(gav) && gav is .List { items: ga_items } {
+        for idx in 0..ga_items.len() {
+            let g_obj = ga_items.get(idx)
+            let gk = if g_obj.get_view("name") is .Some(nv) && nv is .Str(ns) { ns.clone() } else { "across_$idx" }
+            let ent = if grp_info is .Some(gi2) && gi2.get_view(gk) is .Some(ginfo2) {
+                if ginfo2.get_view("entityColumnName") is .Some(ge2) && ge2 is .Str(ges2) { ges2.clone() } else { "" }
+            } else { col_entity.lookup(gk) ?? "" }
+            across_hidden.push(is_report_column_hidden(lens, include_hidden, gk, ent))
+            across_cols.push(if !ent.is_empty() { ent } else { gk })
+        }
+    }
+
+    let .Some(fact_map) = root.get_view("factMap") else {
+        return .Err(("INVALID_REPORT_RESPONSE", "Missing factMap in Analytics response."))
+    }
+
+    // Grand totals from T!T
+    let grand_totals = std.json.object()
+    if fact_map.get_view("T!T") is .Some(tt) {
+        let tt_vals = read_fact_aggregates(tt, visible_agg_idx)
+        for i in 0..visible_agg_cols.len() {
+            if i < tt_vals.len() {
+                grand_totals.push(visible_agg_cols[i], tt_vals[i])
+            }
+        }
+    }
+
+    let cols = Vec.new<str>()
+    let out_rows = std.buf.new<std.json.Value>()
+    let subtotals_arr = std.buf.new<std.json.Value>()
+    let row_count = 0u64
+    let hit_limit = false
+
+    if fmt == "TABULAR" {
+        cols = visible_detail_cols
+        if fact_map.get_view("T!T") is .Some(tt_fact) {
+            if tt_fact.get_view("rows") is .Some(rv) && rv is .List { items: r_items } {
+                for r_i in 0..r_items.len() {
+                    if row_limit > 0 && row_count >= row_limit { hit_limit = true; break }
+                    let r_obj = r_items.get(r_i)
+                    let .Some(cells_v) = r_obj.get_view("dataCells") else { continue }
+                    let .List { items: cells } = cells_v else { continue }
+                    let row_buf = std.buf.new<std.json.Value>()
+                    for v_i in 0..visible_detail_idx.len() {
+                        let c_idx = visible_detail_idx[v_i]
+                        let ck = visible_detail_keys[v_i]
+                        let dt = col_dtype.lookup(ck) ?? "string"
+                        if c_idx < cells.len() {
+                            row_buf.push(extract_cell_value(cells.get(c_idx), ck, dt))
+                        } else {
+                            row_buf.push(.Null)
+                        }
+                    }
+                    out_rows.push(.List(row_buf))
+                    row_count += 1
+                }
+            }
+        }
+    } else if fmt == "SUMMARY" {
+        let down_leaves = Vec.new<GroupingLeaf>()
+        let down_subs = Vec.new<GroupingSubtotal>()
+        if root.get_view("groupingsDown") is .Some(gd_root) {
+            if gd_root.get_view("groupings") is .Some(g_list) {
+                collect_grouping_tree(g_list, [], mut down_leaves, mut down_subs)
+            }
+        }
+        for i in 0..down_cols.len() {
+            if i < down_hidden.len() && !down_hidden[i] { cols.push(down_cols[i].clone()) }
+        }
+        if include_details {
+            for dc in move visible_detail_cols { cols.push(move dc) }
+            for leaf in down_leaves {
+                if fact_map.get_view("${leaf.key}!T") is .Some(lf) {
+                    // Record leaf subtotal separately when detail rows are expanded.
+                    let sub_obj = std.json.object()
+                    sub_obj.push("groupKey", .Str(leaf.key.clone()))
+                    let agg_vals = read_fact_aggregates(lf, visible_agg_idx)
+                    for a_i in 0..visible_agg_cols.len() {
+                        if a_i < agg_vals.len() { sub_obj.push(visible_agg_cols[a_i], agg_vals[a_i]) }
+                    }
+                    subtotals_arr.push(sub_obj.finish())
+
+                    if lf.get_view("rows") is .Some(rv) && rv is .List { items: r_items } {
+                        for r_i in 0..r_items.len() {
+                            if row_limit > 0 && row_count >= row_limit { hit_limit = true; break }
+                            let r_obj = r_items.get(r_i)
+                            let .Some(cells_v) = r_obj.get_view("dataCells") else { continue }
+                            let .List { items: cells } = cells_v else { continue }
+                            let row_buf = std.buf.new<std.json.Value>()
+                            for l_i in 0..leaf.labels.len() {
+                                if l_i < down_hidden.len() && !down_hidden[l_i] {
+                                    row_buf.push(leaf.labels[l_i].clone())
+                                }
+                            }
+                            for v_i in 0..visible_detail_idx.len() {
+                                let c_idx = visible_detail_idx[v_i]
+                                let ck = visible_detail_keys[v_i]
+                                let dt = col_dtype.lookup(ck) ?? "string"
+                                if c_idx < cells.len() {
+                                    row_buf.push(extract_cell_value(cells.get(c_idx), ck, dt))
+                                } else {
+                                    row_buf.push(.Null)
+                                }
+                            }
+                            out_rows.push(.List(row_buf))
+                            row_count += 1
+                        }
+                    }
+                }
+                if hit_limit { break }
+            }
+        } else {
+            for ac in visible_agg_cols { cols.push(ac.clone()) }
+            for leaf in down_leaves {
+                if row_limit > 0 && row_count >= row_limit { hit_limit = true; break }
+                let row_buf = std.buf.new<std.json.Value>()
+                for l_i in 0..leaf.labels.len() {
+                    if l_i < down_hidden.len() && !down_hidden[l_i] {
+                        row_buf.push(leaf.labels[l_i].clone())
+                    }
+                }
+                if fact_map.get_view("${leaf.key}!T") is .Some(lf) {
+                    let agg_vals = read_fact_aggregates(lf, visible_agg_idx)
+                    for av in move agg_vals { row_buf.push(move av) }
+                } else {
+                    for _ in visible_agg_cols { row_buf.push(.Null) }
+                }
+                out_rows.push(.List(row_buf))
+                row_count += 1
+            }
+            for sub in move down_subs {
+                if fact_map.get_view("${sub.key}!T") is .Some(sf) {
+                    let sub_obj = std.json.object()
+                    sub_obj.push("groupKey", .Str(sub.key))
+                    sub_obj.push("label", .Str(sub.label))
+                    let agg_vals = read_fact_aggregates(sf, visible_agg_idx)
+                    for a_i in 0..visible_agg_cols.len() {
+                        if a_i < agg_vals.len() { sub_obj.push(visible_agg_cols[a_i], agg_vals[a_i]) }
+                    }
+                    subtotals_arr.push(sub_obj.finish())
+                }
+            }
+        }
+    } else if fmt == "MATRIX" {
+        let down_leaves = Vec.new<GroupingLeaf>()
+        let down_subs = Vec.new<GroupingSubtotal>()
+        let across_leaves = Vec.new<GroupingLeaf>()
+        let across_subs = Vec.new<GroupingSubtotal>()
+        if root.get_view("groupingsDown") is .Some(gd_root) && gd_root.get_view("groupings") is .Some(g_list) {
+            collect_grouping_tree(g_list, [], mut down_leaves, mut down_subs)
+        }
+        if root.get_view("groupingsAcross") is .Some(ga_root) && ga_root.get_view("groupings") is .Some(ga_list) {
+            collect_grouping_tree(ga_list, [], mut across_leaves, mut across_subs)
+        }
+        for i in 0..down_cols.len() {
+            if i < down_hidden.len() && !down_hidden[i] { cols.push(down_cols[i].clone()) }
+        }
+        for i in 0..across_cols.len() {
+            if i < across_hidden.len() && !across_hidden[i] { cols.push(across_cols[i].clone()) }
+        }
+        for ac in visible_agg_cols { cols.push(ac.clone()) }
+
+        for r_leaf in down_leaves {
+            for c_leaf in across_leaves {
+                if row_limit > 0 && row_count >= row_limit { hit_limit = true; break }
+                let row_buf = std.buf.new<std.json.Value>()
+                for l_i in 0..r_leaf.labels.len() {
+                    if l_i < down_hidden.len() && !down_hidden[l_i] { row_buf.push(r_leaf.labels[l_i].clone()) }
+                }
+                for c_i in 0..c_leaf.labels.len() {
+                    if c_i < across_hidden.len() && !across_hidden[c_i] { row_buf.push(c_leaf.labels[c_i].clone()) }
+                }
+                if fact_map.get_view("${r_leaf.key}!${c_leaf.key}") is .Some(cell_fact) {
+                    let agg_vals = read_fact_aggregates(cell_fact, visible_agg_idx)
+                    for av in move agg_vals { row_buf.push(move av) }
+                } else {
+                    for _ in visible_agg_cols { row_buf.push(.Null) }
+                }
+                out_rows.push(.List(row_buf))
+                row_count += 1
+            }
+            if fact_map.get_view("${r_leaf.key}!T") is .Some(rf) {
+                let sub_obj = std.json.object()
+                sub_obj.push("groupKey", .Str("${r_leaf.key}!T"))
+                let agg_vals = read_fact_aggregates(rf, visible_agg_idx)
+                for a_i in 0..visible_agg_cols.len() {
+                    if a_i < agg_vals.len() { sub_obj.push(visible_agg_cols[a_i], agg_vals[a_i]) }
+                }
+                subtotals_arr.push(sub_obj.finish())
+            }
+            if hit_limit { break }
+        }
+    } else {
+        return .Err(("E_UNSUPPORTED_REPORT_FORMAT", "Unsupported report format '$fmt'."))
+    }
+
+    let cols_buf = std.buf.new<std.json.Value>()
+    for c in move cols { cols_buf.push(.Str(move c)) }
+
+    let out = std.json.object()
+    if !report_id.is_empty() { out.push("id", .Str(report_id)) }
+    if !report_name.is_empty() { out.push("name", .Str(report_name)) }
+    out.push("format", .Str(fmt))
+    out.push("cols", .List(cols_buf))
+    out.push("rows", .List(out_rows))
+    out.push("grandTotals", grand_totals.finish())
+    if subtotals_arr.len() > 0 {
+        out.push("subtotals", .List(subtotals_arr))
+    }
+
+    .Ok(ProjectedReport {
+        value: out.finish(),
+        rows: row_count,
+        truncated: !all_data || hit_limit,
+    })
+}

@@ -1,15 +1,50 @@
 namespace bsf
 
-// Validation-rule messages can contain arbitrary field values. Return
-// machine-actionable identifiers, not those messages or the raw response.
-priv fn data_errors(row: std.json.Value) -> std.json.Value {
+// Match active ValidationRule names on FIELD_CUSTOM_VALIDATION_EXCEPTION.
+fn matching_validation_rules(object_hint: str, fields: [str], raw_msg: str) -> Vec<str>
+    needs { sfdc_core.Transport }
+{
+    if object_hint.is_empty() || !schema_name(object_hint) { return [] }
+    let (vr_rep, rules) = sfdc_api.fetch_validation_rules(object_hint, "")
+    if vr_rep.exit != 0 || rules.is_empty() { return [] }
+    let msg_low = std.text.ascii_lower_str(raw_msg)
+    let matched = Vec.new<str>()
+    for r in rules {
+        let field_hit = if r.error_field is .Some(ef) {
+            fields.any({ f => std.text.eq_ignore_ascii_case(f, ef) })
+        } else {
+            false
+        }
+        let msg_hit = !r.message.is_empty() && !msg_low.is_empty()
+            && msg_low.contains(std.text.ascii_lower_str(r.message))
+        if field_hit || msg_hit {
+            matched.push(r.name.clone())
+        }
+    }
+    if matched.is_empty() && rules.len() <= 5 {
+        for r in rules { matched.push(r.name.clone()) }
+    }
+    matched.slice(0, std.num.min(matched.len(), 5u64))
+}
+
+// Validation-rule messages can contain arbitrary field values on production orgs.
+// Preserve secret-scrubbed short DML validation messages only when !redact_dml_enabled(ctx)
+// and statusCode is an allowlisted DML validation code.
+priv fn data_errors(ctx: Context, row: std.json.Value, vr_names: [str]) -> std.json.Value {
     let errors = std.buf.new<std.json.Value>()
+    let allow_msg = !redact_dml_enabled(ctx)
     if row.get_view("errors") is .Some(list) && list is .List { items } {
         for i in 0..items.len() {
             let error = items.get(i)
             let public = std.json.object()
             let code = (error.get("statusCode") ?? .Null).as_str() ?? ""
             if schema_name(code) { public.push("statusCode", .Str(code.clone())) }
+            if allow_msg && sfdc_core.is_dml_validation_code(code) {
+                let raw_msg = (error.get("message") ?? .Null).as_str() ?? ""
+                if !raw_msg.is_empty() {
+                    public.push("message", .Str(sfdc_api.tooling_short(raw_msg, 256)))
+                }
+            }
             let names = std.buf.new<std.json.Value>()
             if error.get_view("fields") is .Some(fields) && fields is .List { items: values } {
                 for j in 0..values.len() {
@@ -17,13 +52,38 @@ priv fn data_errors(row: std.json.Value) -> std.json.Value {
                 }
             }
             if names.len() > 0 { public.push("fields", .List(names)) }
+            if code == "FIELD_CUSTOM_VALIDATION_EXCEPTION" && !vr_names.is_empty() {
+                let vr_arr = std.buf.new<std.json.Value>()
+                for vr in vr_names { vr_arr.push(.Str(vr.clone())) }
+                public.push("validationRules", .List(vr_arr))
+            }
             errors.push(public.finish())
         }
     }
     .List(errors)
 }
 
-priv fn data_item(row: std.json.Value, index: Option<u64>) -> Option<std.json.Value> {
+priv fn row_has_custom_validation(row: std.json.Value) -> (bool, Vec<str>, str) {
+    let fields_out = Vec.new<str>()
+    if row.get_view("errors") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            let err = items.get(i)
+            let code = (err.get("statusCode") ?? .Null).as_str() ?? ""
+            if code == "FIELD_CUSTOM_VALIDATION_EXCEPTION" {
+                let msg = (err.get("message") ?? .Null).as_str() ?? ""
+                if err.get_view("fields") is .Some(fl) && fl is .List { items: values } {
+                    for j in 0..values.len() {
+                        if values.get(j) is .Str(f) && schema_name(f) { fields_out.push(f.clone()) }
+                    }
+                }
+                return (true, fields_out, msg)
+            }
+        }
+    }
+    (false, fields_out, "")
+}
+
+priv fn data_item(ctx: Context, row: std.json.Value, index: Option<u64>, vr_names: [str]) -> Option<std.json.Value> {
     let .Object { keys, .. } = row else { return .None }
     let seen = Set.new<str>()
     for i in 0..keys.len() {
@@ -39,7 +99,7 @@ priv fn data_item(row: std.json.Value, index: Option<u64>) -> Option<std.json.Va
     if row.get_view("created") is .Some(flag) && flag is .Bool { .. } {
         item.push("created", flag)
     }
-    if !success { item.push("errors", data_errors(row)) }
+    if !success { item.push("errors", data_errors(ctx, row, vr_names)) }
     .Some(item.finish())
 }
 
@@ -49,7 +109,9 @@ priv fn data_unknown(ctx: Context, reply: sfdc_core.Response) -> Reply {
     failed(ctx, .{ exit: 77, code: "OUTCOME_UNKNOWN", intent_id: reply.intent_id.clone() })
 }
 
-priv fn data_result(ctx: Context, reply: sfdc_core.Response, batch: bool, key: str) -> Reply {
+priv fn data_result(ctx: Context, reply: sfdc_core.Response, batch: bool, key: str, object_hint: str = "") -> Reply
+    needs { sfdc_core.Transport }
+{
     if reply.code == "INVALID_COMPOSITE_RESPONSE" { return data_unknown(ctx, reply) }
     if !batch && reply.status == 204 && reply.body.is_empty() {
         let item = std.json.object()
@@ -60,17 +122,34 @@ priv fn data_result(ctx: Context, reply: sfdc_core.Response, batch: bool, key: s
     let root = std.json.Value.parse(reply.body) ?? return data_unknown(ctx, reply)
     let rows = 1u64
     let partial = reply.exit == 8
+    let vr_names = Vec.new<str>()
+    if batch {
+        if root is .List { items } {
+            for i in 0..items.len() {
+                let (has_cv, cv_fields, cv_msg) = row_has_custom_validation(items.get(i))
+                if has_cv {
+                    vr_names = matching_validation_rules(object_hint, cv_fields, cv_msg)
+                    break
+                }
+            }
+        }
+    } else {
+        let (has_cv, cv_fields, cv_msg) = row_has_custom_validation(root)
+        if has_cv {
+            vr_names = matching_validation_rules(object_hint, cv_fields, cv_msg)
+        }
+    }
     let result = if batch {
         let .List { items } = root else { return data_unknown(ctx, reply) }
         rows = items.len()
         let results = std.buf.new<std.json.Value>()
         for i in 0..rows {
-            let item = data_item(items.get(i), .Some(i)) ?? return data_unknown(ctx, reply)
+            let item = data_item(ctx, items.get(i), .Some(i), vr_names) ?? return data_unknown(ctx, reply)
             results.push(move item)
         }
         std.json.Value.List(results)
     } else {
-        let item = data_item(root, .None) ?? return data_unknown(ctx, reply)
+        let item = data_item(ctx, root, .None, vr_names) ?? return data_unknown(ctx, reply)
         partial = (item.get("success") ?? .Null) == .Bool(false)
         item
     }

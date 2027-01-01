@@ -53,225 +53,6 @@ fn resolve_target_org(call: wug_cli.Invocation, root: str) -> ResolvedTarget
     ResolvedTarget {}
 }
 
-fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
-    let specs = wug_cli.catalog()
-    for spec in mut specs {
-        if spec.name == "doctor" {
-            if !spec.switches.contains("--probe") { spec.switches.push("--probe") }
-            if !spec.options.contains("--target-org") { spec.options.push("--target-org") }
-            if !spec.switches.contains("--token-stdin") { spec.switches.push("--token-stdin") }
-        }
-        if spec.name == "mcp" {
-            if !spec.switches.contains("--read-only") { spec.switches.push("--read-only") }
-            if !spec.options.contains("--project") { spec.options.push("--project") }
-            if !spec.options.contains("--config") { spec.options.push("--config") }
-            if !spec.options.contains("--target-org") { spec.options.push("--target-org") }
-        }
-        if spec.name == "q" {
-            if !spec.options.contains("--shape") { spec.options.push("--shape") }
-        }
-        if spec.name == "code check" || spec.name == "code push" {
-            if !spec.options.contains("--wait") { spec.options.push("--wait") }
-        }
-        if spec.name == "apex run" || spec.name == "apex log" {
-            if !spec.options.contains("--log-bytes") { spec.options.push("--log-bytes") }
-            if !spec.options.contains("--log-match") { spec.options.push("--log-match") }
-        }
-        if spec.name == "apex test" {
-            if !spec.options.contains("--wait") { spec.options.push("--wait") }
-            if !spec.options.contains("--job") { spec.options.push("--job") }
-        }
-    }
-    let common_switches: Vec<str> = ["--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"]
-    if !specs.any({ s => s.name == "code status" }) {
-        specs.push(.{
-            name: "code status", effect: .CheckOnly, tool: .Some("bsf_code"),
-            operands: ["job_id"],
-            switches: ["--token-stdin", "--refresh", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
-            options: ["--wait", "--target-org", "--config"],
-        })
-    }
-    if !specs.any({ s => s.name == "intents" }) {
-        specs.push(.{
-            name: "intents", effect: .Read, optional_operand: .Some("action"),
-            switches: common_switches.clone(), options: ["--config"],
-        })
-    }
-    if !specs.any({ s => s.name == "init" }) {
-        specs.push(.{
-            name: "init", effect: .Read,
-            switches: ["--dry-run", "--force", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
-            options: ["--mcp", "--target-org"],
-        })
-    }
-    if !specs.any({ s => s.name == "auth login" }) {
-        specs.push(.{
-            name: "auth login", effect: .Read,
-            switches: ["--device", "--compact", "--json", "--jsonl", "--ascii", "--allow-truncated"],
-            options: ["--alias", "--instance-url"],
-        })
-    }
-    if !specs.any({ s => s.name == "auth logout" }) {
-        specs.push(.{
-            name: "auth logout", effect: .Read,
-            switches: common_switches, options: ["--target-org"],
-        })
-    }
-    specs
-}
-
-fn extended_help_json() -> str {
-    std.json.encode(extended_command_specs())
-}
-
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
-priv struct ExtendedHelpDoc {
-    name: str,
-    usage: str,
-    summary: str,
-    effect: wug_cli.EffectClass,
-    tool: Option<str>,
-    operands: Vec<str>,
-    @std.Json(omit_empty)
-    optional_operand: Option<str>,
-    variadic: bool,
-    options: Vec<str>,
-    aliases: Map<str, str>,
-    switches: Vec<str>,
-    example: str,
-}
-
-priv fn extended_summary(name: str) -> (str, str) {
-    match name {
-        "code status" => (
-            "Poll an asynchronous Tooling ContainerAsyncRequest job and clean up its container.",
-            "bsf -o dev code status 1dr000000000001AAA"
-        ),
-        "intents" => (
-            "List or clear unresolved write-intent journal entries in local state.",
-            "bsf intents list --json"
-        ),
-        "init" => (
-            "Bootstrap a starter bloodforce.toml lens and optional Cursor/Claude MCP config.",
-            "bsf init --mcp cursor -o dev"
-        ),
-        "auth login" => (
-            "Authenticate an org alias via Salesforce CLI web or device login flow.",
-            "bsf auth login --alias dev"
-        ),
-        "auth logout" => (
-            "Clear cached keyring/DPAPI sessions, local verified identity files, and sf login.",
-            "bsf auth logout -o dev"
-        ),
-        _ => {
-            if wug_cli.command_help_json(name) is .Some(raw) {
-                if (try std.json.Value.parse(raw)) is .Ok(root) {
-                    if root.get_view("data") is .Some(d) {
-                        let s = if (d.get("summary") ?? .Null) is .Str(v) { v.clone() } else { "Run Bloodforce command." }
-                        let ex = if (d.get("example") ?? .Null) is .Str(v) { v.clone() } else { "bsf help" }
-                        return (s, ex)
-                    }
-                }
-            }
-            ("Run Bloodforce command.", "bsf help")
-        }
-    }
-}
-
-priv fn build_extended_help_doc(spec: wug_cli.CommandSpec) -> ExtendedHelpDoc {
-    let (summary, example) = extended_summary(spec.name)
-    let usage_line = "bsf ${spec.name}"
-    for op in spec.operands { usage_line.push(" <$op>") }
-    if spec.optional_operand is .Some(opt) { usage_line.push(" [$opt]") }
-    if spec.variadic { usage_line.push("...") }
-    usage_line.push(" [options]")
-    let aliases = Map.new<str, str>()
-    if spec.options.contains("--target-org") { aliases.insert("-o", "--target-org") }
-    if spec.options.contains("--file") { aliases.insert("-f", "--file") }
-    if spec.options.contains("--alias") { aliases.insert("-a", "--alias") }
-    ExtendedHelpDoc {
-        name: spec.name.clone(),
-        usage: usage_line,
-        summary,
-        effect: spec.effect,
-        tool: spec.tool.clone(),
-        operands: spec.operands.clone(),
-        optional_operand: spec.optional_operand.clone(),
-        variadic: spec.variadic,
-        options: spec.options.clone(),
-        aliases,
-        switches: spec.switches.clone(),
-        example,
-    }
-}
-
-priv fn render_extended_help_text(spec: wug_cli.CommandSpec, ascii: bool) -> str {
-    let doc = build_extended_help_doc(spec)
-    let eff = match doc.effect {
-        .Read => "read",
-        .CheckOnly => "check-only",
-        .MutateData => "mutate-data",
-        .MutateCodeOrExec => "mutate-code-or-exec",
-    }
-    let out = "${doc.summary}\n\nUsage:\n  ${doc.usage}\n"
-    if doc.name == "schema field" {
-        out.push("  bsf schema field <object.field> [options]\n")
-    }
-    out.push("\nEffect: $eff\n")
-    if doc.tool is .Some(tool) { out.push("MCP tool: $tool\n") }
-    if !doc.operands.is_empty() || doc.optional_operand.is_some() {
-        out.push("\nOperands:\n")
-        for op in doc.operands {
-            let suffix = if doc.variadic { "..." } else { "" }
-            out.push("  <$op>$suffix\n")
-        }
-        if doc.optional_operand is .Some(opt) {
-            let suffix = if doc.variadic { "..." } else { "" }
-            out.push("  [$opt]$suffix\n")
-        }
-    }
-    if !doc.options.is_empty() {
-        out.push("\nOptions (--opt <value> or --opt=<value>):\n")
-        for opt in doc.options {
-            let label = if opt == "--target-org" {
-                "-o, --target-org <value>"
-            } else if opt == "--file" {
-                "-f, --file <value>"
-            } else if opt == "--alias" {
-                "-a, --alias <value>"
-            } else {
-                "$opt <value>"
-            }
-            out.push("  $label\n")
-        }
-    }
-    out.push("\nFlags:\n  ")
-    for i in 0..doc.switches.len() {
-        if i > 0 { out.push(", ") }
-        out.push(doc.switches[i])
-    }
-    out.push(", -h, --help\n\nExample:\n  ${doc.example}\n")
-    if ascii { return wug_cli.escape_json_ascii(out) }
-    out
-}
-
-priv fn render_extended_help_json(spec: wug_cli.CommandSpec, style: wug_cli.JsonHelpStyle) -> str {
-    let doc = build_extended_help_doc(spec)
-    let val = std.json.Value.parse(std.json.encode(doc)) ?? .Null
-    let resp = wug_cli.success(.None, move val, .{ rows: 1 })
-    let raw = resp.compact()
-    let ascii = style == .PrettyAscii || style == .CompactAscii
-    let pretty = style == .Pretty || style == .PrettyAscii
-    if pretty {
-        let formatted = std.json.format_pretty_with(raw, .{ escape_non_ascii: ascii })
-            ?? (if ascii { wug_cli.escape_json_ascii(raw) } else { raw.clone() })
-        return "$formatted\n"
-    }
-    let line = if ascii { wug_cli.escape_json_ascii(raw) } else { raw }
-    "$line\n"
-}
-
 enum CliAction {
     Run(wug_cli.Invocation),
     Help(str),
@@ -298,13 +79,16 @@ priv fn split_opt_eq(arg: str) -> Option<(str, str)> {
 
 priv fn build_carrier(switches: [str], options: Map<str, str>) -> Option<wug_cli.Invocation> {
     let fmt_args = Vec.new<str>()
-    fmt_args.push("help")
-    for f in ["--compact", "--json", "--jsonl"] {
+    fmt_args.push("q")
+    for f in ["--compact", "--json", "--jsonl", "--csv", "--tsv"] {
         if slice_has(switches, f) { fmt_args.push(f.clone()) }
     }
     if slice_has(switches, "--ascii") { fmt_args.push("--ascii") }
-    if slice_has(switches, "--allow-truncated") || options.contains("--limit") {
-        fmt_args.push("--allow-truncated")
+    if slice_has(switches, "--csv-safe") { fmt_args.push("--csv-safe") }
+    if slice_has(switches, "--allow-truncated") { fmt_args.push("--allow-truncated") }
+    if options.lookup("--limit") is .Some(lim) {
+        fmt_args.push("--limit")
+        fmt_args.push(lim)
     }
     wug_cli.parse(fmt_args)
 }
@@ -318,6 +102,8 @@ priv fn finalize_invocation(
     let fmt_count = (if switches.contains("--compact") { 1u64 } else { 0 })
         + (if switches.contains("--json") { 1u64 } else { 0 })
         + (if switches.contains("--jsonl") { 1u64 } else { 0 })
+        + (if switches.contains("--csv") { 1u64 } else { 0 })
+        + (if switches.contains("--tsv") { 1u64 } else { 0 })
     if fmt_count > 1 { return .None }
     if switches.contains("--stdin") && (switches.contains("--token-stdin") || options.contains("--file")) {
         return .None
@@ -422,7 +208,7 @@ priv fn validate_help_flags(spec: wug_cli.CommandSpec, pre_args: [str], post_arg
         if spec.switches.contains(tok) {
             if !seen_sw.insert(tok.clone()) { return .None }
             if tok == "--ascii" { ascii = true }
-            if tok == "--compact" || tok == "--json" || tok == "--jsonl" {
+            if tok == "--compact" || tok == "--json" || tok == "--jsonl" || tok == "--csv" || tok == "--tsv" {
                 if !fmt.is_empty() { return .None }
                 fmt = tok.clone()
             }
@@ -448,7 +234,7 @@ priv fn validate_help_flags(spec: wug_cli.CommandSpec, pre_args: [str], post_arg
             if spec.switches.contains(norm) {
                 if !seen_sw.insert(norm.clone()) { return .None }
                 if norm == "--ascii" { ascii = true }
-                if norm == "--compact" || norm == "--json" || norm == "--jsonl" {
+                if norm == "--compact" || norm == "--json" || norm == "--jsonl" || norm == "--csv" || norm == "--tsv" {
                     if !fmt.is_empty() { return .None }
                     fmt = norm
                 }
@@ -481,21 +267,6 @@ priv fn emit_subcommand_help(spec: wug_cli.CommandSpec, fmt: str, ascii: bool) -
     .Help(render_extended_help_text(spec, ascii))
 }
 
-priv fn match_spec_longest(specs: [wug_cli.CommandSpec], args: [str]) -> Option<u64> {
-    for words in [3u64, 2u64, 1u64] {
-        for idx in 0..specs.len() {
-            let parts = specs[idx].name.split(" ")
-            if parts.len() != words || parts.len() > args.len() { continue }
-            let ok_match = true
-            for j in 0..parts.len() {
-                if parts[j] != args[j] { ok_match = false }
-            }
-            if ok_match { return .Some(idx) }
-        }
-    }
-    .None
-}
-
 fn parse_cli_action(args: [str]) -> Option<CliAction> {
     if args.is_empty() { return .None }
     if (try wug_vault.reject_secret_args(args)).is_err() { return .None }
@@ -521,6 +292,7 @@ fn parse_cli_action(args: [str]) -> Option<CliAction> {
         }
         let norm = short_flag_alias(arg, [])
         let is_sw = norm == "--compact" || norm == "--json" || norm == "--jsonl"
+            || norm == "--csv" || norm == "--tsv" || norm == "--csv-safe"
             || norm == "--ascii" || norm == "--allow-truncated"
             || norm == "--token-stdin" || norm == "--refresh"
         if is_sw {
@@ -577,7 +349,7 @@ fn parse_cli_action(args: [str]) -> Option<CliAction> {
         }
         return .None
     }
-    let idx = match_spec_longest(specs, args[pos..args.len()])?
+    let idx = wug_cli.match_longest_command(specs, args[pos..args.len()])?
     let word_count = specs[idx].name.split(" ").len()
     let rest = args[pos + word_count .. args.len()]
     let tail_has_help = false
@@ -592,44 +364,32 @@ fn parse_cli_action(args: [str]) -> Option<CliAction> {
     .Some(.Run(route_extended_cli(specs[idx].clone(), pre_args, rest)?))
 }
 
+fn mcp_has_cli_only_stream_flag(command: str, args: [str]) -> bool {
+    if command != "q" { return false }
+    for arg in args {
+        if arg == "--all" || arg == "--out" || arg == "--csv" || arg == "--tsv" || arg == "--csv-safe"
+            || arg.starts_with("--out=") {
+            return true
+        }
+    }
+    false
+}
+
 fn parse_mcp_tool(tool: str, command: str, args: [str]) -> Option<wug_cli.Invocation> {
     if (try wug_vault.reject_secret_args(args)).is_err() { return .None }
+    if mcp_has_cli_only_stream_flag(command, args) { return .None }
     for arg in args {
-        if arg == "--token-stdin" || arg == "--stdin" || arg == "--config" || arg == "--file"
-            || arg == "--target-org" || arg == "-o" || arg == "-f" || arg == "-a"
-            || arg == "-h" || arg == "--help" || arg == "--"
-            || arg.starts_with("--config=") || arg.starts_with("--target-org=")
-            || arg.starts_with("--file=") || arg.starts_with("-o=") || arg.starts_with("-f=") {
-            return .None
-        }
+        if arg == "-a" { return .None }
     }
-    for spec in extended_command_specs() {
-        if spec.name == command {
-            let .Some(assigned) = spec.tool else { return .None }
-            if assigned != tool { return .None }
-            let switches = Vec.new<str>()
-            let options = Map.new<str, str>()
-            let operands = Vec.new<str>()
-            loop (i: u64 = 0) {
-                if i == args.len() { break }
-                let arg = args[i]
-                if spec.switches.contains(arg) {
-                    if switches.contains(arg) { return .None }
-                    switches.push(arg.clone())
-                } else if spec.options.contains(arg) {
-                    if i + 1 >= args.len() || options.contains(arg) { return .None }
-                    let val = args[i + 1]
-                    if val.is_empty() || val.starts_with("-") { return .None }
-                    options.insert(arg.clone(), val.clone())
-                    continue(i + 2)
-                } else {
-                    if arg.is_empty() || arg.starts_with("-") { return .None }
-                    operands.push(arg.clone())
-                }
-                continue(i + 1)
+    let specs = extended_command_specs()
+    if command == "apex test" && slice_has(args, "--job") {
+        if slice_has(args, "--tests") { return .None }
+        for spec in mut specs {
+            if spec.name == "apex test" {
+                spec.effect = .Read
+                spec.variadic = false
             }
-            return finalize_invocation(spec.clone(), move operands, move switches, move options)
         }
     }
-    .None
+    wug_cli.parse_tool_with(specs, tool, command, args)
 }

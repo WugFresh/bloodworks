@@ -119,8 +119,15 @@ fn data_command(ctx: Context, call: wug_cli.Invocation) -> Reply
         data_single(action, name, key, input)
     }
     if reply.exit != 0 && reply.code != "PARTIAL_FAILURE" && reply.code != "INVALID_COMPOSITE_RESPONSE" {
-        return failed_with_schema(ctx, reply, name)
+        let info = sfdc_core.parse_sf_error(reply.body)
+        let sf_str = if !reply.sf_code.is_empty() { reply.sf_code.clone() } else { info.sf_code }
+        let vrs = if !redact_dml_enabled(ctx) && sf_str == "FIELD_CUSTOM_VALIDATION_EXCEPTION" {
+            matching_validation_rules(name, info.fields, info.message)
+        } else {
+            []
+        }
+        return failed_with_schema(ctx, reply, name, vrs)
     }
     let id = if action is .Delete | .Update { key.clone() } else { "" }
-    data_result(ctx, reply, input.batch, id)
+    data_result(ctx, reply, input.batch, id, name)
 }

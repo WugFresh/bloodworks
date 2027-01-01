@@ -1,0 +1,384 @@
+namespace bsf
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ReconcileDescriptor {
+    intent_id: str,
+    org_id: str,
+    probe_kind: str,
+    sobject: str,
+    record_id: str = "",
+    field: str = "",
+    expected_sha256: str = "",
+    created_after_s: i64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AppliedStepSummary {
+    step: str,
+    op: str,
+    object: str,
+    id: str,
+    @std.Json(omit_empty)
+    link_id: Option<str> = .None,
+}
+
+priv fn resolve_step_ref_string(raw_val: str, prior_steps: Map<str, (str, str)>) -> Option<str> {
+    let .Some(target_step) = extract_ref_target(raw_val) else {
+        return .Some(raw_val.clone())
+    }
+    let .Some((step_op, rec_id)) = prior_steps.lookup(target_step) else {
+        return .None
+    }
+    // PATCH returns 204 No Content in Salesforce Composite, so substitute its concrete recordId directly!
+    if step_op == "update" {
+        return .Some(rec_id)
+    }
+    .Some("@{$target_step.id}")
+}
+
+priv fn save_reconcile_descriptor(ctx: Context, intent_id: str, steps: [ParsedPlanStep], now_s: i64)
+    needs { std.sys.Fs }
+{
+    if ctx.state.is_empty() || intent_id.is_empty() || steps.is_empty() { return }
+    let flavor = std.path.host_flavor()
+    let dir = std.path.join_in(flavor, ctx.state, "reconcile")
+    if !sfdc_project.ensure_private_dir(dir) { return }
+    let first = steps[0]
+    let desc = if first.op == "update" && !first.field_order.is_empty() {
+        let f0 = first.field_order[0].clone()
+        let v0 = (first.fields.lookup(f0) ?? .Null).encode()
+        let h = std.crypto.Sha256.new()
+        h.update(std.bytes.of_str(v0))
+        ReconcileDescriptor {
+            intent_id: intent_id.clone(),
+            org_id: ctx.org.id.clone(),
+            probe_kind: "update",
+            sobject: first.object.clone(),
+            record_id: first.record_id.clone(),
+            field: f0,
+            expected_sha256: hex_lower(h.finish()),
+            created_after_s: now_s,
+        }
+    } else {
+        let sobj = if first.op == "note" { "ContentNote" } else { first.object.clone() }
+        ReconcileDescriptor {
+            intent_id: intent_id.clone(),
+            org_id: ctx.org.id.clone(),
+            probe_kind: "create",
+            sobject: sobj,
+            created_after_s: if now_s > 5 { now_s - 5 } else { 0 },
+        }
+    }
+    let path = std.path.join_in(flavor, dir, "$intent_id.json")
+    let _ = sfdc_project.write_private_durable(path, std.bytes.of_str(std.json.encode(desc)))
+}
+
+fn record_apply_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let ticket = call.options.lookup("--ticket") ?? ""
+    if ticket.is_empty() {
+        return custom_failure(
+            .Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()),
+            "E_TICKET_INVALID",
+            diagnostic_message(2, "E_TICKET_INVALID"),
+            .None, .None, [], ["bsf record plan -f plan.json"],
+        )
+    }
+    let .Some(raw_text) = input_text(call) else { return problem(ctx, 2, "DATA_INPUT_REQUIRED") }
+    let (steps, plan_sha) = match parse_plan_steps(raw_text) {
+        .Ok(res) => res,
+        .Err((code, msg)) => return custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), code, msg),
+    }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    if !verify_write_ticket(ctx, ticket, now_s, plan_sha) {
+        return custom_failure(
+            .Safety, .Some(org_view(ctx)), .Some(ctx.org.clone()),
+            "E_TICKET_INVALID",
+            diagnostic_message(4, "E_TICKET_INVALID"),
+            .None, .None, [], ["bsf record plan -f plan.json"],
+        )
+    }
+
+    let subs = Vec.new<sfdc_api.CompositeSubrequest>()
+    let prior = Map.new<str, (str, str)>()
+    let step_by_ref = Map.new<str, (str, str)>()
+
+    for step in steps {
+        if step.op == "note" {
+            let .Some(linked_id) = resolve_step_ref_string(step.parent, prior) else {
+                return problem(ctx, 2, "INVALID_STEP_REF")
+            }
+            let note_ref = "${step.id}_note"
+            let note_obj = std.json.object()
+            note_obj.push("Title", .Str(step.title.clone()))
+            note_obj.push("Content", .Str(sfdc_api.encode_content_note_body(step.body)))
+            subs.push(sfdc_api.CompositeSubrequest {
+                method: "POST",
+                sobject: "ContentNote",
+                reference_id: note_ref.clone(),
+                body_json: note_obj.finish().encode(),
+            })
+            step_by_ref.insert(note_ref.clone(), (step.id.clone(), "ContentNote"))
+
+            let link_obj = std.json.object()
+            link_obj.push("ContentDocumentId", .Str("@{$note_ref.id}"))
+            link_obj.push("LinkedEntityId", .Str(linked_id))
+            link_obj.push("ShareType", .Str("V"))
+            link_obj.push("Visibility", .Str("InternalUsers"))
+            subs.push(sfdc_api.CompositeSubrequest {
+                method: "POST",
+                sobject: "ContentDocumentLink",
+                reference_id: step.id.clone(),
+                body_json: link_obj.finish().encode(),
+            })
+            step_by_ref.insert(step.id.clone(), (step.id.clone(), "ContentDocumentLink"))
+            prior.insert(step.id.clone(), ("note", ""))
+            continue
+        }
+
+        let body_obj = std.json.object()
+        for fname in step.field_order {
+            let fv = step.fields.lookup(fname) ?? .Null
+            if fv is .Str(s_val) {
+                let .Some(resolved_s) = resolve_step_ref_string(s_val, prior) else {
+                    return problem(ctx, 2, "INVALID_STEP_REF")
+                }
+                body_obj.push(fname, .Str(resolved_s))
+            } else {
+                body_obj.push(fname, fv)
+            }
+        }
+        subs.push(sfdc_api.CompositeSubrequest {
+            method: if step.op == "create" { "POST" } else { "PATCH" },
+            sobject: step.object.clone(),
+            record_id: step.record_id.clone(),
+            reference_id: step.id.clone(),
+            body_json: body_obj.finish().encode(),
+        })
+        step_by_ref.insert(step.id.clone(), (step.id.clone(), step.object.clone()))
+        prior.insert(step.id.clone(), (step.op.clone(), step.record_id.clone()))
+    }
+
+    let (reply, outcomes) = sfdc_api.composite_transaction(ctx.scope.api_version, subs)
+    if reply.exit == 77 {
+        save_reconcile_descriptor(ctx, reply.intent_id, steps, now_s)
+        let hints = Vec.new<str>()
+        if !reply.intent_id.is_empty() {
+            hints.push("bsf record reconcile --intent ${reply.intent_id}")
+        }
+        let details = std.json.object()
+        if !reply.intent_id.is_empty() { details.push("intentId", .Str(reply.intent_id.clone())) }
+        return custom_failure(
+            .Unknown, .Some(org_view(ctx)), .Some(ctx.org.clone()),
+            "OUTCOME_UNKNOWN",
+            diagnostic_message(77, "OUTCOME_UNKNOWN"),
+            .None, .None, [], hints, .Some(details.finish()),
+        )
+    }
+    if reply.exit != 77 && !reply.intent_id.is_empty() && !ctx.state.is_empty() {
+        let jdir = std.path.join_in(std.path.host_flavor(), ctx.state, "intents")
+        let _ = sfdc_core.clear_intent(jdir, reply.intent_id)
+    }
+    if reply.exit != 0 && reply.code != "COMPOSITE_ROLLED_BACK" {
+        return failed(ctx, reply)
+    }
+
+    if reply.code == "COMPOSITE_ROLLED_BACK" {
+        let root_idx = 0u64
+        for i in 0..outcomes.len() {
+            if !outcomes[i].success {
+                root_idx = i
+                if outcomes[i].sf_code != "PROCESSING_HALTED" { break }
+            }
+        }
+        let root_fail = outcomes[root_idx].clone()
+        let (step_name, fail_obj) = step_by_ref.lookup(root_fail.reference_id) ?? (root_fail.reference_id.clone(), "")
+        let allow_msg = !redact_dml_enabled(ctx)
+        let msg = if allow_msg && sfdc_core.is_dml_validation_code(root_fail.sf_code) && !root_fail.message.is_empty() {
+            root_fail.message.clone()
+        } else {
+            "Composite transaction rolled back at step '$step_name' (0 records committed)."
+        }
+        let vr_names = if allow_msg && root_fail.sf_code == "FIELD_CUSTOM_VALIDATION_EXCEPTION" && !fail_obj.is_empty() {
+            matching_validation_rules(fail_obj, root_fail.fields, root_fail.message)
+        } else {
+            []
+        }
+        let clean_outcomes = Vec.new<sfdc_api.CompositeStepOutcome>()
+        for o in outcomes {
+            let co = o.clone()
+            if !allow_msg || !sfdc_core.is_dml_validation_code(co.sf_code) {
+                co.message = ""
+            }
+            clean_outcomes.push(move co)
+        }
+        let det = std.json.object()
+        det.push("rolledBack", .Bool(true))
+        det.push("failedStep", .Str(step_name))
+        if !root_fail.fields.is_empty() {
+            let farr = std.buf.new<std.json.Value>()
+            for f in root_fail.fields { farr.push(.Str(f.clone())) }
+            det.push("fields", .List(farr))
+        }
+        if !vr_names.is_empty() {
+            let varr = std.buf.new<std.json.Value>()
+            for v in vr_names { varr.push(.Str(v.clone())) }
+            det.push("validationRules", .List(varr))
+        }
+        if (try std.json.Value.parse(std.json.encode(clean_outcomes))) is .Ok(sub_v) {
+            det.push("subrequests", sub_v)
+        }
+        let sf_opt: Option<str> = if root_fail.sf_code.is_empty() { .None } else { .Some(root_fail.sf_code.clone()) }
+        return custom_failure(
+            .Compile, .Some(org_view(ctx)), .Some(ctx.org.clone()),
+            "COMPOSITE_ROLLED_BACK",
+            msg,
+            sf_opt,
+            .None, [], [], .Some(det.finish()),
+        )
+    }
+
+    let id_by_ref = Map.new<str, str>()
+    for o in outcomes {
+        id_by_ref.insert(o.reference_id.clone(), o.id.clone())
+    }
+    let summaries = Vec.new<AppliedStepSummary>()
+    for step in steps {
+        if step.op == "note" {
+            let note_id = id_by_ref.lookup("${step.id}_note") ?? ""
+            let link_id = id_by_ref.lookup(step.id) ?? ""
+            summaries.push(AppliedStepSummary {
+                step: step.id.clone(),
+                op: "note",
+                object: "ContentNote",
+                id: note_id,
+                link_id: if link_id.is_empty() { .None } else { .Some(link_id) },
+            })
+        } else {
+            let rid = id_by_ref.lookup(step.id) ?? step.record_id.clone()
+            summaries.push(AppliedStepSummary {
+                step: step.id.clone(),
+                op: step.op.clone(),
+                object: step.object.clone(),
+                id: rid,
+            })
+        }
+    }
+    let out = std.json.object()
+    out.push("applied", .Bool(true))
+    if (try std.json.Value.parse(std.json.encode(summaries))) is .Ok(res_v) {
+        out.push("results", res_v)
+    }
+    ok(ctx, out.finish(), .{ rows: summaries.len() })
+}
+
+priv fn valid_hex_intent(id: str) -> bool {
+    if id.len() != 32 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+    }
+    true
+}
+
+fn record_reconcile_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Fs }
+{
+    let intent_id = call.options.lookup("--intent") ?? ""
+    if !valid_hex_intent(intent_id) {
+        return problem(ctx, 2, "INVALID_INTENT_ID")
+    }
+    let flavor = std.path.host_flavor()
+    let journal_dir = if ctx.state.is_empty() { "" } else { std.path.join_in(flavor, ctx.state, "intents") }
+    let intents = sfdc_core.list_intents(journal_dir)
+    let found_intent = intents.any({ it => it.intent_id == intent_id && it.org_id == ctx.org.id })
+
+    let rec_dir = if ctx.state.is_empty() { "" } else { std.path.join_in(flavor, ctx.state, "reconcile") }
+    let rec_path = if rec_dir.is_empty() { "" } else { std.path.join_in(flavor, rec_dir, "$intent_id.json") }
+    let desc_opt: Option<ReconcileDescriptor> = if !rec_path.is_empty() && (std.sys.Fs.exists(rec_path) ?? false) {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(rec_path, 16384)) is .Ok(bytes) {
+            if (try bytes.to_str()) is .Ok(txt) {
+                try std.json.decode<ReconcileDescriptor>(txt)
+            } else { .None }
+        } else { .None }
+    } else { .None }
+
+    if !found_intent && desc_opt.is_none() {
+        return problem(ctx, 5, "INTENT_NOT_FOUND")
+    }
+
+    let status = "indeterminate"
+    let safe_to_retry = false
+    let matched_ids = std.buf.new<std.json.Value>()
+
+    if desc_opt is .Some(desc) && desc.org_id == ctx.org.id {
+        if desc.probe_kind == "update" && schema_name(desc.sobject) && data_id(desc.record_id) && schema_name(desc.field) {
+            let rep = sfdc_api.get_record(desc.sobject, desc.record_id, [desc.field.clone()])
+            if rep.exit == 0 {
+                if (try std.json.Value.parse(rep.body)) is .Ok(rec_v) {
+                    let live_enc = (rec_v.get_view(desc.field) ?? .Null).encode()
+                    let h = std.crypto.Sha256.new()
+                    h.update(std.bytes.of_str(live_enc))
+                    if hex_lower(h.finish()) == desc.expected_sha256 {
+                        status = "committed"
+                        safe_to_retry = false
+                        matched_ids.push(.Str(desc.record_id.clone()))
+                    } else {
+                        status = "rolled_back"
+                        safe_to_retry = true
+                    }
+                }
+            } else if rep.exit != 0 {
+                return failed(ctx, rep)
+            }
+        } else if desc.probe_kind == "create" && schema_name(desc.sobject) && data_id(ctx.scope.user_id) {
+            let soql = "SELECT Id FROM ${desc.sobject} WHERE CreatedById = '${ctx.scope.user_id}' ORDER BY CreatedDate DESC LIMIT 3"
+            let step = sfdc_api.query_page_step(soql, "", false, 0)
+            if step.response.exit == 0 {
+                if (try std.json.decode<Vec<std.json.Value>>(step.response.body)) is .Ok(rows) {
+                    if rows.is_empty() {
+                        status = "rolled_back"
+                        safe_to_retry = true
+                    } else {
+                        status = "committed"
+                        safe_to_retry = false
+                        for r in rows {
+                            if r.get_view("Id") is .Some(iv) && iv is .Str(id_s) {
+                                matched_ids.push(.Str(id_s.clone()))
+                            }
+                        }
+                    }
+                }
+            } else {
+                return failed(ctx, step.response)
+            }
+        }
+    }
+
+    if status == "committed" || status == "rolled_back" {
+        let _ = sfdc_core.clear_intent(journal_dir, intent_id)
+        if !rec_path.is_empty() { std.sys.Fs.remove(rec_path) ?? () }
+    }
+
+    let out = std.json.object()
+    out.push("intentId", .Str(intent_id))
+    out.push("status", .Str(status))
+    out.push("safeToRetry", .Bool(safe_to_retry))
+    out.push("matchedIds", .List(matched_ids))
+    ok(ctx, out.finish(), .{ rows: 1 })
+}
+
+fn record_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    match call.spec.name {
+        "record plan" => record_plan_command(ctx, call),
+        "record apply" => record_apply_command(ctx, call),
+        "record reconcile" => record_reconcile_command(ctx, call),
+        _ => problem(ctx, 2, "USAGE"),
+    }
+}

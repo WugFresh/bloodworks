@@ -1,0 +1,375 @@
+namespace bsf
+
+priv fn report_types_cache_path(ctx: Context, report_type: str) -> Option<str> {
+    if ctx.state.is_empty() || ctx.org.id.is_empty() || ctx.scope.user_id.is_empty() { return .None }
+    let flavor = std.path.host_flavor()
+    let dir = std.path.join_in(flavor, ctx.state, "report_types")
+    let h = std.crypto.Sha256.new()
+    h.update(std.bytes.of_str("${ctx.org.id}|${ctx.scope.user_id}|${ctx.scope.api_version}|$report_type"))
+    let fname = "${hex_lower(h.finish()[0..8])}.json"
+    .Some(std.path.join_in(flavor, dir, fname))
+}
+
+fn fetch_or_cached_report_columns(
+    ctx: Context,
+    report_type: str,
+    refresh: bool,
+) -> Result<Vec<sfdc_api.ReportColumnInfo>, Reply>
+    needs { sfdc_core.Transport, std.sys.Fs }
+{
+    if !refresh {
+        if report_types_cache_path(ctx, report_type) is .Some(cpath) {
+            if (std.sys.Fs.exists(cpath) ?? false) {
+                if (try std.sys.Fs.read_regular_bounded_nofollow(cpath, 4 * 1024 * 1024)) is .Ok(bytes) {
+                    if (try bytes.to_str()) is .Ok(txt) {
+                        if (try std.json.decode<Vec<sfdc_api.ReportColumnInfo>>(txt)) is .Ok(cols) {
+                            return .Ok(cols)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let rep = sfdc_api.fetch_report_type_describe(report_type)
+    if rep.exit != 0 { return .Err(failed(ctx, rep)) }
+    let cols = sfdc_api.parse_report_type_columns(rep.body)
+    if report_types_cache_path(ctx, report_type) is .Some(cpath) {
+        let dir_opt: Option<str> = try std.path.parent_in(std.path.host_flavor(), cpath)
+        if dir_opt is .Some(dir) {
+            if sfdc_project.ensure_private_dir(dir) {
+                let _ = sfdc_project.write_private_durable(cpath, std.bytes.of_str(std.json.encode(cols)))
+            }
+        }
+    }
+    .Ok(cols)
+}
+
+fn resolve_report_target(raw: str) -> Option<str> needs { sfdc_core.Transport } {
+    sfdc_api.resolve_report_id_by_dev_name(raw.trim())
+}
+
+fn resolve_column_key(input_name: str, known_cols: [sfdc_api.ReportColumnInfo]) -> Option<str> {
+    let target = input_name.trim()
+    if target.is_empty() { return .None }
+    for col in known_cols {
+        if std.text.eq_ignore_ascii_case(col.key, target) {
+            return .Some(col.key.clone())
+        }
+    }
+    for col in known_cols {
+        if !col.entity_column_name.is_empty() && std.text.eq_ignore_ascii_case(col.entity_column_name, target) {
+            return .Some(col.key.clone())
+        }
+    }
+    if !target.contains(".") {
+        let suffix = ".${std.text.ascii_lower_str(target)}"
+        let hits = Vec.new<str>()
+        for col in known_cols {
+            if std.text.ascii_lower_str(col.entity_column_name).ends_with(suffix) {
+                hits.push(col.key.clone())
+            }
+        }
+        if hits.len() == 1 { return .Some(hits[0].clone()) }
+    }
+    .None
+}
+
+fn parse_filter_shorthand(raw: str, known_cols: [sfdc_api.ReportColumnInfo]) -> Result<Vec<std.json.Value>, (str, str)> {
+    let out = Vec.new<std.json.Value>()
+    if raw.trim().is_empty() { return .Ok(out) }
+    let trimmed = raw.trim()
+    if trimmed.starts_with("[") {
+        let .Ok(parsed) = try std.json.Value.parse(trimmed) else {
+            return .Err(("INVALID_REPORT_FILTER", "Malformed JSON filter array."))
+        }
+        let .List { items } = parsed else {
+            return .Err(("INVALID_REPORT_FILTER", "Expected JSON array of reportFilters."))
+        }
+        for i in 0..items.len() { out.push(items.get(i).clone()) }
+        return .Ok(out)
+    }
+    for clause in trimmed.split(";") {
+        let c = clause.trim()
+        if c.is_empty() { continue }
+        let col_in = ""
+        let op_in = "equals"
+        let val_in = ""
+        let colon_parts = c.split(":")
+        if colon_parts.len() >= 3 {
+            col_in = colon_parts[0].trim().clone()
+            op_in = colon_parts[1].trim().clone()
+            val_in = std.text.join(colon_parts[2..colon_parts.len()].to_vec(), ":")
+        } else if c.contains("=") {
+            let eq_parts = c.split("=")
+            col_in = eq_parts[0].trim().clone()
+            val_in = std.text.join(eq_parts[1..eq_parts.len()].to_vec(), "=")
+        } else {
+            return .Err(("INVALID_REPORT_FILTER", "Filter '$c' must use 'column:operator:value' or 'column=value'."))
+        }
+        let resolved_col = resolve_column_key(col_in, known_cols) ?? col_in
+        let f_obj = std.json.object()
+        f_obj.push("column", .Str(resolved_col))
+        f_obj.push("operator", .Str(op_in))
+        f_obj.push("value", .Str(val_in))
+        out.push(f_obj.finish())
+    }
+    .Ok(out)
+}
+
+priv fn parse_report_limit(call: wug_cli.Invocation, default_val: u64) -> u64 {
+    if call.options.lookup("--limit") is .Some(ls) {
+        let parsed: Option<u64> = try std.num.parse_u64(ls)
+        return parsed ?? default_val
+    }
+    default_val
+}
+
+priv fn report_list_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport }
+{
+    let search = call.options.lookup("--search") ?? (call.options.lookup("--match") ?? "")
+    let folder = call.options.lookup("--folder") ?? ""
+    let limit = parse_report_limit(call, 50u64)
+    let rep = sfdc_api.list_reports(search, folder, limit)
+    if rep.exit != 0 { return failed(ctx, rep) }
+    let .Ok(rows) = try std.json.decode<Vec<std.json.Value>>(rep.body) else {
+        return problem(ctx, 7, "INVALID_QUERY_RESPONSE")
+    }
+    let cols_list: Vec<str> = ["Id", "Name", "DeveloperName", "FolderName", "Format", "LastRunDate"]
+    let cols_buf = std.buf.new<std.json.Value>()
+    for c in cols_list { cols_buf.push(.Str(c.clone())) }
+    let rows_buf = std.buf.new<std.json.Value>()
+    for r in rows {
+        let rb = std.buf.new<std.json.Value>()
+        for c in cols_list {
+            rb.push(r.get(c) ?? .Null)
+        }
+        rows_buf.push(.List(rb))
+    }
+    let out = std.json.object()
+    out.push("cols", .List(cols_buf))
+    out.push("rows", .List(rows_buf))
+    ok(ctx, out.finish(), .{ rows: rows.len() })
+}
+
+priv fn report_types_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport }
+{
+    let search = std.text.ascii_lower_str(call.options.lookup("--search") ?? (call.options.lookup("--match") ?? ""))
+    let limit = parse_report_limit(call, 100u64)
+    let rep = sfdc_api.fetch_report_types()
+    if rep.exit != 0 { return failed(ctx, rep) }
+    let items = sfdc_api.parse_report_types(rep.body)
+    let rows_buf = std.buf.new<std.json.Value>()
+    let count = 0u64
+    for it in move items {
+        if !search.is_empty() {
+            let hay = "${std.text.ascii_lower_str(it.report_type)} ${std.text.ascii_lower_str(it.label)} ${std.text.ascii_lower_str(it.category)}"
+            if !hay.contains(search) { continue }
+        }
+        if count >= limit { break }
+        let rb = std.buf.new<std.json.Value>()
+        rb.push(.Str(it.report_type))
+        rb.push(.Str(it.label))
+        rb.push(.Str(it.category))
+        rows_buf.push(.List(rb))
+        count += 1
+    }
+    let cols_buf = std.buf.new<std.json.Value>()
+    for c in ["reportType", "label", "category"] { cols_buf.push(.Str(c.clone())) }
+    let out = std.json.object()
+    out.push("cols", .List(cols_buf))
+    out.push("rows", .List(rows_buf))
+    ok(ctx, out.finish(), .{ rows: count })
+}
+
+priv fn report_columns_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Fs }
+{
+    if call.operands.is_empty() { return problem(ctx, 2, "USAGE") }
+    let rtype = call.operands[0].clone()
+    let refresh = call.switches.contains("--refresh")
+    let include_hidden = call.switches.contains("--include-hidden")
+    let search = std.text.ascii_lower_str(call.options.lookup("--search") ?? (call.options.lookup("--match") ?? ""))
+    let limit = parse_report_limit(call, 200u64)
+    let cols = match fetch_or_cached_report_columns(ctx, rtype, refresh) {
+        .Ok(c) => c,
+        .Err(err) => return err,
+    }
+    let rows_buf = std.buf.new<std.json.Value>()
+    let count = 0u64
+    for col in cols {
+        if sfdc_api.is_report_column_hidden(ctx.lens, include_hidden, col.key, col.entity_column_name) {
+            continue
+        }
+        if !search.is_empty() {
+            let hay = "${std.text.ascii_lower_str(col.key)} ${std.text.ascii_lower_str(col.entity_column_name)} ${std.text.ascii_lower_str(col.label)}"
+            if !hay.contains(search) { continue }
+        }
+        if count >= limit { break }
+        let rb = std.buf.new<std.json.Value>()
+        rb.push(.Str(col.key.clone()))
+        rb.push(.Str(col.entity_column_name.clone()))
+        rb.push(.Str(col.label.clone()))
+        rb.push(.Str(col.data_type.clone()))
+        rb.push(.Bool(col.filterable))
+        rows_buf.push(.List(rb))
+        count += 1
+    }
+    let hdr = std.buf.new<std.json.Value>()
+    for h in ["key", "entityColumnName", "label", "dataType", "filterable"] { hdr.push(.Str(h.clone())) }
+    let out = std.json.object()
+    out.push("reportType", .Str(rtype))
+    out.push("cols", .List(hdr))
+    out.push("rows", .List(rows_buf))
+    ok(ctx, out.finish(), .{ rows: count })
+}
+
+priv fn report_describe_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport }
+{
+    if call.operands.is_empty() { return problem(ctx, 2, "USAGE") }
+    let .Some(report_id) = resolve_report_target(call.operands[0]) else {
+        return problem(ctx, 5, "REPORT_NOT_FOUND")
+    }
+    let include_hidden = call.switches.contains("--include-hidden")
+    let rep = sfdc_api.describe_report(report_id)
+    if rep.exit != 0 { return failed(ctx, rep) }
+    let .Ok(root) = try std.json.Value.parse(rep.body) else {
+        return problem(ctx, 7, "INVALID_REPORT_RESPONSE")
+    }
+    let .Some(rm) = root.get_view("reportMetadata") else {
+        return problem(ctx, 7, "INVALID_REPORT_RESPONSE")
+    }
+    let ext = root.get_view("reportExtendedMetadata")
+    let dinfo: Option<std.json.Value> = if ext is .Some(ev) && ev.get_view("detailColumnInfo") is .Some(dv) { .Some(dv.to_owned()) } else { .None }
+
+    let visible_cols = std.buf.new<std.json.Value>()
+    if rm.get_view("detailColumns") is .Some(dcv) && dcv is .List { items } {
+        for i in 0..items.len() {
+            let ck = if items.get(i) is .Str(s) { s.clone() } else { continue }
+            let ent = if dinfo is .Some(di) && di.get_view(ck) is .Some(ci) {
+                if ci.get_view("entityColumnName") is .Some(ev2) && ev2 is .Str(es) { es.clone() } else { "" }
+            } else { "" }
+            if !sfdc_api.is_report_column_hidden(ctx.lens, include_hidden, ck, ent) {
+                visible_cols.push(.Str(ck))
+            }
+        }
+    }
+    let out = std.json.object()
+    out.push("id", rm.get("id") ?? .Str(report_id))
+    out.push("name", rm.get("name") ?? .Str(""))
+    out.push("developerName", rm.get("developerName") ?? .Str(""))
+    out.push("format", rm.get("reportFormat") ?? .Str("TABULAR"))
+    out.push("folderId", rm.get("folderId") ?? .Str(""))
+    out.push("reportType", rm.get("reportType") ?? .Null)
+    out.push("detailColumns", .List(visible_cols))
+    out.push("groupingsDown", rm.get("groupingsDown") ?? .List(std.buf.new()))
+    out.push("groupingsAcross", rm.get("groupingsAcross") ?? .List(std.buf.new()))
+    out.push("aggregates", rm.get("aggregates") ?? .List(std.buf.new()))
+    out.push("reportFilters", rm.get("reportFilters") ?? .List(std.buf.new()))
+    ok(ctx, out.finish(), .{ rows: 1 })
+}
+
+priv fn report_run_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Fs, std.sys.Stdio }
+{
+    if call.operands.is_empty() { return problem(ctx, 2, "USAGE") }
+    let .Some(report_id) = resolve_report_target(call.operands[0]) else {
+        return problem(ctx, 5, "REPORT_NOT_FOUND")
+    }
+    let include_hidden = call.switches.contains("--include-hidden")
+    let row_limit = parse_report_limit(call, 0u64)
+    let filter_opt = call.options.lookup("--filter") ?? ""
+    let raw_override = input_text(call) ?? ""
+
+    let explicit_details = call.switches.contains("--details")
+    let explicit_no_details = call.switches.contains("--no-details")
+
+    let override_body = ""
+    let include_details = if explicit_details { true } else { false }
+
+    if !raw_override.is_empty() {
+        let .Ok(parsed) = try std.json.Value.parse(raw_override) else {
+            return problem(ctx, 2, "INVALID_REPORT_SPEC")
+        }
+        if parsed.get_view("reportMetadata").is_some() {
+            override_body = parsed.encode()
+        } else {
+            let wrap = std.json.object()
+            wrap.push("reportMetadata", parsed)
+            override_body = wrap.finish().encode()
+        }
+    } else if !filter_opt.is_empty() || (!explicit_details && !explicit_no_details) {
+        let desc_rep = sfdc_api.describe_report(report_id)
+        if desc_rep.exit == 0 {
+            if (try std.json.Value.parse(desc_rep.body)) is .Ok(d_root) {
+                if d_root.get_view("reportMetadata") is .Some(rm_v) {
+                    let rfmt = if rm_v.get_view("reportFormat") is .Some(fv) && fv is .Str(fs) {
+                        std.text.ascii_upper_str(fs.clone())
+                    } else { "TABULAR" }
+                    if !explicit_details && !explicit_no_details {
+                        include_details = rfmt == "TABULAR"
+                    }
+                    if !filter_opt.is_empty() {
+                        let rtype = if rm_v.get_view("reportType") is .Some(rtv) && rtv.get_view("type") is .Some(tv) && tv is .Str(ts) { ts.clone() } else { "" }
+                        let known: Vec<sfdc_api.ReportColumnInfo> = if !rtype.is_empty() {
+                            match fetch_or_cached_report_columns(ctx, rtype, false) {
+                                .Ok(c) => c,
+                                .Err(_) => [],
+                            }
+                        } else { [] }
+                        let extra_filters = match parse_filter_shorthand(filter_opt, known) {
+                            .Ok(ef) => ef,
+                            .Err((code, msg)) => return custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), code, msg),
+                        }
+                        let merged_f = std.buf.new<std.json.Value>()
+                        if rm_v.get_view("reportFilters") is .Some(old_f) && old_f is .List { items } {
+                            for i in 0..items.len() { merged_f.push(items.get(i).clone()) }
+                        }
+                        for ef in move extra_filters { merged_f.push(move ef) }
+
+                        let rm_mut = std.json.object()
+                        if rm_v is .Object { keys, values } {
+                            for i in 0..keys.len() {
+                                let k = keys.get(i).clone()
+                                if k != "reportFilters" {
+                                    rm_mut.push(k, values.get(i).clone())
+                                }
+                            }
+                        }
+                        rm_mut.push("reportFilters", .List(merged_f))
+                        let wrap = std.json.object()
+                        wrap.push("reportMetadata", rm_mut.finish())
+                        override_body = wrap.finish().encode()
+                    }
+                }
+            }
+        } else if !filter_opt.is_empty() {
+            return failed(ctx, desc_rep)
+        }
+    }
+
+    let rep = sfdc_api.run_report(report_id, include_details, override_body)
+    if rep.exit != 0 { return failed(ctx, rep) }
+    match sfdc_api.project_report_result(rep.body, ctx.lens, .{ include_hidden, include_details, row_limit }) {
+        .Ok(proj) => ok(ctx, proj.value, .{ rows: proj.rows, truncated: proj.truncated }),
+        .Err((code, msg)) => custom_failure(.Validation, .Some(org_view(ctx)), .Some(ctx.org.clone()), code, msg),
+    }
+}
+
+fn report_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Fs, std.sys.Stdio }
+{
+    match call.spec.name {
+        "report list" => report_list_command(ctx, call),
+        "report types" => report_types_command(ctx, call),
+        "report columns" => report_columns_command(ctx, call),
+        "report describe" => report_describe_command(ctx, call),
+        "report plan" => report_plan_command(ctx, call),
+        "report run" => report_run_command(ctx, call),
+        "report clone" => report_clone_command(ctx, call),
+        "report create" => report_create_command(ctx, call),
+        _ => problem(ctx, 2, "USAGE"),
+    }
+}

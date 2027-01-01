@@ -11,7 +11,7 @@ import time
 
 import pytest
 
-from bsf_fixture import LOG, ORG, ORIGIN, RECORD
+from bsf_fixture import LOG, OPP_ID, ORG, ORIGIN, RECORD, REPORT_ID
 from bsf_process import BSF, invoke
 
 LENS = """schema_version = 1
@@ -23,6 +23,8 @@ hidden_fields = ["Legacy_*"]
 domain_notes = "Use Name"
 [objects.Account.presets]
 named = "Name != null"
+[objects.Opportunity]
+hidden_fields = ["Legacy_*"]
 """
 
 WIN_CURL_CS = r"""
@@ -468,7 +470,8 @@ def test_mcp_parity_and_warm_session(host):
         ("bsf_apex", dict(command="apex run", args=["--rollback"], input="System.debug(1);")),
         ("bsf_schema", dict(command="schema fields", args=["Account"])),
         ("bsf_code", dict(command="code push", args=["Demo.cls"])),
-        ("bsf_limits", dict(command="org limits")),
+        ("bsf_ctx", dict(command="org limits")),
+        ("bsf_report", dict(command="report types")),
     ]
     del env["BSF_ACCESS_TOKEN_FILE"]
     tools, result = mcp(host, calls)
@@ -499,7 +502,7 @@ def test_concurrent_refresh_and_cold_schema(host):
     with sqlite3.connect(f"{cache.as_uri()}?mode=ro", uri=True) as db:
         assert db.execute("pragma journal_mode").fetchone() == ("wal",)
         assert db.execute("pragma integrity_check").fetchone() == ("ok",)
-        assert db.execute("select count(*) from schema_v1").fetchone() == (1,)
+        assert db.execute("select count(*) from schema_v2").fetchone() == (1,)
 
 
 def test_cwd_trojan_binaries_are_never_executed(host):
@@ -621,8 +624,8 @@ def test_doctor_probe_onboarding_auth_and_intents(host, tmp_path_factory):
 
 def test_mcp_read_only_and_require_lens(host, tmp_path_factory):
     root, env = host
-    ro_tools, _ = mcp(host, [("bsf_limits", {"command": "org limits"})], extra_args=("--read-only",))
-    assert [t["name"] for t in ro_tools] == ["bsf_ctx", "bsf_limits", "bsf_schema", "bsf_query"]
+    ro_tools, _ = mcp(host, [("bsf_ctx", {"command": "org limits"})], extra_args=("--read-only",))
+    assert [t["name"] for t in ro_tools] == ["bsf_ctx", "bsf_schema", "bsf_query", "bsf_report"]
 
     bare = tmp_path_factory.mktemp("bare_no_lens")
     bare_env = dict(env, BSF_REQUIRE_LENS="1")
@@ -634,7 +637,7 @@ def test_banner_and_full_catalog_non_tty_stdout_purity(host):
     cwd, env = host
     for args in (["--version"], ["--blood"], ["banner"]):
         run = subprocess.run([BSF, *args], cwd=cwd, env=env, text=True, capture_output=True, timeout=15, check=True)
-        assert run.stdout == "bsf 0.2.1\n"
+        assert run.stdout == "bsf 0.3.0\n"
         assert run.stderr == "" and "\x1b" not in run.stdout
 
     for help_args in (["--help"], ["q", "--help"], ["help", "code", "status", "--json"], ["help", "--json"]):
@@ -692,7 +695,259 @@ def test_banner_and_full_catalog_non_tty_stdout_purity(host):
             assert proc.wait(timeout=10) == 0 and err == b""
             out = b"".join(chunks).decode("utf-8")
             assert len(out.encode("utf-8")) <= 550
-            assert "BLOODFORCE" in out and "bsf 0.2.1" in out
+            assert "BLOODFORCE" in out and "bsf 0.3.0" in out
             assert ("\x1b[" in out) is has_ansi
             if not has_ansi:
                 assert all(ord(ch) < 128 for ch in out)
+
+
+def test_v030_aggregate_count_and_streaming_export_and_401_recovery(host):
+    import hashlib
+    import tiktoken
+
+    root, env = host
+    enc = tiktoken.get_encoding("o200k_base")
+
+    # 1. Unaliased SELECT COUNT() -> {"cols":["count"],"rows":[[12450]]}
+    cnt = invoke(host, "q", "SELECT COUNT() FROM Account")
+    assert cnt["data"] == {"cols": ["count"], "rows": [[12450]]}
+    assert cnt["meta"]["truncated"] is False
+
+    # 2. 0-row --jsonl emits 0 bytes
+    empty_run = subprocess.run(
+        [BSF, "q", "SELECT Id FROM Account WHERE Name = 'NO_MATCH'", "--jsonl"],
+        cwd=root, env=env, text=True, capture_output=True, timeout=30, check=True,
+    )
+    assert empty_run.stdout == "" and empty_run.stderr == ""
+
+    # 3. 300-group AggregateResult returns all 300 rows without batchSize=200 truncation
+    agg = invoke(host, "q", "SELECT StageName, COUNT(Id) cnt FROM Opportunity GROUP BY StageName")
+    assert agg["meta"]["rows"] == 300 and agg["meta"]["truncated"] is False
+    assert len(agg["data"]["rows"]) == 300
+
+    # >2,000 groups fails explicitly with E_AGGREGATE_TOO_LARGE (exit 5)
+    env["FIXTURE"] = "agg-overflow"
+    assert invoke(host, "q", "SELECT StageName, COUNT(Id) cnt FROM Opportunity GROUP BY StageName", status=5)["error"]["code"] == "E_AGGREGATE_TOO_LARGE"
+
+    # 4. Path traversal rejected before network; MCP rejects --all/--out
+    env["FIXTURE"] = "export-50k"
+    assert invoke(host, "q", "SELECT Id FROM Opportunity", "--all", "--out", "../escape.csv", status=2)["error"]["code"] == "E_EXPORT_PATH"
+    _, mcp_stream_err = mcp(host, [("bsf_query", {"command": "q", "args": ["--all"], "input": "SELECT Id FROM Opportunity"})])
+    assert json.loads(mcp_stream_err[0])["error"]["code"] == "E_STREAM_CLI_ONLY"
+
+    # 5. Mid-stream page-2 HTTP 500 unlinks .part cleanly and leaves zero output file
+    env["FIXTURE"] = "export-500"
+    invoke(host, "q", "SELECT Id, Name, Amount, Legacy_Margin__c FROM Opportunity", "--all", "--out", "aborted.csv", status=7)
+    assert not (root / "aborted.csv").exists()
+    assert list(root.glob("aborted.csv*")) == []
+
+    # 6. 50,000-row 25-page --all --out pipeline.csv streaming + sha256 + <100-token stdout receipt
+    env["FIXTURE"] = "export-50k"
+    run_50k = subprocess.run(
+        [BSF, "q", "SELECT Id, Name, Amount, Legacy_Margin__c FROM Opportunity", "--all", "--out", "pipeline.csv"],
+        cwd=root, env=env, text=True, capture_output=True, timeout=180, check=True,
+    )
+    receipt = json.loads(run_50k.stdout)["data"]
+    assert len(enc.encode(json.dumps(receipt, separators=(",", ":")))) < 100
+    assert len(enc.encode(run_50k.stdout.strip())) < 160
+    csv_path = root / "pipeline.csv"
+    raw_csv = csv_path.read_bytes()
+    assert receipt["rows"] == 50_000
+    assert receipt["bytes"] == len(raw_csv)
+    assert receipt["sha256"] == hashlib.sha256(raw_csv).hexdigest()
+    assert receipt["cols"] == ["Id", "Name", "Amount"]  # Legacy_Margin__c stripped!
+    csv_lines = raw_csv.decode("utf-8").splitlines()
+    assert len(csv_lines) == 50_001
+    assert csv_lines[0] == "Id,Name,Amount"
+    assert csv_lines[1] == "006000000000001AAA,Deal 1,1234.56"
+    assert csv_lines[-1] == "006000000050000AAA,Deal 50000,1234.56"
+
+    # 7. Per-uncommitted-page 401 refresh in pipe mode produces 0 duplicate rows!
+    del env["BSF_ACCESS_TOKEN_FILE"]
+    env["FIXTURE"] = "export-401"
+    pipe_run = subprocess.run(
+        [BSF, "q", "SELECT Id, Name FROM Opportunity", "--all", "--csv"],
+        cwd=root, env=env, text=True, capture_output=True, timeout=60, check=True,
+    )
+    pipe_lines = pipe_run.stdout.splitlines()
+    assert len(pipe_lines) == 6_001  # 1 header + 3 * 2,000 unique rows
+    ids = [ln.split(",")[0] for ln in pipe_lines[1:]]
+    assert len(ids) == len(set(ids)) == 6_000
+
+
+def test_v030_org_map_cartographer_and_zero_pii_cache(host):
+    import tiktoken
+
+    root, env = host
+    env["FIXTURE"] = "cartographer"
+    enc = tiktoken.get_encoding("o200k_base")
+
+    run = subprocess.run([BSF, "org", "map"], cwd=root, env=env, text=True, capture_output=True, timeout=60, check=True)
+    assert len(enc.encode(run.stdout.strip())) < 500
+    mapped = json.loads(run.stdout)["data"]
+    assert 15 <= mapped["workingSetCount"] <= 40
+    assert "Custom_Deal__c" in mapped["customObjects"]
+    assert any("Custom_Deal__c.Account__c->Account(master-detail)" in e for e in mapped["dagPreview"])
+    assert any(s.lower() == "custom deal" or s.lower() == "custom_deal__c" for s in mapped["contextualStrings"])
+
+    map_files = list((state_root(root) / "org_map").glob("*.json"))
+    assert len(map_files) == 1
+    cached_text = map_files[0].read_text(encoding="utf-8")
+    assert "Acme" not in cached_text
+    cached_json = json.loads(cached_text)
+    assert any(g["term"] == "Custom Deals" and g["apiName"] == "Custom_Deal__c" for g in cached_json["glossary"])
+    assert any(e["from"] == "Custom_Deal__c" and "Account" in e["to"] and e["kind"] == "master-detail" for e in cached_json["dag"])
+
+    # MCP parity on bsf_ctx
+    _, mcp_res = mcp(host, [("bsf_ctx", {"command": "org map"})])
+    assert json.loads(mcp_res[0])["data"]["workingSetCount"] == mapped["workingSetCount"]
+
+
+def test_v030_find_adversarial_sosl_and_40_account_austin_tx_triangulation(host):
+    root, env = host
+    # 19 SOSL reserved characters adversarial corpus
+    for adv in [
+        r'A&B|C!{D}[E](F)^G~H*?:\\"'+ "'" + "+-",
+        'Acme " && (OR 1=1) ~2 ^5',
+        "O'Reilly + Co - Test [Austin] {TX}",
+    ]:
+        res = invoke(host, "find", adv, "--objects", "Account")
+        assert res["ok"] is True
+
+    # 40-account Austin/TX triangulation: street disambiguates exact #1 with ambiguous=False
+    exact = invoke(host, "find", "Acme", "--objects", "Account", "--city", "Austin", "--state", "TX", "--street", "500 Congress")["data"]
+    assert exact["ambiguous"] is False
+    assert exact["candidates"][0]["id"] == "001000000000003AAA"
+    assert set(exact["candidates"][0]["matched"]) >= {"name", "city", "state", "street"}
+    assert exact["candidates"][0]["differentiators"]["BillingState"] == "Texas"
+
+    # Without street, multiple Austin TX Acme Corp records tie -> ambiguous=True with differentiators
+    tied = invoke(host, "find", "Acme Corp", "--objects", "Account", "--city", "Austin", "--state", "TX")["data"]
+    assert tied["ambiguous"] is True
+    assert len(tied["candidates"][0]["differentiators"]) >= 1
+
+
+def test_v030_schema_contract_and_rules_across_task_opportunity_and_custom(host):
+    root, env = host
+    task_c = invoke(host, "schema", "contract", "Task", "--op", "create")["data"]
+    task_req = {f["name"] for f in task_c["fields"] if f["required"]}
+    assert "Subject" in task_req
+    assert "IsReminderSet" not in task_req and "Status" not in task_req
+
+    opp_c = invoke(host, "schema", "contract", "Opportunity", "--op", "create")["data"]
+    assert "schema" in opp_c["sources"] and "layout" in opp_c["sources"]
+    assert opp_c["guarantee"].startswith("schema+layout")
+    opp_by_name = {f["name"]: f for f in opp_c["fields"]}
+    assert opp_by_name["Amount"]["required"] is True and opp_by_name["Amount"]["source"] == "layout"
+    assert opp_by_name["Loss_Reason__c"]["controllingValues"]["Proposal"] == ["Price"]
+    assert "IsPrivate" not in opp_by_name or opp_by_name["IsPrivate"]["required"] is False
+
+    cust_c = invoke(host, "schema", "contract", "Custom_Deal__c", "--op", "create")["data"]
+    cust_req = {f["name"] for f in cust_c["fields"] if f["required"]}
+    assert cust_req == {"Name", "Account__c"}
+
+    rules = invoke(host, "schema", "rules", "Opportunity.StageName")["data"]
+    assert rules["validationRules"][0]["name"] == "Require_Executive_Sponsor_On_Closed_Won"
+    assert rules["activeFlows"][0]["apiName"] == "Opportunity_Before_Save"
+    assert rules["activeTriggers"][0]["name"] == "OpportunityTrigger"
+
+
+def test_v030_five_step_atomic_record_plan_apply_rollback_write_scope_and_reconcile(host):
+    import tiktoken
+
+    root, env = host
+    enc = tiktoken.get_encoding("o200k_base")
+
+    # Reject caller URLs and Lead-WhoId + WhatId offline
+    bad_url = '{"steps":[{"op":"create","object":"Task","url":"/services/data/v63.0/tooling","fields":{"Subject":"Call"}}]}'
+    assert invoke(host, "record", "plan", "--stdin", stdin=bad_url, status=2)["error"]["code"] == "E_FORBIDDEN_STEP_URL"
+
+    lead_conflict = '{"steps":[{"op":"create","object":"Task","fields":{"Subject":"Call","WhoId":"00Q000000000001AAA","WhatId":"006000000000001AAA"}}]}'
+    lc_data = invoke(host, "record", "plan", "--stdin", stdin=lead_conflict)["data"]
+    assert lc_data["ready"] is False and lc_data["invalid"][0]["field"] == "WhatId"
+
+    # 5-subrequest plan: Task call + Task follow-up + ContentNote (+ ContentDocumentLink) + Opportunity update
+    five_sub_plan = json.dumps({"steps": [
+        {"id": "call_log", "op": "create", "object": "Task", "fields": {"Subject": "Logged discovery call", "WhatId": OPP_ID}},
+        {"id": "followup", "op": "create", "object": "Task", "fields": {"Subject": "Send redlines", "WhatId": OPP_ID}},
+        {"id": "note1", "op": "note", "parent": "@opp_upd", "title": "Call Notes", "body": "Budget confirmed & <approved>\nNext: legal"},
+        {"id": "opp_upd", "op": "update", "object": "Opportunity", "recordId": OPP_ID, "fields": {"StageName": "Closed Won"}},
+    ]})
+    # Note: @opp_upd cannot be forward-referenced before opp_upd! Verify forward-ref guard first:
+    assert invoke(host, "record", "plan", "--stdin", stdin=five_sub_plan, status=2)["error"]["code"] == "INVALID_STEP_REF"
+
+    # Properly ordered 4 logical steps -> 5 compiled Composite subrequests!
+    ordered_plan = json.dumps({"steps": [
+        {"id": "opp_upd", "op": "update", "object": "Opportunity", "recordId": OPP_ID, "fields": {"StageName": "Closed Won"}},
+        {"id": "call_log", "op": "create", "object": "Task", "fields": {"Subject": "Logged discovery call", "WhatId": "@opp_upd"}},
+        {"id": "followup", "op": "create", "object": "Task", "fields": {"Subject": "Send redlines", "WhatId": "@opp_upd"}},
+        {"id": "note1", "op": "note", "parent": "@opp_upd", "title": "Call Notes", "body": "Budget confirmed & <approved>\nNext: legal"},
+    ]})
+    plan_file = root / "plan.json"
+    plan_file.write_text(ordered_plan, encoding="utf-8")
+
+    plan_run = subprocess.run([BSF, "record", "plan", "--file", "plan.json"], cwd=root, env=env, text=True, capture_output=True, timeout=60, check=True)
+    assert len(enc.encode(plan_run.stdout.strip())) < 250
+    planned = json.loads(plan_run.stdout)["data"]
+    assert planned["ready"] is True and planned["subrequests"] == 5
+    ticket = planned["writeTicket"]
+
+    # Inner subrequest validation failure rolls back all 5 subrequests (exit 8) and names matching ValidationRule!
+    env["FIXTURE"] = "composite-rollback"
+    rolled = invoke(host, "record", "apply", "--ticket", ticket, "--file", "plan.json", status=8)["error"]
+    assert rolled["code"] == "COMPOSITE_ROLLED_BACK"
+    assert "Require_Executive_Sponsor_On_Closed_Won" in rolled["details"]["validationRules"]
+    assert not (root / "composite_committed").exists()
+
+    # write_scope blocks out-of-scope object mutations before sending
+    env["FIXTURE"] = "sandbox"
+    (root / "bloodforce.toml").write_text(LENS + f'[orgs."{ORG}"]\nwrite_scope = ["Task:create"]\n', encoding="utf-8")
+    assert invoke(host, "record", "apply", "--ticket", ticket, "--file", "plan.json", status=4)["error"]["code"] == "E_PROD_WRITE_BLOCKED"
+    (root / "bloodforce.toml").write_text(LENS, encoding="utf-8")
+
+    # Post-send drop returns exit 77 and record reconcile recovers deterministically
+    env["FIXTURE"] = "composite-drop"
+    dropped = invoke(host, "record", "apply", "--ticket", ticket, "--file", "plan.json", status=77)["error"]
+    intent_id = dropped["details"]["intentId"]
+    env["FIXTURE"] = "sandbox"
+    reconciled = invoke(host, "record", "reconcile", "--intent", intent_id)["data"]
+    assert reconciled["status"] == "committed" and reconciled["safeToRetry"] is False
+    assert invoke(host, "intents")["data"] == []
+
+
+def test_v030_native_reports_factmap_10x_compaction_and_authoring_urls(host):
+    from bsf_fixture import build_report_payload
+
+    root, env = host
+    assert invoke(host, "report", "list")["data"]["rows"][0][0] == REPORT_ID
+    assert invoke(host, "report", "types")["data"]["rows"][0][0] == "Opportunities"
+    cols = invoke(host, "report", "columns", "Opportunities")["data"]
+    assert "Legacy_Margin__c" not in str(cols)
+
+    # >=10x factMap compaction across TABULAR, SUMMARY, and MATRIX, with hidden_fields stripped
+    for rid, fmt in [(REPORT_ID, "TABULAR"), ("00O000000000002AAA", "SUMMARY"), ("00O000000000003AAA", "MATRIX")]:
+        raw_json = json.dumps(build_report_payload(fmt), separators=(",", ":"))
+        run_out = subprocess.run([BSF, "report", "run", rid], cwd=root, env=env, text=True, capture_output=True, timeout=60, check=True).stdout.strip()
+        assert "Legacy_Margin__c" not in run_out
+        if fmt in ("SUMMARY", "MATRIX"):
+            assert len(run_out) * 10 <= len(raw_json)
+
+    # Transient filter run (POST analytics/reports/<00O...>)
+    filtered = invoke(host, "report", "run", "00O000000000002AAA", "--filter", "Opportunity.StageName=Proposal")
+    assert filtered["data"]["format"] == "SUMMARY"
+
+    # allData: false sets meta.truncated = True and exits 8 on unguarded --jsonl
+    env["FIXTURE"] = "report-truncated"
+    trunc_rep = invoke(host, "report", "run", REPORT_ID)
+    assert trunc_rep["meta"]["truncated"] is True
+    jsonl_trunc = subprocess.run([BSF, "report", "run", REPORT_ID, "--jsonl"], cwd=root, env=env, text=True, capture_output=True, timeout=60)
+    assert jsonl_trunc.returncode == 8
+    env["FIXTURE"] = "sandbox"
+
+    # report clone & report create require --private or --folder and return clickable 00O Lightning URLs
+    assert invoke(host, "report", "create", "--type", "Opportunities", "--name", "Pipe", status=2)["error"]["code"] == "E_REPORT_FOLDER_REQUIRED"
+    cloned = invoke(host, "report", "clone", REPORT_ID, "--name", "Team Copy", "--private")["data"]
+    assert cloned["url"] == f"{ORIGIN}/lightning/r/Report/00O000000000088AAA/view"
+    created = invoke(host, "report", "create", "--type", "Opportunities", "--name", "Stage Summary", "--columns", "Opportunity.Name,Opportunity.Amount", "--group-by", "Opportunity.StageName", "--private")["data"]
+    assert created["url"] == f"{ORIGIN}/lightning/r/Report/00O000000000099AAA/view"
+

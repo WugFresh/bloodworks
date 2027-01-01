@@ -31,6 +31,21 @@ Usage: bsf <command> [args] [--json]
   apex test [test]...
   apex logs
   apex log <id>
+  org map
+  schema contract <object>
+  schema rules <target>
+  find <query>
+  record plan
+  record apply
+  record reconcile
+  report list
+  report types
+  report columns <report_type>
+  report describe <report_id>
+  report plan
+  report run <report_id>
+  report clone <report_id>
+  report create
   code status <job_id>
   intents [action]
   init
@@ -43,13 +58,13 @@ fn usage() -> str {
     USAGE_TEXT
 }
 
-// Uncataloged < 1 ms fast-path: "bsf 0.2.1\n" on pipes/non-TTY; <= 550B 7-bit
+// Uncataloged < 1 ms fast-path: "bsf 0.3.0\n" on pipes/non-TTY; <= 550B 7-bit
 // ASCII Bloodforce crest on interactive TTY (honoring NO_COLOR / TERM=dumb).
 fn banner_text(plain: bool) -> str {
     let red = if plain { "" } else { "\x1b[1;31m" }
     let bold = if plain { "" } else { "\x1b[1m" }
     let reset = if plain { "" } else { "\x1b[0m" }
-    "${red}  /\\${reset}      ${bold}BLOODFORCE${reset}  bsf 0.2.1\n${red} /  \\${reset}     native org cli + mcp\n${red}< () >${reset}    blood 0.0.30 | bsf/1 wire\n${red} \\  /${reset}     compact. deterministic. guarded.\n${red}  \\/${reset}\n"
+    "${red}  /\\${reset}      ${bold}BLOODFORCE${reset}  bsf 0.3.0\n${red} /  \\${reset}     native org cli + mcp\n${red}< () >${reset}    blood 0.0.30 | bsf/1 wire\n${red} \\  /${reset}     compact. deterministic. guarded.\n${red}  \\/${reset}\n"
 }
 
 fn windows_ansi_capable() -> bool needs { std.sys.Env } {
@@ -63,7 +78,7 @@ fn windows_ansi_capable() -> bool needs { std.sys.Env } {
 
 fn blood_banner() -> str needs { std.sys.Env, std.sys.Stdio } {
     if !std.sys.Stdio.is_tty(1) {
-        return "bsf 0.2.1\n"
+        return "bsf 0.3.0\n"
     }
     let no_color = std.sys.Env.var("NO_COLOR").is_some()
         || (std.sys.Env.var("TERM") ?? "") == "dumb"
@@ -82,7 +97,7 @@ pub fn main() -> u8
     }
     if std.sys.Env.arg(1).is_none() && first_arg is .Some(only) {
         if only == "--version" {
-            std.sys.Stdio.write_out("bsf 0.2.1\n")?
+            std.sys.Stdio.write_out("bsf 0.3.0\n")?
             return 0
         }
         if only == "--help" || only == "-h" || only == "help" {
@@ -123,6 +138,15 @@ pub fn main() -> u8
             return status
         }
         let cache = Identities { persistent: true }
+        if call.spec.name == "q" && (call.switches.contains("--all") || call.options.contains("--out")) {
+            let outcome = dispatch_streaming_query(mut provider, mut cache, call, "")
+            provider.clear()
+            return match move outcome {
+                .Reply(rep) => rep.emit(call.format())?,
+                .PipeDone => 0,
+                .PipeFailed(code) => code,
+            }
+        }
         let result = dispatch(mut provider, mut cache, call, "")
         provider.clear()
         result.emit(call.format())?

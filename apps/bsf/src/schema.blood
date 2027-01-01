@@ -166,6 +166,8 @@ priv fn describe_slice(ctx: Context, call: wug_cli.Invocation, desc: sfdc_projec
 fn schema_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
+    if call.spec.name == "schema contract" { return schema_contract_command(ctx, call) }
+    if call.spec.name == "schema rules" { return schema_rules_command(ctx, call) }
     let required = match call.spec.name {
         "schema objects" => 0u64
         "schema fields" | "schema rels" => 1u64

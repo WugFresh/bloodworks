@@ -1,0 +1,410 @@
+namespace bsf
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct FindOutput {
+    query: str,
+    ambiguous: bool,
+    strategy: str,
+    searched_objects: Vec<str>,
+    candidates: Vec<sfdc_api.FindCandidate>,
+}
+
+priv struct FindFacets {
+    city: str = "",
+    state: str = "",
+    street: str = "",
+    parent: str = "",
+}
+
+priv fn FindFacets.has_any(f: FindFacets) -> bool {
+    !f.city.is_empty() || !f.state.is_empty() || !f.street.is_empty() || !f.parent.is_empty()
+}
+
+priv fn select_find_objects(ctx: Context, explicit_csv: str) -> Option<Vec<str>>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let out = Vec.new<str>()
+    let seen = Set.new<str>()
+    if !explicit_csv.is_empty() {
+        for part in explicit_csv.split(",") {
+            let trimmed = part.trim().clone()
+            if !schema_name(trimmed) { return .None }
+            if seen.insert(std.text.ascii_lower_str(trimmed)) {
+                out.push(trimmed)
+                if out.len() > 8 { return .None }
+            }
+        }
+        return if out.is_empty() { .None } else { .Some(out) }
+    }
+    for std_obj in ["Account", "Contact", "Opportunity", "Lead", "Case"] {
+        seen.insert(std.text.ascii_lower_str(std_obj))
+        out.push(std_obj.clone())
+    }
+    for lo in ctx.lens.objects {
+        if out.len() >= 8 { break }
+        if schema_name(lo.name) && seen.insert(std.text.ascii_lower_str(lo.name)) {
+            out.push(lo.name.clone())
+        }
+    }
+    for ws in cached_working_set_objects(ctx) {
+        if out.len() >= 8 { break }
+        if ws.ends_with("__c") && schema_name(ws) && seen.insert(std.text.ascii_lower_str(ws)) {
+            out.push(ws.clone())
+        }
+    }
+    .Some(out)
+}
+
+priv fn build_triangulation_fields(
+    desc: sfdc_project.Describe,
+    obj_lens: sfdc_project.ObjectLens,
+    include_hidden: bool,
+) -> (str, Vec<str>) {
+    let field_map = Map.new<str, str>()
+    let ref_rels = Set.new<str>()
+    let name_col = "Id"
+    for f in desc.fields {
+        field_map.insert(std.text.ascii_lower_str(f.name), f.name.clone())
+        if f.kind == "reference" {
+            if f.relationship_name is .Some(rel) {
+                ref_rels.insert(std.text.ascii_lower_str(rel))
+            }
+        }
+    }
+    for cand_name in ["Name", "Subject", "CaseNumber", "Title"] {
+        if field_map.lookup(std.text.ascii_lower_str(cand_name)) is .Some(actual) {
+            if include_hidden || !obj_lens.hidden(actual) {
+                name_col = actual
+                break
+            }
+        }
+    }
+    let chosen = Vec.new<str>()
+    let seen = Set.new<str>()
+    chosen.push("Id")
+    seen.insert("id")
+    if seen.insert(std.text.ascii_lower_str(name_col)) {
+        chosen.push(name_col.clone())
+    }
+    let desired = Vec.new<str>()
+    for tf in obj_lens.triangulate_fields { desired.push(tf.clone()) }
+    for df in obj_lens.default_fields { desired.push(df.clone()) }
+    for std_f in [
+        "BillingCity", "BillingState", "BillingStreet", "ShippingCity", "ShippingState",
+        "MailingCity", "MailingState", "City", "State", "Street", "Company",
+        "Phone", "Email", "Title", "StageName", "Amount", "Status", "Account.Name",
+    ] {
+        desired.push(std_f.clone())
+    }
+    for raw_col in desired {
+        if chosen.len() >= 10 { break }
+        if !include_hidden && obj_lens.hidden(raw_col) { continue }
+        let low = std.text.ascii_lower_str(raw_col)
+        if seen.contains(low) { continue }
+        if raw_col.contains(".") {
+            let parts = raw_col.split(".")
+            if parts.len() == 2 && std.text.eq_ignore_ascii_case(parts[1], "Name")
+                && ref_rels.contains(std.text.ascii_lower_str(parts[0])) {
+                seen.insert(low)
+                chosen.push("${parts[0]}.Name")
+            }
+            continue
+        }
+        if field_map.lookup(low) is .Some(actual) {
+            seen.insert(low)
+            chosen.push(actual)
+        }
+    }
+    (name_col, chosen)
+}
+
+priv fn extract_str_field(rec: std.json.Value, key: str) -> str {
+    if key.contains(".") {
+        let parts = key.split(".")
+        if parts.len() == 2 {
+            if rec.get_view(parts[0]) is .Some(parent_v) {
+                if parent_v.get_view(parts[1]) is .Some(leaf_v) {
+                    if leaf_v is .Str(s) { return s.clone() }
+                }
+            }
+        }
+        return ""
+    }
+    if rec.get_view(key) is .Some(v) {
+        if v is .Str(s) { return s.clone() }
+        if !(v is .Null) && !(v is .Object { .. }) && !(v is .List { .. }) {
+            return v.encode()
+        }
+    }
+    ""
+}
+
+priv fn evaluate_candidate(
+    sobj: str,
+    name_col: str,
+    cols: [str],
+    rec: std.json.Value,
+    query: str,
+    facets: FindFacets,
+) -> Option<(sfdc_api.FindCandidate, bool)> {
+    let id = extract_str_field(rec, "Id")
+    if id.is_empty() { return .None }
+    let rec_name = extract_str_field(rec, name_col)
+    let diffs = Map.new<str, str>()
+
+    let city_val = ""
+    let state_val = ""
+    let street_val = ""
+    let site_val = ""
+    let parent_val = ""
+    let domain_val = ""
+    for col in cols {
+        if col == "Id" || col == name_col { continue }
+        let v = extract_str_field(rec, col)
+        if v.is_empty() { continue }
+        diffs.insert(col.clone(), v.clone())
+        let low_c = std.text.ascii_lower_str(col)
+        if city_val.is_empty() && low_c.ends_with("city") { city_val = v.clone() }
+        if state_val.is_empty() && low_c.ends_with("state") { state_val = v.clone() }
+        if street_val.is_empty() && low_c.ends_with("street") { street_val = v.clone() }
+        if site_val.is_empty() && low_c == "site" { site_val = v.clone() }
+        if domain_val.is_empty() && (low_c == "website" || low_c == "email") { domain_val = v.clone() }
+        if parent_val.is_empty() && (low_c == "account.name" || low_c == "company") { parent_val = v }
+    }
+
+    let tri = bsf_engine.triangulate_candidates(bsf_engine.TriangulateQuery {
+        name: query.clone(),
+        street: facets.street.clone(),
+        city: facets.city.clone(),
+        state: facets.state.clone(),
+        parent_name: facets.parent.clone(),
+        candidates: [bsf_engine.TriangulateCandidate {
+            id: id.clone(),
+            name: if rec_name.is_empty() { id.clone() } else { rec_name.clone() },
+            street: street_val.clone(),
+            city: city_val.clone(),
+            state: state_val.clone(),
+            site: site_val,
+            parent_name: parent_val.clone(),
+            domain: domain_val,
+        }],
+    })
+
+    let matched = Vec.new<str>()
+    let score = if !tri.candidates.is_empty() {
+        for mf in tri.candidates[0].matched_facets {
+            let tag = match mf {
+                "Name" => "name",
+                "BillingState" => "state",
+                "BillingCity" => "city",
+                "BillingStreet" => "street",
+                "Parent.Name" => "parent",
+                _ => mf,
+            }
+            matched.push(tag.clone())
+        }
+        tri.candidates[0].score
+    } else {
+        sfdc_api.score_candidate_name(query, if rec_name.is_empty() { id.clone() } else { rec_name.clone() })
+    }
+
+    let all_facets_hit = (!facets.city.is_empty() == matched.contains("city") || facets.city.is_empty())
+        && (!facets.state.is_empty() == matched.contains("state") || facets.state.is_empty())
+        && (!facets.street.is_empty() == matched.contains("street") || facets.street.is_empty())
+        && (!facets.parent.is_empty() == matched.contains("parent") || facets.parent.is_empty())
+
+    .Some((
+        sfdc_api.FindCandidate {
+            sobject: sobj.clone(),
+            id,
+            name: if rec_name.is_empty() { "(unnamed)" } else { rec_name },
+            score,
+            matched,
+            differentiators: diffs,
+        },
+        all_facets_hit,
+    ))
+}
+
+priv fn build_filtered_soql(
+    sobj: str,
+    name_col: str,
+    cols: [str],
+    raw_query: str,
+    facets: FindFacets,
+) -> Option<str> {
+    let like_q = sfdc_api.escape_soql_like(raw_query)
+    if like_q.is_empty() { return .None }
+    let clauses = Vec.new<str>()
+    clauses.push("$name_col LIKE '%$like_q%'")
+    if !facets.city.is_empty() {
+        for col in cols {
+            if std.text.ascii_lower_str(col).ends_with("city") {
+                let esc = sfdc_api.escape_soql_like(facets.city)
+                if !esc.is_empty() { clauses.push("$col = '$esc'") }
+                break
+            }
+        }
+    }
+    if !facets.state.is_empty() {
+        for col in cols {
+            if std.text.ascii_lower_str(col).ends_with("state") {
+                let vars = sfdc_api.state_variants(facets.state)
+                if !vars.is_empty() {
+                    let quoted = Vec.new<str>()
+                    for v in vars {
+                        let esc = sfdc_api.escape_soql_like(v)
+                        if !esc.is_empty() { quoted.push("'$esc'") }
+                    }
+                    if !quoted.is_empty() {
+                        clauses.push("$col IN (${std.text.join(quoted, ",")})")
+                    }
+                }
+                break
+            }
+        }
+    }
+    if !facets.street.is_empty() {
+        for col in cols {
+            if std.text.ascii_lower_str(col).ends_with("street") {
+                let esc = sfdc_api.escape_soql_like(facets.street)
+                if !esc.is_empty() { clauses.push("$col LIKE '%$esc%'") }
+                break
+            }
+        }
+    }
+    if !facets.parent.is_empty() {
+        for col in cols {
+            let low = std.text.ascii_lower_str(col)
+            if low == "account.name" || low == "company" {
+                let esc = sfdc_api.escape_soql_like(facets.parent)
+                if !esc.is_empty() { clauses.push("$col LIKE '%$esc%'") }
+                break
+            }
+        }
+    }
+    .Some("SELECT ${std.text.join(cols.to_vec(), ",")} FROM $sobj WHERE ${std.text.join(clauses, " AND ")} LIMIT 10")
+}
+
+fn find_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if call.operands.len() != 1 { return problem(ctx, 2, "USAGE") }
+    let raw_query = call.operands[0].trim().clone()
+    if raw_query.is_empty() { return problem(ctx, 2, "E_SEARCH_TOO_SHORT") }
+    let limit = if call.options.lookup("--limit") is .Some(lim_txt) {
+        let parsed = slice_number(lim_txt) ?? 0
+        if parsed == 0 { return problem(ctx, 2, "INVALID_LIMIT") }
+        std.num.min(parsed, 25u64)
+    } else {
+        5u64
+    }
+    let facets = FindFacets {
+        city: call.options.lookup("--city") ?? "",
+        state: call.options.lookup("--state") ?? "",
+        street: call.options.lookup("--street") ?? "",
+        parent: call.options.lookup("--parent") ?? "",
+    }
+    let refresh = call.switches.contains("--refresh")
+    let include_hidden = call.switches.contains("--include-hidden")
+    let .Some(target_objects) = select_find_objects(ctx, call.options.lookup("--objects") ?? "") else {
+        return problem(ctx, 2, "INVALID_FIND_OBJECTS")
+    }
+
+    let search_specs = Vec.new<sfdc_api.SearchObjectSpec>()
+    let meta_by_obj = Map.new<str, (str, Vec<str>)>()
+    for sobj in target_objects {
+        match fetch_or_cached_describe(ctx, sobj, refresh) {
+            .Ok(desc) => {
+                if desc.fields.is_empty() { continue }
+                let obj_lens = ctx.lens.object_for(desc.name)
+                let (name_col, cols) = build_triangulation_fields(desc, obj_lens, include_hidden)
+                search_specs.push(sfdc_api.SearchObjectSpec { name: desc.name.clone(), fields: cols.clone(), limit: 15 })
+                meta_by_obj.insert(std.text.ascii_lower_str(desc.name), (name_col, cols))
+            },
+            .Err(err_rep) => {
+                if call.options.contains("--objects") { return err_rep }
+            },
+        }
+    }
+    if search_specs.is_empty() { return problem(ctx, 2, "INVALID_FIND_OBJECTS") }
+
+    let (sosl_rep, sosl_rows) = sfdc_api.parameterized_search(raw_query, search_specs)
+    let strategy = "sosl"
+    let by_id = Map.new<str, sfdc_api.FindCandidate>()
+    let any_facet_hit = false
+
+    if sosl_rep.exit == 0 {
+        for (sobj, rec) in sosl_rows {
+            let .Some((name_col, cols)) = meta_by_obj.lookup(std.text.ascii_lower_str(sobj)) else { continue }
+            if evaluate_candidate(sobj, name_col, cols, rec, raw_query, facets) is .Some((cand, hit_all)) {
+                if hit_all { any_facet_hit = true }
+                by_id.insert(cand.id.clone(), move cand)
+            }
+        }
+    } else if sosl_rep.code == "E_SEARCH_TOO_SHORT" {
+        return problem(ctx, 2, "E_SEARCH_TOO_SHORT")
+    }
+
+    // Bounded filtered-SOQL fallback when SOSL top-N missed supplied location/parent facets
+    // or when SOSL rejected an unusual operator-heavy query.
+    if (facets.has_any() && !any_facet_hit) || sosl_rep.exit != 0 {
+        let primary = search_specs[0]
+        if meta_by_obj.lookup(std.text.ascii_lower_str(primary.name)) is .Some((name_col, cols)) {
+            if build_filtered_soql(primary.name, name_col, cols, raw_query, facets) is .Some(fb_soql) {
+                let fb_step = sfdc_api.query_page_step(fb_soql, "", false, 0)
+                if fb_step.response.exit == 0 {
+                    strategy = "filtered"
+                    if (try std.json.decode<Vec<std.json.Value>>(fb_step.response.body)) is .Ok(fb_rows) {
+                        for rec in fb_rows {
+                            if evaluate_candidate(primary.name, name_col, cols, rec, raw_query, facets) is .Some((cand, _hit)) {
+                                by_id.insert(cand.id.clone(), move cand)
+                            }
+                        }
+                    }
+                } else if sosl_rep.exit != 0 {
+                    return failed(ctx, sosl_rep)
+                }
+            }
+        } else if sosl_rep.exit != 0 {
+            return failed(ctx, sosl_rep)
+        }
+    }
+
+    let ranked = Vec.new<sfdc_api.FindCandidate>()
+    for (_id, cand) in by_id.entries() { ranked.push(cand.clone()) }
+    for i in 0..ranked.len() {
+        for j in i + 1 .. ranked.len() {
+            let swap = if ranked[j].score > ranked[i].score {
+                true
+            } else if ranked[j].score == ranked[i].score {
+                ranked[j].id < ranked[i].id
+            } else {
+                false
+            }
+            if swap {
+                let tmp = ranked[i].clone()
+                ranked[i] = ranked[j].clone()
+                ranked[j] = move tmp
+            }
+        }
+    }
+    let ambiguous = ranked.len() > 1 && (ranked[0].score - ranked[1].score < 45)
+    let sliced = ranked.slice(0, std.num.min(ranked.len(), limit))
+    let searched = Vec.new<str>()
+    for sp in search_specs { searched.push(sp.name.clone()) }
+    let out = FindOutput {
+        query: raw_query,
+        ambiguous,
+        strategy,
+        searched_objects: searched,
+        candidates: sliced.clone(),
+    }
+    let val = std.json.Value.parse(std.json.encode(out)) ?? .Null
+    ok(ctx, move val, .{
+        rows: sliced.len(),
+        total: .Some(ranked.len()),
+        truncated: ranked.len() > sliced.len(),
+    })
+}

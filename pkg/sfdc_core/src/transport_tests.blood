@@ -63,7 +63,7 @@ test "curl config attaches typed QueryBatchSize and call options before Authoriz
     config.zeroize()
     assert text.contains("\\\"\\nurl = ")
     assert !text.contains("\nurl = ")
-    assert text.contains("Sforce-Call-Options: client=bloodforce/0.2.1")
+    assert text.contains("Sforce-Call-Options: client=bloodforce/0.3.0")
     assert text.contains("Sforce-Query-Options: batchSize=500")
     assert text.contains("If-Modified-Since: Wed, 21 Oct 2015 07:28:00 GMT")
     assert text.trim().ends_with("Authorization: Bearer synthetic\"")
