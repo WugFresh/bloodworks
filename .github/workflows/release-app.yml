@@ -67,10 +67,8 @@ jobs:
           builds = []
           for app in apps:
               for target in app["targets"]:
-                  runner = RUNNERS[target]
-                  native = "ubuntu-24.04-arm" if target == "linux-arm64" else runner
                   builds.append(dict(app=app["name"], version=app["version"], target=target,
-                                     runner=runner, native=native))
+                                     runner=RUNNERS[target]))
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print("builds=" + json.dumps(builds), file=output)
               print("apps=" + json.dumps(apps), file=output)
@@ -90,14 +88,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Linux linker and ARM64 cross toolchain
+      - name: Install native Linux toolchain
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y clang lld
-          if [[ $TARGET == linux-arm64 ]]; then
-            sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
-          fi
       - if: runner.os != 'Windows'
         run: bash ops/toolchain/install-blood.sh
       - if: runner.os != 'Windows'
@@ -139,8 +134,8 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.builds) }}
-    # QEMU verifies functionality only. Measure the exact archive on native CPU.
-    runs-on: ${{ matrix.native }}
+    # Measure the exact archive on the same native architecture used to build it.
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

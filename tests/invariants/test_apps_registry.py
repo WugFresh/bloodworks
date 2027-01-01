@@ -11,7 +11,7 @@ RUNNERS = {
     "windows-x64": "windows-2025",
     "linux-x64": "ubuntu-24.04",
     "linux-x64-baseline": "ubuntu-24.04",
-    "linux-arm64": "ubuntu-24.04",
+    "linux-arm64": "ubuntu-24.04-arm",
     "macos-arm64": "macos-15",
 }
 
@@ -102,6 +102,17 @@ def release_plan(root: Path, requested: str, changed: list[str]) -> list[dict]:
 
 def test_apps_registry():
     registry(REPO_ROOT)
+
+
+def test_bsf_native_release_matrix():
+    [app] = release_plan(REPO_ROOT, "bsf", [])
+    assert {target: RUNNERS[target] for target in app["targets"]} == {
+        "windows-x64": "windows-2025",
+        "linux-x64": "ubuntu-24.04",
+        "linux-x64-baseline": "ubuntu-24.04",
+        "linux-arm64": "ubuntu-24.04-arm",
+        "macos-arm64": "macos-15",
+    }
 
 
 def test_apache_license_and_notice():
