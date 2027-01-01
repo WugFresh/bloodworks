@@ -8,7 +8,7 @@ max_rows = 200
 max_output_bytes = 65536
 
 [context]
-domain_notes = "Account.External_ID__c is the ERP master key."
+domain_notes = "Standard CRM objects; add org-specific field notes here."
 
 # Replace this fictional 18-character ID. Only the server confirms an org's
 # tier. No alias, local override or explicit config can lift a read-only veto.
@@ -18,13 +18,22 @@ tier = "production"
 read_only = true
 allow_anonymous_apex = false
 
+[objects.Account]
+default_fields = ["Id", "Name", "Type", "Industry", "BillingCountry"]
+
 [objects.Opportunity]
-domain_notes = "ACV__c is annual recurring value."
-default_fields = ["Id", "Name", "Account.Name", "StageName", "ACV__c", "CloseDate"]
+domain_notes = "Amount and StageName drive pipeline reporting."
+# Universal standard fields work on every fresh org unmodified.
+default_fields = ["Id", "Name", "StageName", "Amount", "CloseDate"]
+# Example with custom fields (uncomment and adapt to your org schema):
+# default_fields = ["Id", "Name", "Account.Name", "StageName", "Amount", "ACV__c", "CloseDate"]
+
 # Case-insensitive, whole-name patterns. * matches zero or more characters.
 hidden_fields = ["Legacy_Id__c", "Deprecated_*", "*_Obsolete__c", "Old_*_Code__c"]
 
 # Predicates only. No WHERE, subqueries, comments or trailing query clauses.
 [objects.Opportunity.presets]
-open_enterprise = "IsClosed = false AND ACV__c >= 100000"
+open_enterprise = "IsClosed = false AND Amount >= 100000"
 closing_this_quarter = "IsClosed = false AND CloseDate = THIS_FISCAL_QUARTER"
+# Custom-field preset example:
+# open_arr = "IsClosed = false AND ACV__c >= 100000"
