@@ -47,7 +47,7 @@ try {
     }
     $env:BSF_HOME = Join-Path $stage.FullName 'home'
     $exe = Join-Path $stage.FullName "$App.exe"
-    & blood build --release --lto=thin "$App.main" -o $exe
+    & blood build --release --opt s --lto=thin "$App.main" -o $exe
     if ($LASTEXITCODE -ne 0) { throw 'Blood build failed' }
     Assert-NativeExe $exe
 

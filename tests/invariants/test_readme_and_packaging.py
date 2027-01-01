@@ -144,10 +144,8 @@ def test_build_scripts_and_provenance_workflow():
         assert (REPO_ROOT / rel).is_file(), f"Missing {rel}"
 
     unix_release = (REPO_ROOT / "ops/release/build-unix.sh").read_text(encoding="utf-8")
-    assert "x86-64-v3" not in unix_release, (
-        "default linux-x64 release target must use portable x86-64 baseline"
-    )
-    assert "export BLOOD_CPU=x86-64" in unix_release
+    assert '"Linux x86_64:linux-x64") export BLOOD_CPU=x86-64-v3 ;;' in unix_release
+    assert '"Linux x86_64:linux-x64-baseline") export BLOOD_CPU=x86-64 ;;' in unix_release
 
     workflow = (REPO_ROOT / ".github/workflows/release-app.yml").read_text(
         encoding="utf-8"
