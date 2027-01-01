@@ -54,3 +54,201 @@ pub fn composite(action: CompositeAction, records: [str], allow_partial: bool = 
     if reply.exit == 7 { reply.code = "INVALID_COMPOSITE_RESPONSE" }
     reply
 }
+
+pub struct CompositeSubrequest {
+    pub method: str,
+    pub sobject: str,
+    pub record_id: str = "",
+    pub reference_id: str,
+    pub body_json: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CompositeStepOutcome {
+    pub reference_id: str,
+    pub http_status: u16,
+    pub success: bool,
+    @std.Json(omit_empty)
+    pub id: str = "",
+    @std.Json(omit_empty)
+    pub sf_code: str = "",
+    @std.Json(omit_empty)
+    pub message: str = "",
+    @std.Json(omit_empty)
+    pub fields: Vec<str> = [],
+}
+
+/// Escape plain text into valid ContentNote XHTML (`<p>...</p>`) and Base64-encode it.
+pub fn encode_content_note_body(raw_text: str) -> str {
+    let xhtml = std.bytes.Bytes.new()
+    xhtml.push_str("<p>")
+    for i in 0..raw_text.len() {
+        let b = raw_text.byte(i)
+        if b == '\r' { continue }
+        if b == '\n' {
+            xhtml.push_str("<br/>")
+        } else if b == '&' {
+            xhtml.push_str("&amp;")
+        } else if b == '<' {
+            xhtml.push_str("&lt;")
+        } else if b == '>' {
+            xhtml.push_str("&gt;")
+        } else if b == '"' {
+            xhtml.push_str("&quot;")
+        } else if b == '\'' {
+            xhtml.push_str("&#39;")
+        } else if b >= 32 || b == '\t' {
+            xhtml.push_byte(b)
+        }
+    }
+    xhtml.push_str("</p>")
+    std.enc.base64_str(xhtml.view_of(), .Standard)
+}
+
+priv fn valid_ref_id(ref_id: str) -> bool {
+    if ref_id.is_empty() || ref_id.len() > 40 || !std.text.is_ascii_alpha(ref_id.byte(0)) {
+        return false
+    }
+    for i in 1..ref_id.len() {
+        let b = ref_id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn clean_api_ver(ver: str) -> Option<str> {
+    let raw = ver.strip_prefix("v") ?? ver.clone()
+    if raw.len() < 3 || raw.len() > 6 || raw.byte(raw.len() - 2) != '.' { return .None }
+    for i in 0..raw.len() {
+        if i != raw.len() - 2 && !std.text.is_ascii_digit(raw.byte(i)) { return .None }
+    }
+    .Some("v$raw")
+}
+
+/// Execute an atomic (`allOrNone: true`) `POST composite` transaction (`1..=25` subrequests),
+/// constructing every subrequest URL internally and inspecting every `httpStatusCode`.
+pub fn composite_transaction(
+    api_version: str,
+    subs: [CompositeSubrequest],
+    write_ops: [sfdc_core.ScopeOp],
+) -> (sfdc_core.Response, Vec<CompositeStepOutcome>)
+    needs { sfdc_core.Transport }
+{
+    if subs.is_empty() || subs.len() > 25 {
+        return (rest_invalid("E_COMPOSITE_LIMIT"), [])
+    }
+    let .Some(v_tag) = clean_api_ver(api_version) else {
+        return (rest_invalid("INVALID_API_VERSION"), [])
+    }
+    let sub_list = std.buf.new<std.json.Value>()
+    let seen_refs = Set.new<str>()
+    for sub in subs {
+        if (sub.method != "POST" && sub.method != "PATCH") || !rest_name(sub.sobject) || !valid_ref_id(sub.reference_id) {
+            return (rest_invalid("INVALID_COMPOSITE_STEP"), [])
+        }
+        if !seen_refs.insert(sub.reference_id.clone()) {
+            return (rest_invalid("DUPLICATE_STEP_ID"), [])
+        }
+        let url = if sub.method == "PATCH" {
+            if !rest_id(sub.record_id) { return (rest_invalid("INVALID_RECORD"), []) }
+            "/services/data/$v_tag/sobjects/${sub.sobject}/${sub.record_id}"
+        } else {
+            if !sub.record_id.is_empty() { return (rest_invalid("INVALID_COMPOSITE_STEP"), []) }
+            "/services/data/$v_tag/sobjects/${sub.sobject}"
+        }
+        let .Ok(parsed_body) = try std.json.Value.parse(sub.body_json) else {
+            return (rest_invalid("INVALID_FIELDS"), [])
+        }
+        if !(parsed_body is .Object { .. }) {
+            return (rest_invalid("INVALID_FIELDS"), [])
+        }
+        let item = std.json.object()
+        item.push("method", .Str(sub.method.clone()))
+        item.push("url", .Str(url))
+        item.push("referenceId", .Str(sub.reference_id.clone()))
+        item.push("body", parsed_body)
+        sub_list.push(item.finish())
+    }
+    let root_req = std.json.object()
+    root_req.push("allOrNone", .Bool(true))
+    root_req.push("collateSubrequests", .Bool(false))
+    root_req.push("compositeRequest", .List(sub_list))
+
+    let reply = rest_send(.{
+        method: .Post,
+        path: "composite",
+        body: root_req.finish().encode(),
+        write_ops: write_ops.to_vec(),
+    })
+    if reply.exit != 0 { return (reply, []) }
+
+    let .Ok(parsed) = try std.json.Value.parse(reply.body) else {
+        return (sfdc_core.Response { status: reply.status, exit: 77, code: "OUTCOME_UNKNOWN", intent_id: reply.intent_id }, [])
+    }
+    let .Some(cr_val) = parsed.get_view("compositeResponse") else {
+        return (sfdc_core.Response { status: reply.status, exit: 77, code: "OUTCOME_UNKNOWN", intent_id: reply.intent_id }, [])
+    }
+    let .List { items } = cr_val else {
+        return (sfdc_core.Response { status: reply.status, exit: 77, code: "OUTCOME_UNKNOWN", intent_id: reply.intent_id }, [])
+    }
+    if items.len() != subs.len() {
+        return (sfdc_core.Response { status: reply.status, exit: 77, code: "OUTCOME_UNKNOWN", intent_id: reply.intent_id }, [])
+    }
+
+    let outcomes = Vec.new<CompositeStepOutcome>()
+    let any_failed = false
+    for i in 0..items.len() {
+        let entry = items.get(i)
+        let ref_id = if entry.get_view("referenceId") is .Some(rv) {
+            if rv is .Str(s) { s.clone() } else { subs[i].reference_id.clone() }
+        } else {
+            subs[i].reference_id.clone()
+        }
+        let status_opt: Option<u64> = if entry.get_view("httpStatusCode") is .Some(sv) {
+            try std.num.parse_u64(sv.encode())
+        } else {
+            .None
+        }
+        let .Some(st_u64) = status_opt else {
+            return (sfdc_core.Response { status: reply.status, exit: 77, code: "OUTCOME_UNKNOWN", intent_id: reply.intent_id }, [])
+        }
+        let st = st_u64.to_u16()
+        let ok_step = st >= 200 && st < 300
+        if !ok_step { any_failed = true }
+
+        let created_id = ""
+        let sf_code = ""
+        let msg = ""
+        let fields = Vec.new<str>()
+        if entry.get_view("body") is .Some(b_val) {
+            if ok_step {
+                if b_val.get_view("id") is .Some(id_v) {
+                    if id_v is .Str(id_s) && rest_id(id_s) { created_id = id_s.clone() }
+                }
+            } else {
+                let info = sfdc_core.parse_sf_error(b_val.encode())
+                sf_code = info.sf_code
+                msg = tooling_short(info.message, 256)
+                fields = info.fields
+            }
+        }
+        if ok_step && created_id.is_empty() && !subs[i].record_id.is_empty() {
+            created_id = subs[i].record_id.clone()
+        }
+        outcomes.push(CompositeStepOutcome {
+            reference_id: ref_id,
+            http_status: st,
+            success: ok_step,
+            id: created_id,
+            sf_code,
+            message: msg,
+            fields,
+        })
+    }
+    if any_failed {
+        reply.exit = 8
+        reply.code = "COMPOSITE_ROLLED_BACK"
+    }
+    (reply, outcomes)
+}

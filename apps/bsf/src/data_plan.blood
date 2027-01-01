@@ -1,0 +1,518 @@
+namespace bsf
+
+const WRITE_TICKET_TTL_SECONDS: i64 = 900
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct MissingPlanField {
+    step: str,
+    field: str,
+    source: str,
+    guarantee: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct InvalidPlanField {
+    step: str,
+    field: str,
+    reason: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct RecordPlanOutput {
+    ready: bool,
+    steps: u64,
+    subrequests: u64,
+    missing: Vec<MissingPlanField>,
+    invalid: Vec<InvalidPlanField>,
+    before_values: Map<str, Map<str, std.json.Value>>,
+    @std.Json(omit_empty)
+    write_ticket: Option<str> = .None,
+}
+
+struct ParsedPlanStep {
+    id: str,
+    op: str,
+    object: str,
+    record_id: str = "",
+    record_type: str = "",
+    quick_action: str = "",
+    parent: str = "",
+    title: str = "",
+    body: str = "",
+    fields: Map<str, std.json.Value> = Map.new(),
+    field_order: Vec<str> = [],
+}
+
+priv fn valid_step_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 32 || !std.text.is_ascii_alpha(id.byte(0)) { return false }
+    for i in 1..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+fn extract_ref_target(val: str) -> Option<str> {
+    if !val.starts_with("@") { return .None }
+    if val.starts_with("@{") && val.ends_with(".id}") && val.len() > 6 {
+        return .Some(val[2..val.len() - 4].clone())
+    }
+    .Some(val[1..val.len()].clone())
+}
+
+fn parse_plan_steps(raw_text: str) -> Result<(Vec<ParsedPlanStep>, str), (str, str)> {
+    let .Ok(root) = try std.json.Value.parse(raw_text) else {
+        return .Err(("INVALID_PLAN_JSON", "Plan input must be valid JSON."))
+    }
+    let items_v: std.json.Value = if root is .List { .. } {
+        root
+    } else if root.get_view("steps") is .Some(sv) {
+        sv.to_owned()
+    } else {
+        return .Err(("INVALID_PLAN_JSON", "Expected {\"steps\": [...]} or a JSON array of steps."))
+    }
+    let .List { items } = items_v else {
+        return .Err(("INVALID_PLAN_JSON", "Expected steps array."))
+    }
+    if items.len() == 0 || items.len() > 25 {
+        return .Err(("E_COMPOSITE_LIMIT", "Record plans must contain 1..25 steps."))
+    }
+    let steps = Vec.new<ParsedPlanStep>()
+    let seen_ids = Map.new<str, (str, str, str)>()
+    let subrequests = 0u64
+    let canon = std.bytes.Bytes.new()
+
+    for idx in 0..items.len() {
+        let obj = items.get(idx)
+        let .Object { keys, values: _ } = obj else {
+            return .Err(("INVALID_PLAN_STEP", "Each plan step must be a JSON object."))
+        }
+        let dup = Set.new<str>()
+        for k_i in 0..keys.len() {
+            let k = keys.get(k_i).clone()
+            if !dup.insert(k.clone()) {
+                return .Err(("INVALID_PLAN_STEP", "Duplicate key in plan step."))
+            }
+            if k == "url" || k == "path" || k == "method" || k == "httpHeaders" {
+                return .Err(("E_FORBIDDEN_STEP_URL", "Caller-supplied URLs or HTTP verbs are forbidden in record plans."))
+            }
+        }
+        let step_id = if obj.get_view("id") is .Some(iv) {
+            if iv is .Str(s) { s.clone() } else { "" }
+        } else {
+            "step${idx + 1}"
+        }
+        if !valid_step_id(step_id) || seen_ids.contains(step_id) {
+            return .Err(("INVALID_STEP_ID", "Step id '$step_id' must be unique and match [A-Za-z][A-Za-z0-9_]{0,31}."))
+        }
+        let op_raw = if obj.get_view("op") is .Some(ov) {
+            if ov is .Str(s) { s.clone() } else { "" }
+        } else { "" }
+        let op = std.text.ascii_lower_str(op_raw)
+        if op != "create" && op != "update" && op != "note" {
+            return .Err(("INVALID_STEP_OP", "Step '$step_id' op must be create, update, or note."))
+        }
+
+        if op == "note" {
+            subrequests += 2
+            if subrequests > 25 {
+                return .Err(("E_COMPOSITE_LIMIT", "Compiled composite subrequests exceed Salesforce's 25-subrequest limit (each note uses 2 subrequests)."))
+            }
+            let parent = if obj.get_view("parent") is .Some(pv) {
+                if pv is .Str(s) { s.clone() } else { "" }
+            } else { "" }
+            let title = if obj.get_view("title") is .Some(tv) {
+                if tv is .Str(s) { s.trim().clone() } else { "" }
+            } else { "" }
+            let body = if obj.get_view("body") is .Some(bv) {
+                if bv is .Str(s) { s.clone() } else { "" }
+            } else { "" }
+            if parent.is_empty() || title.is_empty() {
+                return .Err(("INVALID_NOTE_STEP", "Note step '$step_id' requires non-empty parent and title."))
+            }
+            if extract_ref_target(parent) is .Some(ref_name) {
+                if !seen_ids.contains(ref_name) {
+                    return .Err(("INVALID_STEP_REF", "Step '$step_id' references unknown or forward step '@$ref_name'."))
+                }
+            } else if !data_id(parent) {
+                return .Err(("INVALID_RECORD", "Step '$step_id' parent must be a 15/18-char ID or @<stepId>."))
+            }
+            canon.push_str("note|$step_id|$parent|$title|${body.len()}:")
+            canon.push_str(body)
+            canon.push_byte('\n')
+            seen_ids.insert(step_id.clone(), ("note", "ContentNote", ""))
+            steps.push(ParsedPlanStep { id: step_id, op, object: "ContentNote", parent, title, body })
+            continue
+        }
+
+        subrequests += 1
+        if subrequests > 25 {
+            return .Err(("E_COMPOSITE_LIMIT", "Compiled composite subrequests exceed Salesforce's 25-subrequest limit."))
+        }
+        let sobject = if obj.get_view("object") is .Some(sv) {
+            if sv is .Str(s) { s.clone() } else { "" }
+        } else { "" }
+        if !schema_name(sobject) {
+            return .Err(("INVALID_OBJECT", "Step '$step_id' requires a valid SObject API name."))
+        }
+        let rec_id = if obj.get_view("recordId") is .Some(rv) {
+            if rv is .Str(s) { s.clone() } else { "" }
+        } else { "" }
+        if op == "update" && !data_id(rec_id) {
+            return .Err(("INVALID_RECORD", "Update step '$step_id' requires a valid 15/18-char recordId."))
+        }
+        if op == "create" && !rec_id.is_empty() {
+            return .Err(("INVALID_PLAN_STEP", "Create step '$step_id' cannot specify recordId."))
+        }
+        let rt = if obj.get_view("recordType") is .Some(rtv) {
+            if rtv is .Str(s) { s.clone() } else { "" }
+        } else { "" }
+        let qa = if obj.get_view("quickAction") is .Some(qav) {
+            if qav is .Str(s) { s.clone() } else { "" }
+        } else { "" }
+
+        let fields_map = Map.new<str, std.json.Value>()
+        let f_order = Vec.new<str>()
+        if obj.get_view("fields") is .Some(fv) {
+            let .Object { keys: fkeys, values: fvals } = fv else {
+                return .Err(("INVALID_FIELDS", "Step '$step_id' fields must be a JSON object."))
+            }
+            let seen_f = Set.new<str>()
+            for f_i in 0..fkeys.len() {
+                let fname = fkeys.get(f_i).clone()
+                if !schema_name(fname) || !seen_f.insert(std.text.ascii_lower_str(fname)) {
+                    return .Err(("INVALID_FIELDS", "Invalid or duplicate field '$fname' in step '$step_id'."))
+                }
+                let fval = fvals.get(f_i).clone()
+                if fval is .Str(sval) {
+                    if extract_ref_target(sval) is .Some(ref_name) {
+                        if !seen_ids.contains(ref_name) {
+                            return .Err(("INVALID_STEP_REF", "Step '$step_id' field '$fname' references unknown or forward step '@$ref_name'."))
+                        }
+                    }
+                }
+                fields_map.insert(fname.clone(), fval)
+                f_order.push(fname)
+            }
+        }
+        if op == "update" && f_order.is_empty() {
+            return .Err(("INVALID_FIELDS", "Update step '$step_id' requires at least one field."))
+        }
+        let sorted_f = f_order.clone()
+        sorted_f.sort()
+        canon.push_str("$op|$step_id|$sobject|$rec_id|$rt|$qa")
+        for sf in sorted_f {
+            let enc = (fields_map.lookup(sf) ?? .Null).encode()
+            canon.push_str("|$sf=$enc")
+        }
+        canon.push_byte('\n')
+        seen_ids.insert(step_id.clone(), (op.clone(), sobject.clone(), rec_id.clone()))
+        steps.push(ParsedPlanStep {
+            id: step_id, op, object: sobject, record_id: rec_id,
+            record_type: rt, quick_action: qa, fields: fields_map, field_order: f_order,
+        })
+    }
+
+    let h = std.crypto.Sha256.new()
+    h.update(canon.view_of())
+    .Ok((steps, hex_lower(h.finish())))
+}
+
+priv fn ticket_secret(state_dir_path: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random }
+{
+    if state_dir_path.is_empty() {
+        return std.bytes.of_str("bsf-ephemeral-ticket-seed-v1")
+    }
+    let flavor = std.path.host_flavor()
+    let path = std.path.join_in(flavor, state_dir_path, "ticket.key")
+    if (std.sys.Fs.exists(path) ?? false) {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(path, 128)) is .Ok(raw) {
+            if raw.len() == 32 { return raw.view_of().to_vec() }
+        }
+    }
+    if sfdc_project.ensure_private_dir(state_dir_path) {
+        let seed = std.sys.Random.bytes(32) ?? []
+        if seed.len() == 32 {
+            let _ = sfdc_project.write_private_durable(path, seed)
+            return seed
+        }
+    }
+    std.bytes.of_str("bsf-ephemeral-ticket-seed-v1")
+}
+
+fn compute_ticket_mac(ctx: Context, issued_s: i64, plan_sha256: str) -> str
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let key = ticket_secret(ctx.state)
+    let msg = "wt1|${ctx.org.id}|${ctx.scope.user_id}|${ctx.scope.api_version}|$issued_s|$plan_sha256"
+    let tag = std.crypto.hmac_sha256(key, std.bytes.of_str(msg))
+    hex_lower(tag[0..16])
+}
+
+fn mint_write_ticket(ctx: Context, now_s: i64, plan_sha256: str) -> str
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let mac = compute_ticket_mac(ctx, now_s, plan_sha256)
+    "wt1:$now_s:$mac"
+}
+
+fn verify_write_ticket(ctx: Context, ticket: str, now_s: i64, plan_sha256: str) -> bool
+    needs { std.sys.Fs, std.sys.Random }
+{
+    let parts = ticket.split(":")
+    if parts.len() != 3 || parts[0] != "wt1" || parts[2].len() != 32 { return false }
+    let issued_opt: Option<i64> = try std.num.parse_i64(parts[1])
+    let .Some(issued_s) = issued_opt else { return false }
+    if issued_s < 0 || issued_s > now_s + 5 || now_s - issued_s > WRITE_TICKET_TTL_SECONDS {
+        return false
+    }
+    let expected = compute_ticket_mac(ctx, issued_s, plan_sha256)
+    let diff: u8 = 0
+    for i in 0..32u64 {
+        diff = diff | (parts[2].byte(i) ^ expected.byte(i))
+    }
+    diff == 0
+}
+
+priv fn validate_steps_against_contracts(
+    ctx: Context,
+    steps: [ParsedPlanStep],
+    refresh: bool,
+) -> Result<(Vec<MissingPlanField>, Vec<InvalidPlanField>), Reply>
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let missing = Vec.new<MissingPlanField>()
+    let invalid = Vec.new<InvalidPlanField>()
+    let step_objects = Map.new<str, str>()
+    let contract_cache = Map.new<str, ObjectContract>()
+
+    for step in steps {
+        step_objects.insert(step.id.clone(), step.object.clone())
+        if step.op == "note" { continue }
+
+        let obj_low = std.text.ascii_lower_str(step.object)
+        if obj_low == "task" || obj_low == "event" {
+            let who_val = step.fields.lookup("WhoId") ?? (step.fields.lookup("whoid") ?? .Null)
+            let what_val = step.fields.lookup("WhatId") ?? (step.fields.lookup("whatid") ?? .Null)
+            let has_what = !(what_val is .Null) && (if what_val is .Str(ws) { !ws.is_empty() } else { true })
+            if has_what && who_val is .Str(who_s) {
+                let is_lead = if extract_ref_target(who_s) is .Some(ref_id) {
+                    std.text.eq_ignore_ascii_case(step_objects.lookup(ref_id) ?? "", "Lead")
+                } else {
+                    who_s.starts_with("00Q")
+                }
+                if is_lead {
+                    invalid.push(InvalidPlanField {
+                        step: step.id.clone(),
+                        field: "WhatId",
+                        reason: "Lead WhoId (00Q) cannot be combined with WhatId on ${step.object}.",
+                    })
+                }
+            }
+        }
+
+        let cache_key = "${std.text.ascii_lower_str(step.object)}|${step.op}|${step.record_type}|${step.quick_action}"
+        let contract = if contract_cache.lookup(cache_key) is .Some(hit) {
+            hit
+        } else {
+            let resolved = match resolve_object_contract(ctx, step.object, step.op, step.record_type, step.quick_action, refresh, true) {
+                .Ok(c) => c,
+                .Err(err) => return .Err(err),
+            }
+            contract_cache.insert(cache_key, resolved.clone())
+            resolved
+        }
+
+        let provided_low = Map.new<str, std.json.Value>()
+        for fname in step.field_order {
+            if step.fields.lookup(fname) is .Some(fv) {
+                provided_low.insert(std.text.ascii_lower_str(fname), fv)
+            }
+        }
+
+        for cf in contract.fields {
+            if cf.name == "Id" && step.op == "update" { continue }
+            let low_cf = std.text.ascii_lower_str(cf.name)
+            let val_opt = provided_low.lookup(low_cf)
+            let is_present = if val_opt is .Some(v) {
+                if v is .Null { false } else if v is .Str(s) { !s.trim().is_empty() } else { true }
+            } else {
+                false
+            }
+            if cf.required && !is_present {
+                missing.push(MissingPlanField {
+                    step: step.id.clone(),
+                    field: cf.name.clone(),
+                    source: cf.source.clone(),
+                    guarantee: cf.guarantee.clone(),
+                })
+                continue
+            }
+            if !is_present { continue }
+            let v = val_opt ?? .Null
+            if v is .Str(s_val) {
+                if extract_ref_target(s_val).is_some() { continue }
+                if cf.length > 0 && s_val.len() > cf.length {
+                    invalid.push(InvalidPlanField {
+                        step: step.id.clone(),
+                        field: cf.name.clone(),
+                        reason: "Exceeds max length ${cf.length}.",
+                    })
+                }
+                if cf.restricted_picklist && !cf.picklist_values.is_empty() {
+                    if !cf.picklist_values.any({ pv => pv == s_val }) {
+                        invalid.push(InvalidPlanField {
+                            step: step.id.clone(),
+                            field: cf.name.clone(),
+                            reason: "Value '$s_val' is not in active picklist values for ${cf.name}.",
+                        })
+                    }
+                }
+                if cf.controller_name is .Some(ctrl_name) && !cf.controlling_values.is_empty() {
+                    if provided_low.lookup(std.text.ascii_lower_str(ctrl_name)) is .Some(ctrl_v) {
+                        if ctrl_v is .Str(ctrl_s) {
+                            let allowed_dep = cf.controlling_values.lookup(ctrl_s) ?? []
+                            if !allowed_dep.any({ av => av == s_val }) {
+                                invalid.push(InvalidPlanField {
+                                    step: step.id.clone(),
+                                    field: cf.name.clone(),
+                                    reason: "Value '$s_val' is invalid when $ctrl_name = '$ctrl_s'.",
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if fetch_or_cached_describe(ctx, step.object, false) is .Ok(desc) {
+            for fname in step.field_order {
+                let found = desc.fields.find_index({ df => std.text.eq_ignore_ascii_case(df.name, fname) })
+                if found is .Some(f_idx) {
+                    let df = desc.fields[f_idx]
+                    let ok_write = if step.op == "create" { df.createable } else { df.updateable }
+                    if !ok_write || df.calculated {
+                        invalid.push(InvalidPlanField {
+                            step: step.id.clone(),
+                            field: fname.clone(),
+                            reason: "Field '${df.name}' is not ${step.op}able.",
+                        })
+                    }
+                } else {
+                    invalid.push(InvalidPlanField {
+                        step: step.id.clone(),
+                        field: fname.clone(),
+                        reason: "Unknown field '$fname' on ${desc.name}.",
+                    })
+                }
+            }
+        }
+    }
+    .Ok((missing, invalid))
+}
+
+priv fn preflight_edit_access_and_before(
+    ctx: Context,
+    steps: [ParsedPlanStep],
+    mut invalid: Vec<InvalidPlanField>,
+) -> Map<str, Map<str, std.json.Value>>
+    needs { sfdc_core.Transport }
+{
+    let before = Map.new<str, Map<str, std.json.Value>>()
+    let concrete_ids = Vec.new<str>()
+    let seen_ids = Set.new<str>()
+    let id_to_step = Map.new<str, str>()
+    for step in steps {
+        if step.op == "update" && data_id(step.record_id) {
+            if seen_ids.insert(step.record_id.clone()) {
+                concrete_ids.push("'${step.record_id}'")
+                id_to_step.insert(step.record_id.clone(), step.id.clone())
+            }
+        } else if step.op == "note" && data_id(step.parent) {
+            if seen_ids.insert(step.parent.clone()) {
+                concrete_ids.push("'${step.parent}'")
+                id_to_step.insert(step.parent.clone(), step.id.clone())
+            }
+        }
+    }
+    if !concrete_ids.is_empty() && !ctx.scope.user_id.is_empty() && data_id(ctx.scope.user_id) {
+        let ura_soql = "SELECT RecordId, HasEditAccess FROM UserRecordAccess WHERE UserId = '${ctx.scope.user_id}' AND RecordId IN (${std.text.join(concrete_ids, ",")})"
+        let ura_step = sfdc_api.query_page_step(ura_soql, "", false, 0)
+        if ura_step.response.exit == 0 {
+            if (try std.json.decode<Vec<std.json.Value>>(ura_step.response.body)) is .Ok(rows) {
+                for row in rows {
+                    let rid = if row.get_view("RecordId") is .Some(rv) { if rv is .Str(s) { s.clone() } else { "" } } else { "" }
+                    if !rid.is_empty() && (row.get("HasEditAccess") ?? .Null) == .Bool(false) {
+                        invalid.push(InvalidPlanField {
+                            step: id_to_step.lookup(rid) ?? "plan",
+                            field: "RecordId",
+                            reason: "Principal lacks HasEditAccess on $rid.",
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    for step in steps {
+        if step.op != "update" || !data_id(step.record_id) { continue }
+        let obj_lens = ctx.lens.object_for(step.object)
+        let q_fields = Vec.new<str>()
+        for f in step.field_order {
+            if !obj_lens.hidden(f) { q_fields.push(f.clone()) }
+        }
+        if q_fields.is_empty() { continue }
+        let rep = sfdc_api.get_record(step.object, step.record_id, q_fields)
+        if rep.exit == 0 {
+            if (try std.json.Value.parse(rep.body)) is .Ok(rec_v) {
+                let snap = Map.new<str, std.json.Value>()
+                for qf in q_fields {
+                    if rec_v.get_view(qf) is .Some(val_v) {
+                        snap.insert(qf.clone(), val_v.to_owned())
+                    }
+                }
+                before.insert(step.id.clone(), move snap)
+            }
+        }
+    }
+    before
+}
+
+fn record_plan_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let .Some(raw_text) = input_text(call) else { return problem(ctx, 2, "DATA_INPUT_REQUIRED") }
+    let (steps, plan_sha) = match parse_plan_steps(raw_text) {
+        .Ok(res) => res,
+        .Err((code, msg)) => return custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), code, msg),
+    }
+    let refresh = call.switches.contains("--refresh")
+    let (missing, invalid) = match validate_steps_against_contracts(ctx, steps, refresh) {
+        .Ok(pair) => pair,
+        .Err(err) => return err,
+    }
+    let before = preflight_edit_access_and_before(ctx, steps, mut invalid)
+    let subrequests = 0u64
+    for s in steps {
+        subrequests += if s.op == "note" { 2u64 } else { 1u64 }
+    }
+    let ready = missing.is_empty() && invalid.is_empty()
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let ticket: Option<str> = if ready { .Some(mint_write_ticket(ctx, now_s, plan_sha)) } else { .None }
+
+    let out = RecordPlanOutput {
+        ready,
+        steps: steps.len(),
+        subrequests,
+        missing,
+        invalid,
+        before_values: before,
+        write_ticket: ticket,
+    }
+    let val = std.json.Value.parse(std.json.encode(out)) ?? .Null
+    ok(ctx, move val, .{ rows: steps.len() })
+}

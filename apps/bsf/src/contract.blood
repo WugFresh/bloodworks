@@ -315,7 +315,7 @@ fn extract_invalid_column(message: str) -> str {
     ""
 }
 
-fn failed_with_schema(ctx: Context, reply: sfdc_core.Response, object_hint: str) -> Reply
+fn failed_with_schema(ctx: Context, reply: sfdc_core.Response, object_hint: str, validation_rules: Vec<str> = []) -> Reply
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
     if reply.exit == 4 && reply.code == "E_PROD_WRITE_BLOCKED" {
@@ -364,6 +364,15 @@ fn failed_with_schema(ctx: Context, reply: sfdc_core.Response, object_hint: str)
         for f in info.fields { arr.push(.Str(f.clone())) }
         details_obj.push("fields", .List(arr))
         has_details = true
+    }
+    if !validation_rules.is_empty() {
+        let vr_arr = std.buf.new<std.json.Value>()
+        for vr in validation_rules { vr_arr.push(.Str(vr.clone())) }
+        details_obj.push("validationRules", .List(vr_arr))
+        has_details = true
+        if next.is_empty() && wug_cli.is_api_name(object_hint) {
+            next.push("bsf schema rules $object_hint")
+        }
     }
     let details: Option<std.json.Value> = if has_details { .Some(details_obj.finish()) } else { .None }
     custom_failure(
