@@ -13,32 +13,102 @@ fn init_state(home: str) -> bool
     }
 }
 
-fn run(args: [str]) -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random }
-    fails { std.sys.IoError }
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Health {
+    blood: str = "0.0.30"
+    security: str = "Experimental, pre-audit AWS-LC bindings. Do not use production credentials."
+    transport: str
+    proxy: str
+    credentials: str
+    keyring: bool
+    cache: str
+    state: str
+    lens: str = "valid"
+    presets: u64
+}
+
+fn cache_health() -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.sys.IoError }
 {
-    if args.len() == 0 || (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) {
-        std.sys.Stdio.write_out("Bloodforce - independent CLI for Salesforce orgs\nUsage: bsf --version | --help | doctor --json\n")?
-    } else if args.len() == 1 && args[0] == "--version" {
-        std.sys.Stdio.write_out("bsf 0.1.0\n")?
-    } else if args.len() == 2 && args[0] == "doctor" && args[1] == "--json" {
-        if std.sys.Env.var("BSF_HOME") is .Some(home) {
-            if !(init_state(home) ?? false) {
-                std.sys.Stdio.write_out("{\"error\":\"state_init_failed\"}\n")?
-                return 1
-            }
-        }
-        std.sys.Stdio.write_out("{\"name\":\"bsf\",\"version\":\"0.1.0\",\"mode\":\"bootstrap\"}\n")?
-    } else {
-        std.sys.Stdio.eprintln("bsf: invalid arguments; see bsf --help")
-        return 2
+    let path = sfdc_project.schema_cache_path() ?? return "unavailable"
+    if !std.sys.Fs.exists(path)? { return "cold" }
+    provide { sql.sqlite.Open(path, busy_ms: 5000) } {
+        sql.sqlite.Sqlite.pragma_str("journal_mode")?
     }
-    0
+}
+
+fn doctor(lens: sfdc_project.Lens) -> wug_cli.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let state = "disabled"
+    if std.sys.Env.var("BSF_HOME") is .Some(home) {
+        if !(init_state(home) ?? false) { return issue(2, "E_STATE_INIT") }
+        state = "wal"
+    }
+    let backend = std.sys.Env.var("BSF_TRANSPORT") ?? "native"
+    if backend != "native" && backend != "curl" { return issue(2, "E_TRANSPORT") }
+    let proxy = std.sys.Env.var("HTTPS_PROXY").is_some() || std.sys.Env.var("https_proxy").is_some()
+    let status = Health {
+        transport: if backend == "curl" { "curl TLS 1.2+" } else { "native TLS 1.3" },
+        proxy: if proxy && backend != "curl" { "PROXY_UNSUPPORTED: opt in with BSF_TRANSPORT=curl" }
+            else if proxy { "configured" } else { "unset" },
+        credentials: if std.sys.Env.var("BSF_ACCESS_TOKEN_FILE").is_some() { "token file configured (not read)" }
+            else { "stdin or sf bridge (not probed)" },
+        keyring: wug_vault.keyring_enabled(),
+        cache: cache_health() ?? return issue(2, "E_SCHEMA_CACHE"),
+        state, presets: preset_count(lens),
+    }
+    wug_cli.success(.None, std.json.Value.parse(std.json.encode(status)) ?? .Null, .{})
+}
+
+fn help() -> wug_cli.Response {
+    wug_cli.success(.None, std.json.Value.parse(wug_cli.help_json()) ?? .Null, .{})
+}
+
+fn usage() -> str {
+    let text = "Bloodforce - independent CLI for Salesforce orgs\nUsage: bsf <command> [args] [--json]\n"
+    for spec in wug_cli.catalog() {
+        text.push("  ${spec.name}")
+        for operand in spec.operands { text.push(" <$operand>") }
+        if spec.optional_operand is .Some(name) { text.push(" [$name]") }
+        if spec.variadic { text.push("...") }
+        text.push("\n")
+    }
+    text.push("See bsf help --json for flags, --version for version and --licenses for notices.\n")
+    text
 }
 
 pub fn main() -> u8
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError }
 {
-    run(std.os.args())?
+    let args = std.os.args()
+    if (try wug_vault.reject_secret_args(args)).is_err() { return issue(2, "E_SECRET_IN_ARGV").emit(.Compact)? }
+    if args.is_empty() || (args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help")) {
+        std.sys.Stdio.write_out(usage())?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("bsf 0.1.0\n")?
+        return 0
+    }
+    if args.len() == 1 && args[0] == "--licenses" {
+        std.sys.Stdio.write_out("Bloodforce: Apache-2.0. See LICENSE, NOTICE and THIRD_PARTY_NOTICES.md in the release archive for Blood and AWS-LC terms.\nIndependent; not affiliated with, endorsed by, or sponsored by Salesforce, Inc.\n")?
+        return 0
+    }
+    let .Some(call) = wug_cli.parse(args) else { return issue(2, "USAGE").emit(.Compact)? }
+    if call.spec.name == "help" { return help().emit(call.format())? }
+    provide { std.sys.Host, sfdc_core.Native, sfdc_core.SalesCloud, wug_vault.SystemKeyring } {
+        let provider = wug_vault.SessionProvider.new()
+        if call.spec.name == "mcp" {
+            let status = serve(mut provider)
+            provider.clear()
+            return status
+        }
+        let result = dispatch(mut provider, call)
+        provider.clear()
+        result.emit(call.format())?
+    }
 }

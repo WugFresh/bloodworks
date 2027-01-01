@@ -5,7 +5,7 @@ test "pipe emits one compact bsf/1 line including org and paging metadata" {
         let org = Org { id: "example", tier: "sandbox", read_only: true }
         let meta = Meta { rows: 1, truncated: true, next_cursor: .Some("page2"), elapsed_ms: 17 }
         let response = success(.Some(org), std.json.Value.parse(r#"{"cols":["Id"],"rows":[["42"]]}"#)?, move meta)
-        assert response.json == r#"{"ok":true,"v":"bsf/1","org":{"id":"example","tier":"sandbox","readOnly":true},"data":{"cols":["Id"],"rows":[["42"]]},"meta":{"rows":1,"truncated":true,"next_cursor":"page2","elapsed_ms":17}}"#
+        assert response.json == r#"{"ok":true,"v":"bsf/1","org":{"id":"example","tier":"sandbox","readOnly":true},"data":{"cols":["Id"],"rows":[["42"]]},"meta":{"rows":1,"truncated":true,"next_cursor":"page2","elapsed_ms":17,"truncatedSubqueries":false}}"#
         assert response.emit(.Auto)? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "${response.json}\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
@@ -78,7 +78,7 @@ test "error spans, typo suggestions and remediation stay separate from untrusted
     let root = std.json.Value.parse(response.json)?
     assert root.get("ok")? == .Bool(false)
     assert root.get("v")? == .Str("bsf/1")
-    assert root.get("meta")?.encode() == r#"{"rows":0,"truncated":false,"next_cursor":null,"elapsed_ms":0}"#
+    assert root.get("meta")?.encode() == r#"{"rows":0,"truncated":false,"next_cursor":null,"elapsed_ms":0,"truncatedSubqueries":false}"#
     let error = root.get("error")?
     assert error.get("sfCode")? == .Str("INVALID_FIELD")
     assert error.get("span")?.encode() == r#"{"file":null,"line":1,"col":14}"#

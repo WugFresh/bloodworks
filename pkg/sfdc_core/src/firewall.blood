@@ -98,6 +98,7 @@ priv fn anonymous(req: Request) -> bool {
 // infer replay safety from the HTTP method alone.
 priv fn read_request(req: Request) -> bool {
     if req.method != .Get || !req.body.is_empty() { return false }
+    if req.path == "userinfo" { return true }
     let path = req.path.split("?")[0].clone()
     if path.contains("%") { return false }
     for prefix in ["limits", "query", "queryAll", "sobjects", "tooling/query", "tooling/sobjects"] {
@@ -150,6 +151,10 @@ priv fn write_allowed(policy: Policy, org: Organization, apex: bool) -> bool nee
     // unknown and forced production as production for the host approval.
     if org.tier == .Sandbox && !policy.force_production { return true }
     (std.sys.Env.var("BSF_PROD_WRITES") ?? "") == "allow:${org.id}"
+}
+
+pub fn permitted(target: Target, org: Organization, apex: bool) -> bool needs { std.sys.Env } {
+    write_allowed(bind_policy(target), org, apex)
 }
 
 priv fn fault(exit: u8, code: str) -> Response {

@@ -1,0 +1,114 @@
+namespace bsf
+
+// Stack frames contain Salesforce component names, not local paths. Only
+// ask the project mapper about validated class/trigger identifiers.
+priv fn apex_locations(root: str, mut result: sfdc_api.ToolingResult) needs { std.sys.Fs } {
+    if result.failures.is_empty() { return }
+    let project = sfdc_project.load_project(root) ?? return
+    for failure in mut result.failures {
+        if failure.path.is_empty() { continue }
+        let cls = failure.path.ends_with(".cls")
+        let suffix = if cls { ".cls" } else { ".trigger" }
+        let name = failure.path.strip_suffix(suffix) ?? continue
+        let kind = if cls { "ApexClass" } else { "ApexTrigger" }
+        let path = project.resolve_source(root, kind, name) ?? continue
+        failure.path = move path
+    }
+}
+
+priv fn apex_execute(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+    needs { sfdc_core.Transport, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+{
+    let filter = call.options.lookup("--log-filter") ?? "smart"
+    if filter != "smart" && filter != "none" { return problem(ctx, 2, "INVALID_LOG_FILTER") }
+    let source = input_text(call) ?? return problem(ctx, 2, "INVALID_APEX_INPUT")
+    if source.trim().is_empty() || source.contains("\0") { return problem(ctx, 2, "INVALID_APEX_INPUT") }
+    let marker = ""
+    let rollback = call.switches.contains("--rollback")
+    if filter == "smart" && !ctx.scope.user_id.is_empty() {
+        let nonce = std.sys.Random.bytes(12) ?? return problem(ctx, 4, "RANDOM_UNAVAILABLE")
+        marker = "bsf_${std.enc.hex_str(nonce)}"
+    }
+    let script = if marker.is_empty() { source.clone() } else {
+        "System.debug(LoggingLevel.ERROR, '$marker');\n$source"
+    }
+    let result = sfdc_api.apex_run(script, rollback)
+    let extra = ToolingExtra {}
+    for failure in mut result.failures {
+        if !failure.path.is_empty() { continue }
+        if !marker.is_empty() && failure.line > 0 { failure.line -= 1 }
+        if call.options.lookup("--file") is .Some(path) {
+            failure.path = std.path.file_name(path) ?? ""
+        }
+    }
+    // Missing trace flags and a failed log read do not change the outcome
+    // of an execution. In particular they must never prompt a replay.
+    if filter == "smart" && (result.exit == 0 || result.code == "APEX_EXCEPTION"
+        || (result.exit == 8 && result.code == "ROLLBACK_CALLOUT_CONFLICT")) {
+        let log = sfdc_api.apex_run_log(ctx.scope.user_id, marker)
+        if log.exit == 0 {
+            extra.log = .Some(log.slice)
+            result.truncated = log.truncated
+        } else {
+            extra.log_error = .Some(log.code)
+        }
+    }
+    apex_locations(ctx.root, mut result)
+    tooling_response(ctx, result, extra)
+}
+
+priv fn apex_tests_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+    needs { sfdc_core.Transport, std.sys.Clock, std.sys.Fs }
+{
+    let threshold = call.options.lookup("--max-failed-tests") ?? "1"
+    let maximum = std.num.parse_u64(threshold) ?? return problem(ctx, 2, "INVALID_MAX_FAILED_TESTS")
+    if maximum > 2_147_483_647 { return problem(ctx, 2, "INVALID_MAX_FAILED_TESTS") }
+    let classes = Vec.new<str>()
+    for operand in call.operands {
+        for name in operand.split(",") {
+            if classes.len() >= 200 || name.is_empty() { return problem(ctx, 2, "INVALID_TEST_SELECTION") }
+            classes.push(name.clone())
+        }
+    }
+    let asynchronous = classes.len() != 1
+    let all_local = classes.is_empty()
+    let submission = sfdc_api.apex_test(.{
+        classes, asynchronous, all_local, max_failed_tests: maximum
+    })
+    let result = tooling_poll(submission, true)
+    apex_locations(ctx.root, mut result)
+    tooling_response(ctx, result, .{})
+}
+
+priv fn apex_log_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+    needs { sfdc_core.Transport }
+{
+    let list = call.spec.name == "apex logs"
+    let result = if list {
+        sfdc_api.apex_logs(std.num.min(10, ctx.lens.limits.max_rows))
+    } else {
+        if call.operands.len() != 1 || !call.operands[0].starts_with("07L") {
+            return problem(ctx, 2, "INVALID_LOG_ID")
+        }
+        sfdc_api.apex_log(call.operands[0])
+    }
+    if result.exit != 0 { return problem(ctx, result.exit, result.code) }
+    let data = if list {
+        std.json.Value.parse(std.json.encode(result.logs)) ?? .Null
+    } else {
+        std.json.Value.parse("{\"slice\":${std.json.encode(result.slice)}}") ?? .Null
+    }
+    ok(ctx, move data, .{ rows: if list { result.logs.len() } else { 1 }, truncated: result.truncated })
+}
+
+fn apex_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+    needs { sfdc_core.Transport, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    if call.input.is_some() && call.spec.name != "apex run" { return problem(ctx, 2, "INVALID_APEX_INPUT") }
+    match call.spec.name {
+        "apex run" => apex_execute(ctx, call)
+        "apex test" => apex_tests_command(ctx, call)
+        "apex logs" | "apex log" => apex_log_command(ctx, call)
+        _ => problem(ctx, 2, "INVALID_APEX_COMMAND")
+    }
+}

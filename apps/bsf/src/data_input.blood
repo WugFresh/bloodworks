@@ -1,0 +1,113 @@
+namespace bsf
+
+// A single object addresses one REST resource. Only an array or a stream
+// of JSON lines can select the collection resource, even for one-element arrays.
+priv struct DataInput {
+    batch: bool = false
+    records: Vec<str> = []
+}
+
+priv fn data_id(id: str) -> bool {
+    if id.len() != 15 && id.len() != 18 { return false }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn data_attributes(value: std.json.Cursor, name: str) -> bool fails { std.json.Bad } {
+    let attrs = value
+    let .Some(field) = attrs.next_field()? else { return false }
+    field.key_eq("type") && std.text.eq_ignore_ascii_case(field.value.as_str()?, name)
+        && attrs.next_field()?.is_none()
+}
+
+// Never round-trip a field through a floating-point number, or allow a
+// supplied attributes.type to redirect a row to a different object.
+priv fn data_row(mut input: DataInput, row: std.json.Cursor, name: str, action: sfdc_api.CompositeAction) -> bool
+    fails { std.json.Bad }
+{
+    if input.records.len() >= 200 { return false }
+    if action is .Delete && row.kind()? == .Str {
+        let id = row.as_str()?
+        if !data_id(id) { return false }
+        input.records.push(move id)
+        return true
+    }
+    let fields = row
+    let seen = Set.new<str>()
+    let body = std.bytes.Bytes.new()
+    body.push_str("{")
+    if input.batch && !(action is .Delete) {
+        body.push_str("\"attributes\":{\"type\":\"$name\"}")
+    }
+    let id = ""
+    let external = false
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        let key = field.key_str()?.ascii_lower_str()
+        if !schema_name(key) || !seen.insert(key.clone()) { return false }
+        if key == "attributes" {
+            if !data_attributes(field.value, name)? { return false }
+            continue
+        }
+        if key == "id" {
+            if !input.batch || action is .Create { return false }
+            id = field.value.as_str()?
+            if !data_id(id) { return false }
+        } else if action is .Delete { return false }
+        if action is .Upsert { key: target, .. } {
+            if std.text.eq_ignore_ascii_case(key, target) {
+                if !input.batch { return false }
+                external = field.value.kind()? == .Number ||
+                    (field.value.kind()? == .Str && !field.value.as_str()?.trim().is_empty())
+            } else if key == "id" { return false }
+        }
+        if body.len() > 1 { body.push_str(",") }
+        body.push_str("\"")
+        body.push_bytes(field.key_raw)
+        body.push_str("\":")
+        body.push_bytes(field.value.raw()?)
+    }
+    if input.batch && action is .Upsert { .. } && !external { return false }
+    if input.batch && (action is .Update | .Delete) && id.is_empty() { return false }
+    if action is .Delete {
+        input.records.push(move id)
+    } else {
+        body.push_str("}")
+        input.records.push(body.to_str() ?? return false)
+    }
+    true
+}
+
+priv fn data_parse(mut input: DataInput, text: str, name: str, action: sfdc_api.CompositeAction) -> bool
+    fails { std.json.Bad }
+{
+    let docs = std.json.Cursor.new(text)
+    let .Some(first) = docs.next_doc()? else { return false }
+    if first.kind()? == .Array {
+        if !docs.at_end() { return false }
+        input.batch = true
+        let rows = first
+        loop {
+            let .Some(row) = rows.next_elem()? else { break }
+            if !data_row(mut input, row, name, action)? { return false }
+        }
+        return !input.records.is_empty()
+    }
+    if docs.at_end() {
+        return first.kind()? == .Object && data_row(mut input, first, name, action)?
+    }
+    // Cursor streams also accept "{}{}". Require real line boundaries and
+    // validate every line before the caller can dispatch even a partial batch.
+    input.batch = true
+    let at = 0u64
+    while at < text.len() {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line = std.json.Cursor.new(text[start..end])
+        let .Some(row) = line.next_doc()? else { continue }
+        if !line.at_end() || !data_row(mut input, row, name, action)? { return false }
+    }
+    !input.records.is_empty()
+}

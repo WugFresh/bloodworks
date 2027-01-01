@@ -1,0 +1,115 @@
+namespace wug_vault
+
+priv fn ring_sample(expiry: i64) -> KeyringEntry {
+    KeyringEntry {
+        org_id: TEST_ORG, instance_url: TEST_ORIGIN, api_version: "63.0",
+        expires_at: expiry, access_token: std.Redacted.new(sample())
+    }
+}
+
+test "keyring commands use fixed attributes and the credential only on stdin" {
+    for action in ["lookup", "store", "clear"] {
+        let cmd = ring_command(action, "dev")
+        assert cmd.program == "/usr/bin/secret-tool"
+        assert cmd.args[0] == action && cmd.args[cmd.args.len() - 1] == "dev"
+        assert cmd.stderr is .Null
+        assert (cmd.stdout is .Capture) == (action == "lookup")
+        assert cmd.timeout_ns == 5_000_000_000
+        for arg in cmd.args { assert !arg.contains(sample()) }
+    }
+    let item = ring_sample(123)
+    let bytes = ring_payload(item)
+    wipe_header(move item.access_token)
+    let out = std.sys.BytesOutput { status: .Code(0), stdout: bytes.into_vec() }
+    let .Some(back) = ring_lookup("dev", move out) else { assert false; return }
+    assert back.org_id == TEST_ORG && back.instance_url == TEST_ORIGIN
+    assert back.api_version == "63.0" && back.expires_at == 123
+    assert back.access_token.eq_str(sample())
+    wipe_header(move back.access_token)
+}
+
+test "keyring rejects corrupt, oversized, ambiguous, failed and misbound reads" {
+    let good = "$TEST_ORG|$TEST_ORIGIN|63.0|123|${sample()}\n"
+    defer good.zeroize()
+    let .Some(back) = decode_record("dev", good) else { assert false; return }
+    wipe_header(move back.access_token)
+    for bad in ["", "$good\n", "$good|", good.replace("123", "0"), good.replace("123", "-1"),
+        good.replace("123", "000123"), good.replace("123", "9223372036854775808"),
+        good.replace(TEST_ORG, "unknown"), good.replace("63.0", "63.0/"),
+        good.replace(TEST_ORIGIN, "https://bad..org"), good.replace(TEST_ORIGIN, "http://bad"),
+        good.replace(sample(), "two lines"), good.replace(sample(), "x".repeat(MAX_TOKEN + 1))] {
+        assert decode_record("dev", bad) is .None
+    }
+    for target in ["", "../", "-h", "test@example.test", "00D000000000002AAA"] {
+        assert decode_record(target, good) is .None
+    }
+    for i in 0..3 {
+        let out = std.sys.BytesOutput { status: .Code(0), stdout: std.bytes.of_str(good) }
+        if i == 0 { out.timed_out = true }
+        if i == 1 { out.truncated = true }
+        if i == 2 { out.status = .Code(1) }
+        assert ring_lookup("dev", move out) is .None
+    }
+}
+
+test "keyring has no implicit opt-in and username targets never reach a command" {
+    provide { std.sys.Env.Test, FakeSf, SystemKeyring } {
+        assert !keyring_enabled()
+        let item = ring_sample(3)
+        for mode in ["", "true", "KEYRING", "disk", "keyring "] {
+            std.sys.Env.Test.set("BSF_SESSION_CACHE", mode)
+            assert !keyring_enabled()
+            Keyring.store("dev", item)
+            Keyring.remove("dev")
+            assert Keyring.load("dev") is .None
+        }
+        std.sys.Env.Test.set("BSF_SESSION_CACHE", "keyring")
+        assert keyring_enabled() == std.os.linux()
+        for name in ["--help", "test@example.test", "../dev"] {
+            Keyring.store(name, item)
+            Keyring.remove(name)
+            assert Keyring.load(name) is .None
+        }
+        wipe_header(move item.access_token)
+    }
+}
+
+// Preserve only a generation in the simulated service. Recreate synthetic
+// session bytes at read time so tests never put credentials in an environment.
+layer RingReadback: Keyring needs { std.sys.Env, std.sys.Env.TestControl } {
+    fn load(_target: str) -> Option<KeyringEntry> {
+        let .Some(text) = std.sys.Env.var("GENERATION") else { return .None }
+        let record = ring_sample(std.num.parse_i64(text) ?? 0)
+        if std.sys.Env.var("WRONG") is .Some(_) {
+            wipe_header(move record.access_token)
+            record.access_token = std.Redacted.new("y".repeat(40))
+        }
+        .Some(move record)
+    }
+    fn store(_target: str, entry: KeyringEntry) {
+        std.sys.Env.Test.set("GENERATION", "${entry.expires_at}")
+    }
+    fn remove(_target: str) {}
+}
+
+test "keyring persistence confirms increasing generations under the provider lock" {
+    if !std.os.linux() { return }
+    provide { Offline, RingReadback } {
+        let denied = try persist_session("dev", "/locks", consume_display(success(fixture()))?)
+        assert denied is .Err(.Unauthorized)
+        assert !std.sys.Fs.exists("/locks")?
+        std.sys.Env.Test.set("BSF_SESSION_CACHE", "keyring")
+        let bad = try persist_session("dev", "relative", consume_display(success(fixture()))?)
+        assert bad is .Err(.LockUnavailable)
+        assert std.sys.Env.var("GENERATION") is .None
+        persist_session("dev", "/locks", consume_display(success(fixture()))?)?
+        let first = std.num.parse_i64(std.sys.Env.var("GENERATION") ?? "")?
+        persist_session("dev", "/locks", consume_display(success(fixture()))?)?
+        assert std.num.parse_i64(std.sys.Env.var("GENERATION") ?? "")? == first + 1
+        assert std.sys.Fs.list("/locks")?.len() == 1
+        assert std.sys.Fs.stat("/locks/.auth-dev.lock")?.len == 0
+        std.sys.Env.Test.set("WRONG", "true")
+        let mismatch = try persist_session("dev", "/locks", consume_display(success(fixture()))?)
+        assert mismatch is .Err(.Unauthorized)
+    }
+}

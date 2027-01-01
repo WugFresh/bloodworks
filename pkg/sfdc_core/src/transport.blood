@@ -17,13 +17,20 @@ priv fn native_send(req: Request, url: str, move header: std.Redacted<str>) -> R
     let message = http.ClientRequest.new(verb(req.method), url)
     message.max_response_bytes = MAX_RESPONSE
     message.timeout = http.ClientTimeout { total_ms: 30_000 }
-    let attached = try message.headers.set("Authorization", header.expose())
+    let login = header.expose().is_empty()
+    let attached = if login {
+        try message.headers.set("Content-Type", "application/x-www-form-urlencoded")
+    } else {
+        try message.headers.set("Authorization", header.expose())
+    }
     wug_vault.wipe_header(move header)
     if attached.is_err() { return fault(6, "E_BEFORE_SEND") }
     if !req.modified_since.is_empty() {
         message.headers.set("If-Modified-Since", req.modified_since) ?? return fault(6, "E_BEFORE_SEND")
     }
-    if !req.body.is_empty() { message = message.with_json_body(req.body) }
+    if login {
+        message = message.with_bytes_body(std.bytes.of_str(req.body))
+    } else if !req.body.is_empty() { message = message.with_json_body(req.body) }
     // No Redirects, Retry or Bearer middleware. The outer task deadline
     // includes lookup; ClientTimeout alone starts after DNS resolution.
     let result: Result<http.ClientResponse, http.ClientError> = try {
@@ -61,13 +68,16 @@ priv fn curl_config(req: Request, url: str, header: std.Redacted<str>) -> std.by
         config.push_str("header = \"If-Modified-Since: ${curl_quoted(req.modified_since)}\"\n")
     }
     if !req.body.is_empty() {
-        config.push_str("header = \"Content-Type: application/json\"\n")
+        let mime = if header.expose().is_empty() { "application/x-www-form-urlencoded" } else { "application/json" }
+        config.push_str("header = \"Content-Type: $mime\"\n")
         config.push_str("data-raw = \"${curl_quoted(req.body)}\"\n")
     }
     // Header value is validated as printable ASCII without quotes/backslashes.
-    config.push_str("header = \"Authorization: ")
-    config.push_str(header.expose())
-    config.push_str("\"\n")
+    if !header.expose().is_empty() {
+        config.push_str("header = \"Authorization: ")
+        config.push_str(header.expose())
+        config.push_str("\"\n")
+    }
     config
 }
 
@@ -146,7 +156,11 @@ pub layer Live(session: wug_vault.Session, target: Target): Transport
         let backend = std.sys.Env.var("BSF_TRANSPORT") ?? "native"
         if backend != "native" && backend != "curl" { return fault(2, "E_TRANSPORT") }
         guarded(policy, req) { outgoing =>
-            let url = "${session.instance_url}/services/data/v${session.api_version}/${outgoing.path}"
+            let url = if outgoing.path == "userinfo" {
+                "${session.instance_url}/services/oauth2/userinfo"
+            } else {
+                "${session.instance_url}/services/data/v${session.api_version}/${outgoing.path}"
+            }
             let header = session.clone().bearer_header()
             if backend == "curl" {
                 curl_send(outgoing, url, move header)
@@ -155,4 +169,51 @@ pub layer Live(session: wug_vault.Session, target: Target): Transport
             }
         }
     }
+}
+
+// Share one HTTP pool across calls while binding a fresh policy per session.
+// No application needs to depend on the concrete networking or crypto APIs.
+pub service Gateway {
+    fn send(session: wug_vault.Session, target: Target, req: Request) -> Response
+    fn exchange(claims: JwsClaims, move key: std.Redacted<Vec<u8>>) -> Response
+}
+
+pub layer SalesCloud: Gateway
+    needs { std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random,
+        http.Client, std.tasks.Tasks, crypto.Crypto }
+{
+    fn send(session: wug_vault.Session, target: Target, req: Request) -> Response {
+        provide { Live(session, target) } { Transport.request(req) }
+    }
+
+    fn exchange(claims: JwsClaims, move key: std.Redacted<Vec<u8>>) -> Response {
+        let backend = std.sys.Env.var("BSF_TRANSPORT") ?? "native"
+        if !allowed_origin(claims.aud) || (backend != "native" && backend != "curl") {
+            let bytes = key.into_inner()
+            bytes.zeroize()
+            return fault(3, "E_LOGIN_ORIGIN")
+        }
+        let jwt = sign_rs256(claims, move key) ?? return fault(3, "E_SIGNING_KEY")
+        let req = Request { method: .Post, path: "token",
+            body: "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=" }
+        req.body.push(jwt.expose())
+        wug_vault.wipe_header(move jwt)
+        let url = "${claims.aud}/services/oauth2/token"
+        let reply = if backend == "curl" {
+            curl_send(req, url, std.Redacted.new(""))
+        } else {
+            native_send(req, url, std.Redacted.new(""))
+        }
+        req.body.zeroize()
+        if reply.status != 200 {
+            reply.body.zeroize()
+            if reply.exit != 0 { return reply }
+            return fault(3, "E_LOGIN_REFUSED")
+        }
+        reply
+    }
+}
+
+pub layer Bound(session: wug_vault.Session, target: Target): Transport needs { Gateway } {
+    fn request(req: Request) -> Response { Gateway.send(session, target, req) }
 }

@@ -1,0 +1,125 @@
+namespace bsf
+
+priv fn data_get(ctx: Context, name: str, id: str) -> wug_cli.Response
+    needs { sfdc_core.Transport }
+{
+    let lens = ctx.lens.object_for(name)
+    let fields = Vec.new<str>()
+    for field in lens.default_fields {
+        // Relationships are valid in SOQL but not in the SObject rows API.
+        if !field.contains(".") && !lens.hidden(field) { fields.push(field.clone()) }
+    }
+    // An empty selection tells REST to fetch everything.
+    if fields.is_empty() && !lens.default_fields.is_empty() { return problem(ctx, 2, "NO_VISIBLE_FIELDS") }
+    let reply = sfdc_api.get_record(name, id, fields)
+    if reply.exit != 0 { return failed(ctx, reply) }
+    let value = std.json.Value.parse(reply.body) ?? .Null
+    let .Object { keys, values } = value else { return problem(ctx, 7, "INVALID_RECORD_RESPONSE") }
+    let record = std.json.object()
+    for i in 0..keys.len() {
+        let field = keys.get(i)
+        if field == "attributes" || lens.hidden(field) { continue }
+        if !fields.is_empty() && fields.find_index({ f => std.text.eq_ignore_ascii_case(f, field) }).is_none() { continue }
+        record.push(field, values.get(i))
+    }
+    let response = ok(ctx, record.finish(), .{ rows: 1 })
+    if response.compact().len() >= ctx.lens.limits.max_output_bytes {
+        return problem(ctx, 2, "OUTPUT_LIMIT_TOO_SMALL")
+    }
+    response
+}
+
+priv fn data_single(action: sfdc_api.CompositeAction, name: str, key: str, input: DataInput) -> sfdc_core.Response
+    needs { sfdc_core.Transport }
+{
+    match action {
+        .Create => sfdc_api.create_record(name, input.records[0])
+        .Update => sfdc_api.update_record(name, key, input.records[0])
+        .Upsert { key: field, .. } => sfdc_api.upsert_record(name, .{ key: field.clone(), value: key.clone() }, input.records[0])
+        .Delete => sfdc_api.delete_record(name, key)
+    }
+}
+
+priv fn data_prefix(body: str, name: str) -> str fails { std.json.Bad } {
+    let doc = std.json.Cursor.new(body)
+    let prefix = ""
+    let seen = Set.new<str>()
+    loop {
+        let .Some(field) = doc.next_field()? else { break }
+        if !seen.insert(field.key_str()?) { return "" }
+        if field.key_eq("name") && !std.text.eq_ignore_ascii_case(field.value.as_str()?, name) { return "" }
+        if field.key_eq("keyPrefix") { prefix = field.value.as_str()? }
+    }
+    if !doc.at_end() || !seen.contains("name") { return "" }
+    prefix
+}
+
+// DELETE composite/sobjects has no object parameter. Resolve the prefix
+// from this org (custom objects differ across orgs) before sending any IDs.
+priv fn data_delete_batch(name: str, ids: [str], partial: bool) -> sfdc_core.Response
+    needs { sfdc_core.Transport }
+{
+    let reply = sfdc_api.describe(name)
+    if reply.exit != 0 { return reply }
+    let prefix = data_prefix(reply.body, name) ?? ""
+    if prefix.len() != 3 { return .{ exit: 5, code: "UNVERIFIED_OBJECT_PREFIX" } }
+    for id in ids {
+        if !id.starts_with(prefix) { return .{ exit: 2, code: "RECORD_TYPE_MISMATCH" } }
+    }
+    sfdc_api.composite(.Delete, ids, partial)
+}
+
+fn data_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+    needs { sfdc_core.Transport, std.sys.Fs, std.sys.Stdio }
+{
+    let count = call.operands.len()
+    if count == 0 || !schema_name(call.operands[0]) { return problem(ctx, 2, "INVALID_OBJECT") }
+    let name = call.operands[0]
+    let partial = call.switches.contains("--allow-partial")
+    if call.input.is_some() && (call.switches.contains("--stdin") || call.options.contains("--file")) {
+        return problem(ctx, 2, "INVALID_DATA_ARGUMENTS")
+    }
+    let supplied = call.input.is_some() || call.switches.contains("--stdin") || call.options.contains("--file")
+    let action: sfdc_api.CompositeAction = match call.spec.name {
+        "data get" if count == 2 && !supplied && !partial => return data_get(ctx, name, call.operands[1])
+        "data create" if count == 1 => .Create
+        "data update" if count <= 2 => .Update
+        "data delete" if count <= 2 => .Delete
+        "data upsert" if count >= 2 && count <= 3 && schema_name(call.operands[1]) =>
+            .Upsert { name: name.clone(), key: call.operands[1].clone() }
+        _ => return problem(ctx, 2, "INVALID_DATA_ARGUMENTS")
+    }
+    let addressed = if action is .Upsert { .. } { count == 3 } else { count == 2 }
+    let key = if addressed { call.operands[count - 1].clone() } else { "" }
+    let input = DataInput {}
+    if action is .Delete && addressed {
+        if supplied || partial { return problem(ctx, 2, "INVALID_DATA_ARGUMENTS") }
+    } else {
+        let .Some(text) = input_text(call) else { return problem(ctx, 2, "DATA_INPUT_REQUIRED") }
+        if !(data_parse(mut input, text, name, action) ?? false) {
+            let index = input.records.len()
+            let code = if index == 200 { "INVALID_BATCH_SIZE" } else { "INVALID_DATA_INPUT" }
+            let details = std.json.object()
+            details.push("index", std.json.Value.from_u64(index))
+            return wug_cli.failure(.Validation, .Some(ctx.org.clone()), .{
+                code, message: "Expected one record or a batch of 1–200 records. No writes sent.",
+                details: .Some(details.finish()),
+            }, .{})
+        }
+        if (!(action is .Create) && addressed == input.batch) || (partial && !input.batch) {
+            return problem(ctx, 2, "INVALID_DATA_ARGUMENTS")
+        }
+    }
+    let reply = if input.batch && action is .Delete {
+        data_delete_batch(name, input.records, partial)
+    } else if input.batch {
+        sfdc_api.composite(action, input.records, partial)
+    } else {
+        data_single(action, name, key, input)
+    }
+    if reply.exit != 0 && reply.code != "PARTIAL_FAILURE" && reply.code != "INVALID_COMPOSITE_RESPONSE" {
+        return failed(ctx, reply)
+    }
+    let id = if action is .Delete | .Update { key.clone() } else { "" }
+    data_result(ctx, reply, input.batch, id)
+}

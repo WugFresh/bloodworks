@@ -9,6 +9,12 @@ from .test_architecture_boundaries import dependency_graph
 # Exact, whitespace-insensitive declarations by manifest. Treat new sources,
 # callbacks, capabilities, grant chains and even field changes as review events.
 ALLOWED_AUTHORITY = {
+    "apps/bsf/package.blood": {
+        'Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }',
+        'Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }',
+        'Dep { name: "sfdc_core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }',
+        'Dep { name: "sfdc_api", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }',
+    },
     "pkg/sfdc_api/package.blood": {
         'Dep { name: "sfdc_core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }',
     },
@@ -29,6 +35,17 @@ def check_authority(root: Path, allowed=ALLOWED_AUTHORITY) -> None:
     for path in manifests:
         text = blood_text(path, manifest=True)
         rel = path.relative_to(root).as_posix()
+        if rel == "apps/bsf/package.blood" and "allow_ffi" in text:
+            # 0.0.30 requires direct root approval of both FFI layers.
+            # Approval is specific to the complete native transport bundle.
+            entry = blood_text(path.parent / "src/main.blood")
+            assert re.search(r"provide\s*\{[^}]*\bsfdc_core\.Native\b", entry), (
+                "allow_ffi requires the transport bundle"
+            )
+            assert all(
+                re.sub(r"\s+", "", block) in re.sub(r"\s+", "", text)
+                for block in allowed[rel]
+            ), "allow_ffi requires the complete transport dependencies"
         for declaration in allowed.get(rel, ()):
             # Match the entire reviewed block; never allow by dependency name alone.
             pattern = r"\s*".join(
@@ -70,6 +87,10 @@ def check_crypto(root: Path) -> None:
             assert not re.search(r"\bhttp\s*\.|\btls\s*\.(?!\s*awslc\b)", text), (
                 f"{path}: isolate HTTP and TLS in the transport adapter"
             )
+            if name == "bsf" and adapter.exists():
+                assert not re.search(r"\b(?:tls|crypto)\s*\.\s*awslc\b", text), (
+                    f"{path}: consume AWS-LC through the transport adapter"
+                )
         for block in re.findall(r"\bprovide\s*\{([^}]*)}", text):
             providers[name].update(re.findall(r"\b(crypto|tls)\.awslc\.Live\b", block))
             if adapter.exists() and re.search(r"\bsfdc_core\.(Native|AwsLc)\b", block):

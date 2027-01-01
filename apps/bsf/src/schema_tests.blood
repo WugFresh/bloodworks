@@ -1,0 +1,111 @@
+namespace bsf
+
+layer SliceHarness = { std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Stdio.Capture }
+
+fn slice_context() -> Context {
+    let org = wug_cli.Org { id: "00D000000000001AAA", tier: "sandbox", read_only: true }
+    let scope = sfdc_project.CacheScope {
+        instance_url: "https://example.my.salesforce.com", org_id: org.id.clone(),
+        user_id: "", api_version: "63.0",
+    }
+    let lens = sfdc_project.Lens { objects: [sfdc_project.ObjectLens {
+        name: "Account", domain_notes: "Prefer Name.", default_fields: ["Name", "Legacy__c", "Id"],
+        hidden_fields: ["Legacy*"], presets: [.{ name: "active", predicate: "Active__c = true" }],
+    }] }
+    Context { org, scope, lens, root: "", alias: "demo" }
+}
+
+fn use_slice_cache(mut ctx: Context) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/test")
+    std.sys.Env.Test.set("XDG_CACHE_HOME", "/cache")
+    std.sys.Env.Test.set("LOCALAPPDATA", "C:\\local")
+    ctx.scope.user_id = "005000000000001AAA"
+}
+
+const SLICE_ACCOUNT: str = r#"{"name":"Account","fields":[
+    {"name":"Id","type":"id"},{"name":"Legacy__c","type":"string"},
+    {"name":"Name","type":"string","updateable":true,"inlineHelpText":"discard"},
+    {"name":"OwnerId","type":"reference","relationshipName":"Owner","referenceTo":["User"]}
+],"childRelationships":[{"childSObject":"Contact","relationshipName":"Contacts","field":"AccountId"}]}"#
+
+fn run_schema(ctx: Context, args: [str]) -> wug_cli.Response
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let call = wug_cli.parse(args) ?? return issue(2, "USAGE")
+    schema_command(ctx, call)
+}
+
+test "schema command projects global matches and rejects malformed input without leaking it" {
+    let body = r#"{"sobjects":[{"name":"Lead"},{"name":"Account","queryable":true,"urls":{"api":"discard"}}]}"#
+    provide { SliceHarness, sfdc_core.StubTransport([.{ body }, .{ body: "{\"sobjects\":null}" }]) } {
+        let ctx = slice_context()
+        let result = run_schema(ctx, ["schema", "objects", "--match", "Acc"])
+        assert result.exit_code() == 0 && result.compact().contains(r#"[["Account",true]]"#)
+        assert !result.compact().contains("discard") && !result.compact().contains("Lead")
+        assert run_schema(ctx, ["schema", "objects", "--search", "Acc"]).exit_code() == 7
+        assert run_schema(ctx, ["schema", "field", "Account", "Name;bad"]).exit_code() == 2
+        assert sfdc_core.Recorder.calls() == 2
+    }
+}
+
+test "schema command curates before paging, honors explicit hidden fields and skips unidentified caches" {
+    let replies = Vec.filled<sfdc_core.Response>(6, .{ body: SLICE_ACCOUNT })
+    provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
+        let ctx = slice_context()
+        ctx.lens.limits.max_rows = 2
+        let result = run_schema(ctx, ["schema", "fields", "Account"])
+        assert result.exit_code() == 0 && result.compact().contains(r#"[["Name","string"],["Id","id"]]"#)
+        assert result.compact().contains(r#""domainNotes":"Prefer Name.""#)
+        assert result.compact().contains(r#""truncated":true"#) && !result.compact().contains("Legacy")
+        assert result.compact().contains(r#""next_cursor":"2""#)
+        let last = run_schema(ctx, ["schema", "fields", "Account", "--cursor", "2", "--limit", "1"])
+        assert last.compact().contains(r#"[["OwnerId","reference"]]"#) && last.compact().contains(r#""truncated":false"#)
+        let matched = run_schema(ctx, ["schema", "fields", "Account", "--match", "owner"])
+        assert matched.compact().contains(r#"[["OwnerId","reference"]]"#)
+        let hidden = run_schema(ctx, ["schema", "field", "Account.Legacy__c"])
+        assert hidden.exit_code() == 5 && !hidden.compact().contains("Legacy")
+        let revealed = run_schema(ctx, ["schema", "field", "Account", "Legacy__c", "--include-hidden"])
+        assert revealed.exit_code() == 0 && revealed.compact().contains("Legacy__c")
+        let detail = run_schema(ctx, ["schema", "field", "Account.Name"])
+        assert detail.compact().contains(r#""updateable":true"#) && !detail.compact().contains("discard")
+        assert sfdc_core.Recorder.calls() == 6
+    }
+}
+
+test "schema command uses scoped cached paths and refreshes only the source" {
+    let contact = r#"{"name":"Contact","fields":[{"name":"AccountId","type":"reference","relationshipName":"Account","referenceTo":["Account"]}]}"#
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: SLICE_ACCOUNT }, .{ body: contact }, .{ body: r#"{"name":"Contact","fields":[]}"# },
+    ]
+    provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
+        let ctx = slice_context()
+        use_slice_cache(mut ctx)
+        let rels = run_schema(ctx, ["schema", "rels", "Account"])
+        assert rels.compact().contains(r#"["Contacts","Contact",true]"#)
+        assert rels.compact().contains(r#"["Owner","User",false]"#)
+        let path = run_schema(ctx, ["schema", "path", "Contact", "User"])
+        assert path.exit_code() == 0 && path.compact().contains(r#""rows":2"#)
+        let typo = run_schema(ctx, ["schema", "field", "Account.Nmae"])
+        assert typo.exit_code() == 5 && typo.compact().contains(r#""didYouMean":["Name"]"#)
+        assert typo.compact().contains("bsf schema fields Account --match Name")
+        assert sfdc_core.Recorder.calls() == 2
+        let refreshed = run_schema(ctx, ["schema", "path", "Contact", "User", "--refresh"])
+        assert refreshed.exit_code() == 5 && sfdc_core.Recorder.calls() == 3
+    }
+}
+
+test "schema command byte caps retain the first omitted matching field" {
+    let suffix = "x".repeat(120)
+    let body = "{\"name\":\"Wide\",\"fields\":[{\"name\":\"A$suffix\",\"type\":\"string\"},{\"name\":\"B$suffix\",\"type\":\"string\"}]}"
+    provide { SliceHarness, sfdc_core.StubTransport([.{ body: body.clone() }, .{ body }]) } {
+        let ctx = slice_context()
+        ctx.lens.limits.max_output_bytes = 430
+        let first = run_schema(ctx, ["schema", "fields", "Wide"])
+        assert first.exit_code() == 0 && first.compact().len() < 430
+        assert first.compact().contains("A$suffix") && first.compact().contains(r#""next_cursor":"1""#)
+        let second = run_schema(ctx, ["schema", "fields", "Wide", "--cursor", "1"])
+        assert second.exit_code() == 0 && second.compact().contains("B$suffix")
+        assert run_schema(ctx, ["schema", "fields", "Wide", "--cursor", "1:"]).exit_code() == 2
+        assert sfdc_core.Recorder.calls() == 2
+    }
+}

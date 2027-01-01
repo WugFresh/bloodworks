@@ -1,0 +1,163 @@
+namespace bsf
+
+layer DataHarness = {
+    std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs
+}
+
+priv fn data_context() -> Context {
+    Context {
+        org: .{ id: "00D000000000001AAA", tier: "sandbox", read_only: false }
+        scope: .{ instance_url: "", org_id: "", user_id: "", api_version: "63.0" }
+        lens: .{}, root: "", alias: "test"
+    }
+}
+
+test "data get applies visible default fields and preserves exact JSON values" {
+    let ctx = data_context()
+    ctx.lens.objects.push(.{ name: "Account", default_fields: ["Name", "Legacy__c", "Owner.Name", "Amount__c"], hidden_fields: ["Legacy*"] })
+    let body = r#"{"attributes":{"type":"Account"},"Name":"Demo","Legacy__c":false,"Amount__c":9007199254740993.12300}"#
+    provide { DataHarness, sfdc_core.StubTransport([.{ body }]) } {
+        let .Some(call) = wug_cli.parse(["data", "get", "Account", "001000000000001"]) else { assert false; return }
+        let result = data_command(ctx, call)
+        assert result.exit_code() == 0
+        assert sfdc_core.Recorder.last().path == "sobjects/Account/001000000000001?fields=Name,Amount__c"
+        let value = std.json.Value.parse(result.compact())?.get("data")?
+        assert value.encode() == r#"{"Name":"Demo","Amount__c":9007199254740993.12300}"#
+    }
+}
+
+test "data single mutations share CLI stdin, file and MCP input handling" {
+    let ctx = data_context()
+    let id = "001000000000001"
+    let fields = r#"{"Name":"one\nline","Amount__c":123456789012345678.9000,"Parent__r":{"Key__c":"a"},"Date__c":null}"#
+    let replies: Vec<sfdc_core.Response> = [
+        .{ status: 201, body: r#"{"id":"001000000000001","success":true,"errors":[]}"# },
+        .{ status: 204 }, .{ status: 204 }, .{ status: 204 },
+    ]
+    provide { DataHarness, sfdc_core.StubTransport(move replies) } {
+        std.sys.Stdio.Capture.feed_text(fields)
+        let .Some(add) = wug_cli.parse(["data", "create", "Account", "--stdin"]) else { assert false; return }
+        let create = data_command(ctx, add)
+        assert create.exit_code() == 0 && create.compact().contains(id)
+        let post = sfdc_core.Recorder.last()
+        assert post.method == .Post && post.path == "sobjects/Account" && post.body == fields
+        std.sys.write_text("record", fields)?
+        let .Some(edit) = wug_cli.parse(["data", "update", "Account", id.clone(), "--file", "record"]) else { assert false; return }
+        let update = data_command(ctx, edit)
+        assert update.exit_code() == 0 && update.compact().contains(id)
+        let patch = sfdc_core.Recorder.last()
+        assert patch.method == .Patch && patch.path == "sobjects/Account/$id" && patch.body == fields
+        let .Some(upsert) = wug_cli.parse_tool("bsf_data", "data upsert", ["Account", "Key__c", "one + two"]) else { assert false; return }
+        upsert.input = .Some(fields.clone())
+        assert data_command(ctx, upsert).exit_code() == 0
+        let req = sfdc_core.Recorder.last()
+        assert req.path == "sobjects/Account/Key__c/one%20%2B%20two" && req.body == fields
+        let .Some(remove) = wug_cli.parse(["data", "delete", "Account", id.clone()]) else { assert false; return }
+        let delete = data_command(ctx, remove)
+        assert delete.exit_code() == 0
+        assert sfdc_core.Recorder.last().method == .Delete && sfdc_core.Recorder.last().body.is_empty()
+        assert sfdc_core.Recorder.calls() == 4 && std.sys.Stdio.Capture.stdout_text()? == ""
+    }
+}
+
+test "data partial HTTP 200 returns ordered record diagnostics without server prose" {
+    let body = r#"[{"success":true,"id":"001000000000001"},{"success":false,"errors":[{"message":"private value","statusCode":"BAD_FIELD","fields":["Name"]}]}]"#
+    provide { DataHarness, sfdc_core.StubTransport([.{ body }]) } {
+        let .Some(call) = wug_cli.parse_tool("bsf_data", "data create", ["Account"]) else { assert false; return }
+        call.input = .Some("{\"Name\":\"A\"}\r\n{\"Amount__c\":9007199254740993.1000}\r\n")
+        let result = data_command(data_context(), call)
+        let req = sfdc_core.Recorder.last()
+        assert req.body == r#"{"allOrNone":true,"records":[{"attributes":{"type":"Account"},"Name":"A"},{"attributes":{"type":"Account"},"Amount__c":9007199254740993.1000}]}"#
+        assert result.exit_code() == 8 && !result.compact().contains("private value")
+        let error = std.json.Value.parse(result.compact())?.get("error")?
+        assert error.get("code")? == .Str("PARTIAL_FAILURE") && error.get("retryable")? == .Bool(false)
+        let items = error.get("details")?
+        assert items.at(0)?.get("id")? == .Str("001000000000001")
+        assert items.at(1)?.encode() == r#"{"index":1,"success":false,"errors":[{"statusCode":"BAD_FIELD","fields":["Name"]}]}"#
+    }
+}
+
+test "data array update, upsert and delete honor explicit partial mode" {
+    let ctx = data_context()
+    let replies = Vec.filled<sfdc_core.Response>(4, .{ body: r#"[{"success":true}]"# })
+    replies[2].body = r#"{"name":"Account","keyPrefix":"001"}"#
+    provide { DataHarness, sfdc_core.StubTransport(move replies) } {
+        let .Some(update) = wug_cli.parse_tool("bsf_data", "data update", ["Account", "--allow-partial"]) else { assert false; return }
+        update.input = .Some(r#"[{"Id":"001000000000001","Name":"New","attributes":{"type":"Account"}}]"#)
+        assert data_command(ctx, update).exit_code() == 0
+        assert sfdc_core.Recorder.last().body == r#"{"allOrNone":false,"records":[{"attributes":{"type":"Account"},"Id":"001000000000001","Name":"New"}]}"#
+        let .Some(upsert) = wug_cli.parse_tool("bsf_data", "data upsert", ["Account", "Key__c"]) else { assert false; return }
+        upsert.input = .Some(r#"[{"Key__c":1234567890123456789}]"#)
+        assert data_command(ctx, upsert).exit_code() == 0
+        assert sfdc_core.Recorder.last().path == "composite/sobjects/Account/Key__c"
+        let .Some(delete) = wug_cli.parse_tool("bsf_data", "data delete", ["Account", "--allow-partial"]) else { assert false; return }
+        delete.input = .Some(r#"[{"Id":"001000000000001"}]"#)
+        assert data_command(ctx, delete).exit_code() == 0
+        assert sfdc_core.Recorder.last().path == "composite/sobjects?ids=001000000000001&allOrNone=false"
+    }
+}
+
+test "data batch delete verifies every object prefix even when partial writes are allowed" {
+    let description = r#"{"name":"Account","keyPrefix":"001"}"#
+    provide { DataHarness, sfdc_core.StubTransport([.{ body: description }, .{ body: "{}" }]) } {
+        let .Some(call) = wug_cli.parse_tool("bsf_data", "data delete", ["Account", "--allow-partial"]) else { assert false; return }
+        call.input = .Some(r#"["001000000000001","003000000000002"]"#)
+        assert data_command(data_context(), call).exit_code() == 2
+        assert sfdc_core.Recorder.last().path == "sobjects/Account/describe"
+        assert data_command(data_context(), call).exit_code() == 5
+        assert sfdc_core.Recorder.last().method == .Get && sfdc_core.Recorder.calls() == 2
+    }
+}
+
+test "data rejects malformed or ambiguous batches before any mutation" {
+    let cases: Vec<(str, Vec<str>, str)> = [
+        ("data create", ["Account"], "[]"),
+        ("data create", ["Account"], "{}{}"),
+        ("data create", ["Account"], "{}\n{}\n{"),
+        ("data create", ["Account"], "[{},null]"),
+        ("data create", ["Account"], r#"[{},{"attributes":{"type":"Contact"}}]"#),
+        ("data create", ["Account"], r#"[{"name":"A","N\u0061me":"B"}]"#),
+        ("data create", ["../Account"], "[{}]"),
+        ("data update", ["Account"], r#"{"Name":"no id"}"#),
+        ("data update", ["Account"], r#"[{"Id":"001000000000001"},{"Id":"bad"}]"#),
+        ("data update", ["Account", "001000000000001"], r#"[{"Id":"001000000000001"}]"#),
+        ("data upsert", ["Account", "Ext__c"], r#"[{"Ext__c":"ok"},{"Ext__c":null}]"#),
+        ("data upsert", ["Account", "Ext__c", "key"], r#"[{"Ext__c":"key"}]"#),
+        ("data delete", ["Account"], r#"["001000000000001","invalid"]"#),
+        ("data delete", ["Account", "001000000000001"], "[]"),
+        ("data get", ["Account", "001000000000001"], "{}"),
+    ]
+    provide { DataHarness, sfdc_core.StubTransport([]) } {
+        for example in cases {
+            let .Some(call) = wug_cli.parse_tool("bsf_data", example.0, example.1) else { assert false; return }
+            call.input = .Some(example.2.clone())
+            assert data_command(data_context(), call).exit_code() == 2
+        }
+        assert sfdc_core.Recorder.calls() == 0
+    }
+}
+
+test "data enforces 200 records without chunking and fails closed on ambiguous outcomes" {
+    let results = Vec.filled<str>(200, r#"{"success":true}"#)
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: "[${std.text.join(results, ",")}]" },
+        .{ body: "[]", intent_id: "example" },
+        .{ body: r#"[{"success":true,"success":false}]"# },
+        .{ exit: 4, code: "E_PROD_WRITE_BLOCKED" },
+    ]
+    provide { DataHarness, sfdc_core.StubTransport(move replies) } {
+        let .Some(call) = wug_cli.parse_tool("bsf_data", "data create", ["Account", "--allow-partial"]) else { assert false; return }
+        call.input = .Some("{}\n".repeat(201))
+        assert data_command(data_context(), call).exit_code() == 2
+        assert sfdc_core.Recorder.calls() == 0
+        call.input = .Some("{}\n".repeat(200))
+        let result = data_command(data_context(), call)
+        assert result.exit_code() == 0 && std.json.Value.parse(result.compact())?.get("data")?.len() == 200
+        call.input = .Some("[{}]")
+        let unknown = data_command(data_context(), call)
+        assert unknown.exit_code() == 77 && unknown.compact().contains("example")
+        assert data_command(data_context(), call).exit_code() == 77
+        assert data_command(data_context(), call).exit_code() == 4
+        assert sfdc_core.Recorder.calls() == 4
+    }
+}

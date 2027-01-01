@@ -1,0 +1,107 @@
+namespace bsf
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Orientation {
+    alias: str
+    api_version: str
+    daily_api_remaining: u64
+    daily_api_max: u64
+    package_dirs: Vec<str>
+    domain_notes: str
+    presets: u64
+    allow_anonymous_apex: bool
+}
+
+fn preset_count(lens: sfdc_project.Lens) -> u64 {
+    let count = 0u64
+    for object in lens.objects { count += object.presets.len() }
+    count
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct PublicOrg {
+    alias: str
+    org_id: str
+    instance_url: str
+}
+
+priv fn public_orgs(body: str) -> Vec<PublicOrg> fails { std.json.Bad } {
+    let result = std.json.Cursor.new(body).field("result")?
+    let items = Vec.new<PublicOrg>()
+    let seen = Set.new<str>()
+    for key in ["nonScratchOrgs", "scratchOrgs", "sandboxes", "devHubs", "other"] {
+        let .Some(list) = result.opt_field(key)? else { continue }
+        loop {
+            let .Some(org) = list.next_elem()? else { break }
+            let id = org.str_or("orgId", "")?
+            let url = org.str_or("instanceUrl", "")?
+            let alias = org.str_or("alias", "")?
+            if !sfdc_core.valid_org_id(id) || !sfdc_core.allowed_origin(url) || !seen.insert(id.clone()) { continue }
+            items.push(.{ alias: if wug_cli.is_api_name(alias) { alias } else { "" }, org_id: id, instance_url: url })
+            if items.len() == 100 { return items }
+        }
+    }
+    items
+}
+
+// Never forward sf's JSON; even org list can contain authorization fields.
+fn list_orgs() -> wug_cli.Response needs { std.sys.Process } {
+    let cmd = std.sys.command("sf")
+    for part in ["org", "list", "--skip-connection-status", "--json"] { std.sys.arg(mut cmd, part) }
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let output = std.sys.Process.run_status(cmd) ?? return issue(3, "E_SF_BRIDGE")
+    let entries: Option<Vec<PublicOrg>> = if !output.timed_out && output.status is .Code { code: 0 } {
+        try public_orgs(output.stdout)
+    } else { .None }
+    output.stdout.zeroize()
+    let .Some(items) = entries else { return issue(3, "E_SF_BRIDGE") }
+    let data = std.json.Value.parse(std.json.encode(items)) ?? return issue(7, "E_ORG_LIST")
+    wug_cli.success(.None, move data, .{ rows: items.len(), truncated: items.len() == 100 })
+}
+
+fn org_command(ctx: Context, name: str) -> wug_cli.Response needs { sfdc_core.Transport, std.sys.Fs } {
+    if name == "org list" || name == "org display" {
+        let org = PublicOrg { alias: ctx.alias.clone(), org_id: ctx.org.id.clone(), instance_url: ctx.scope.instance_url.clone() }
+        let text = if name == "org list" { "[${std.json.encode(org)}]" } else { std.json.encode(org) }
+        return ok(ctx, std.json.Value.parse(text) ?? .Null, .{ rows: 1 })
+    }
+    if name != "ctx" && name != "org limits" { return issue(2, "USAGE") }
+    let reply = sfdc_api.limits()
+    if reply.exit != 0 { return failed(ctx, reply) }
+    let limits = std.json.Cursor.new(reply.body)
+    let daily = limits.field("DailyApiRequests") ?? return problem(ctx, 7, "E_LIMITS")
+    let remaining = daily.field("Remaining") ?? return problem(ctx, 7, "E_LIMITS")
+    let maximum = daily.field("Max") ?? return problem(ctx, 7, "E_LIMITS")
+    if name == "org limits" {
+        let map = Map.new<str, Vec<u64>>()
+        loop {
+            let field = limits.next_field() ?? return problem(ctx, 7, "E_LIMITS")
+            let .Some(entry) = field else { break }
+            let key = entry.key_str() ?? continue
+            if !schema_name(key) { continue }
+            let left = entry.value.field("Remaining") ?? continue
+            let cap = entry.value.field("Max") ?? continue
+            map.insert(move key, [left.as_u64() ?? continue, cap.as_u64() ?? continue])
+        }
+        let data = std.json.Value.parse(std.json.encode(map)) ?? return problem(ctx, 7, "E_LIMITS")
+        return ok(ctx, move data, .{ rows: map.len() })
+    }
+    let dirs = Vec.new<str>()
+    if std.sys.Fs.exists(std.path.join(ctx.root, "sfdx-project.json")) ?? false {
+        let project = sfdc_project.load_project(ctx.root) ?? return problem(ctx, 2, "E_PROJECT")
+        dirs = project.package_directories()
+    }
+    let notes = ctx.lens.domain_notes
+    let summary = Orientation {
+        alias: ctx.alias.clone(), api_version: ctx.scope.api_version.clone(),
+        daily_api_remaining: remaining.as_u64() ?? return problem(ctx, 7, "E_LIMITS"),
+        daily_api_max: maximum.as_u64() ?? return problem(ctx, 7, "E_LIMITS"),
+        package_dirs: dirs,
+        domain_notes: notes[0..notes.floor_char_boundary(std.num.min(notes.len(), 160))].clone(),
+        presets: preset_count(ctx.lens), allow_anonymous_apex: ctx.lens.policy_for(ctx.org.id).allow_anonymous_apex,
+    }
+    ok(ctx, std.json.Value.parse(std.json.encode(summary)) ?? .Null, .{ truncated: notes.len() > 160 })
+}

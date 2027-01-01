@@ -1,0 +1,267 @@
+namespace bsf
+
+// The object shorthand uses only validated lens expressions. Never splice
+// presets into caller-supplied SOQL (which can contain its own WHERE/LIMIT).
+priv fn lens_query(ctx: Context, call: wug_cli.Invocation) -> Option<str> {
+    if call.operands.len() != 1 || !schema_name(call.operands[0]) { return .None }
+    let object = ctx.lens.object_for(call.operands[0])
+    let fields = Vec.new<str>()
+    let seen = Set.new<str>()
+    for field in object.default_fields {
+        if !object.hidden(field) && seen.insert(std.text.ascii_lower_str(field)) { fields.push(field.clone()) }
+    }
+    if fields.is_empty() {
+        if call.switches.contains("--select-defaults") || object.hidden("Id") { return .None }
+        fields.push("Id")
+    }
+    let selection = std.text.join(fields, ",")
+    let soql = "SELECT $selection FROM ${object.name}"
+    if call.options.lookup("--preset") is .Some(name) {
+        let condition = object.preset(name)?
+        soql.push(" WHERE $condition")
+    }
+    .Some(soql)
+}
+
+priv fn query_text(ctx: Context, call: wug_cli.Invocation) -> Option<str>
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    let source = call.input.is_some() || call.switches.contains("--stdin") || call.options.contains("--file")
+    if source && !call.operands.is_empty() { return .None }
+    if call.switches.contains("--select-defaults") || call.options.contains("--preset") {
+        return lens_query(ctx, call)
+    }
+    if source { return input_text(call) }
+    if call.operands.len() != 1 { return .None }
+    if schema_name(call.operands[0]) { return lens_query(ctx, call) }
+    .Some(call.operands[0].clone())
+}
+
+// Recognize only a flat SELECT list. Expressions, subqueries, relationship
+// paths and aliases are Salesforce's to validate, not cache misses.
+priv struct Projection {
+    object: str,
+    fields: Vec<str>,
+    offsets: Vec<u64>,
+}
+
+priv fn query_projection(soql: str) -> Option<Projection> {
+    let pos = 0u64
+    let fields = Vec.new<str>()
+    let offsets = Vec.new<u64>()
+    let want_field = true
+    let want_object = false
+    let first = true
+    loop {
+        while pos < soql.len() && std.text.is_ascii_space(soql.byte(pos)) { pos += 1 }
+        if pos == soql.len() { return .None }
+        if !first && !want_field && !want_object && soql.byte(pos) == ',' {
+            pos += 1
+            want_field = true
+            continue
+        }
+        let start = pos
+        while pos < soql.len() && (std.text.is_ascii_alnum(soql.byte(pos)) || soql.byte(pos) == '_') { pos += 1 }
+        if pos == start { return .None }
+        let word = soql[start..pos].clone()
+        if !schema_name(word) { return .None }
+        if first {
+            if !std.text.eq_ignore_ascii_case(word, "select") { return .None }
+            first = false
+        } else if want_object {
+            if pos < soql.len() && !std.text.is_ascii_space(soql.byte(pos)) { return .None }
+            return .Some(Projection { object: word, fields, offsets })
+        } else if want_field {
+            fields.push(move word)
+            offsets.push(start)
+            want_field = false
+        } else {
+            if !std.text.eq_ignore_ascii_case(word, "from") { return .None }
+            want_object = true
+        }
+    }
+}
+
+priv fn preflight(ctx: Context, soql: str, selection: Projection) -> Option<wug_cli.Response>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let desc = cached_schema(ctx, selection.object)?
+    let lens = ctx.lens.object_for(selection.object)
+    for i in 0..selection.fields.len() {
+        let field = selection.fields[i]
+        // Curation isn't an authorization mechanism: explicit SOQL may
+        // select a hidden field, but suggestions never disclose hidden names.
+        if sfdc_project.schema_field(desc, field, [], true).is_some() { continue }
+        let span = wug_cli.Span { line: 1, col: 1 }
+        for j in 0..selection.offsets[i] {
+            if soql.byte(j) == '\n' { span.line += 1; span.col = 1 } else { span.col += 1 }
+        }
+        return .Some(missing_field(ctx, desc, field, lens.hidden_fields, .Some(span)))
+    }
+    .None
+}
+
+// Opaque to callers; never contains the SOQL or a full URL. sfdc_api
+// validates the relative locator and binds it to the session's own origin.
+priv fn query_cursor(text: str) -> Option<sfdc_api.QueryCursor> {
+    if text.len() > 533 { return .None }
+    let parts = text.split(":")
+    if parts.len() != 2 { return .None }
+    let skip = slice_number(parts[0])?
+    if !parts[1].starts_with("query/") && !parts[1].starts_with("queryAll/") {
+        if !parts[1].is_empty() || skip == 0 { return .None }
+    }
+    .Some(.{ skip, locator: parts[1].clone() })
+}
+
+// Preserve insertion order, JSON nulls and decimal precision. The union of
+// column names can grow in later rows (e.g. polymorphic references). Guard
+// sparse inputs before allocating a dense grid of mostly missing cells.
+priv fn query_grid(records: [std.json.Value], count: u64, budget: u64) -> Option<SliceGrid> {
+    let grid = SliceGrid { cols: [] }
+    let indices = Map.new<str, u64>()
+    for i in 0..count {
+        let .Object { keys, .. } = records[i] else { return .None }
+        for j in 0..keys.len() {
+            let key = keys.get(j)
+            if indices.contains(key) { continue }
+            indices.insert(key.clone(), grid.cols.len())
+            grid.cols.push(key.clone())
+            if grid.cols.len() > budget / count { return .None }
+        }
+    }
+    for i in 0..count {
+        let .Object { keys, values } = records[i] else { return .None }
+        let row = Vec.filled<std.json.Value>(grid.cols.len(), .Null)
+        for j in 0..keys.len() {
+            let index = indices.lookup(keys.get(j))?
+            row[index] = values.get(j).clone()
+        }
+        grid.rows.push(move row)
+    }
+    .Some(grid)
+}
+
+// Re-evaluate only when the final envelope has to discard a suffix of a
+// server page. Don't flag unfinished subqueries in rows not yet returned.
+priv fn query_unfinished(value: std.json.Value) -> bool {
+    if value is .Object { values, .. } {
+        if value.get_view("records").is_some() && ((value.get("done") ?? .Null) == .Bool(false)
+            || !(value.get("nextRecordsUrl") ?? .Null).is_null()) { return true }
+        for i in 0..values.len() {
+            if query_unfinished(values.get(i)) { return true }
+        }
+    } else if value is .List { items } {
+        for i in 0..items.len() {
+            if query_unfinished(items.get(i)) { return true }
+        }
+    }
+    false
+}
+
+priv struct QueryBatch {
+    records: Vec<std.json.Value> = [],
+    starts: Vec<(u64, sfdc_api.QueryCursor)> = [],
+    total: u64 = 0,
+    unfinished: bool = false,
+    next: Option<sfdc_api.QueryCursor> = .None,
+}
+
+priv fn query_result(ctx: Context, batch: QueryBatch) -> wug_cli.Response {
+    let budget = ctx.lens.limits.max_output_bytes
+    let count = batch.records.len()
+    loop {
+        let next = batch.next.clone()
+        let unfinished = batch.unfinished
+        if count < batch.records.len() {
+            for start in batch.starts {
+                if start.0 > count { break }
+                next = .Some(.{ locator: start.1.locator.clone(), skip: start.1.skip + (count - start.0) })
+            }
+            unfinished = false
+            for i in 0..count {
+                if query_unfinished(batch.records[i]) { unfinished = true; break }
+            }
+        }
+        let meta = wug_cli.Meta {
+            rows: count, total: .Some(batch.total), truncated: next.is_some(), truncated_subqueries: unfinished,
+        }
+        if next is .Some(cursor) { meta.next_cursor = .Some("${cursor.skip}:${cursor.locator}") }
+        if query_grid(batch.records, count, budget) is .Some(grid) {
+            let result = grid_reply(ctx, grid, move meta)
+            if result.compact().len() < budget { return result }
+        }
+        if count <= 1 { return problem(ctx, 2, "OUTPUT_LIMIT_TOO_SMALL") }
+        count /= 2
+    }
+}
+
+// Keep a checkpoint per server page, so even a cutoff caused by the final
+// tuple envelope (rather than the REST byte budget) has a lossless resume.
+priv fn query_pages(ctx: Context, soql: str, opts: sfdc_api.QueryOptions, selection: Option<Projection>) -> wug_cli.Response
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let batch = QueryBatch {}
+    let request = opts.clone()
+    request.max_pages = 1
+    let visited = Set.new<str>()
+    for i in 0..opts.max_pages {
+        if !visited.insert(request.cursor.locator.clone()) { return problem(ctx, 7, "QUERY_CURSOR_LOOP") }
+        let page = sfdc_api.query(soql, request)
+        if page.response.exit != 0 {
+            if selection is .Some(simple) { forget_schema(ctx, simple.object, page.response) }
+            return failed(ctx, page.response)
+        }
+        let .Ok(records) = try std.json.decode<Vec<std.json.Value>>(page.response.body) else {
+            return problem(ctx, 7, "INVALID_QUERY_RESPONSE")
+        }
+        if i == 0 { batch.total = page.total_size }
+        batch.starts.push((batch.records.len(), request.cursor.clone()))
+        for record in move records {
+            let .Object { keys, .. } = record else { return problem(ctx, 7, "INVALID_QUERY_RESPONSE") }
+            let names = Set.new<str>()
+            for j in 0..keys.len() {
+                if !names.insert(keys.get(j).clone()) { return problem(ctx, 7, "INVALID_QUERY_RESPONSE") }
+            }
+            batch.records.push(move record)
+        }
+        batch.unfinished = batch.unfinished || page.truncated_subqueries
+        batch.next = page.next_cursor
+        let .Some(next) = batch.next else { break }
+        if next.locator == request.cursor.locator {
+            // A local cutoff retains the current page and advances its skip.
+            // A server loop instead restarts this locator at row zero.
+            if next.skip == 0 && page.rows > 0 { return problem(ctx, 7, "QUERY_CURSOR_LOOP") }
+            if batch.records.is_empty() { return problem(ctx, 2, "OUTPUT_LIMIT_TOO_SMALL") }
+            break
+        }
+        if visited.contains(next.locator) { return problem(ctx, 7, "QUERY_CURSOR_LOOP") }
+        request.max_rows -= page.rows
+        request.max_bytes -= page.response.body.len()
+        if request.max_rows == 0 || request.max_bytes < 2 { break }
+        request.cursor = next.clone()
+    }
+    query_result(ctx, batch)
+}
+
+fn query_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let rows: Option<u64> = .None
+    if call.options.lookup("--limit") is .Some(text) {
+        rows = slice_number(text)
+        if (rows ?? 0) == 0 { return problem(ctx, 2, "INVALID_LIMIT") }
+    }
+    let opts = sfdc_api.QueryOptions.from_lens(ctx.lens, rows)
+    opts.include_deleted = call.switches.contains("--include-deleted") || call.switches.contains("--query-all")
+    if call.options.lookup("--cursor") is .Some(text) {
+        opts.cursor = query_cursor(text) ?? return problem(ctx, 2, "INVALID_QUERY_CURSOR")
+    }
+    let soql = query_text(ctx, call) ?? return problem(ctx, 2, "INVALID_QUERY_INPUT")
+    if soql.trim().is_empty() { return problem(ctx, 2, "INVALID_QUERY_INPUT") }
+    let selection = query_projection(soql)
+    if selection is .Some(simple) && opts.cursor.locator.is_empty() {
+        if preflight(ctx, soql, simple) is .Some(error) { return error }
+    }
+    query_pages(ctx, soql, opts, selection)
+}

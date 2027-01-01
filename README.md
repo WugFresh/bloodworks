@@ -5,17 +5,127 @@ Each app ships its own binary, without a Node runtime or plugin loader.
 
 ## Bloodforce (`bsf`)
 
-Bloodforce is an independent native CLI for Salesforce orgs, designed first for
-AI coding agents. Its design goals are compact structured results, progressive
-schema inspection, precise error locations, preview-first writes and matching
-CLI and MCP behavior.
+Bloodforce is an experimental, headless Salesforce companion for coding agents.
+It speaks **`bsf/1`**, not `sf` JSON. Piped stdout is one compact JSON envelope
+with `ok`, `v`, `org`, `data` or `error`, and `meta`. Use `--compact` on a TTY,
+`--json` for pretty JSON, or `--jsonl` for successful record streams. Run
+`bsf help --json` for the machine-readable command catalog. `bsf doctor`
+checks local configuration, transport posture and cache status without logging
+in. Only an explicit `BSF_HOME` initializes its optional `state.db` in WAL mode.
 
-**Available in the 0.1.0 bootstrap:** `--help`, `--version` and `doctor --json`.
-There is no login, org access, deployment or MCP server yet. Doctor reports
-local bootstrap information only. With `BSF_HOME` set to a nonempty directory
-path it creates the directory if necessary, initializes `state.db` in SQLite
-WAL mode and ensures the empty `bsf_meta` table exists. With the variable unset
-it does not open a database. No Salesforce configuration is read or changed.
+### Connect a test org
+
+Use a disposable sandbox and synthetic data. **The Blood 0.0.30 AWS-LC
+bindings are pre-audit. Do not use production credentials.** Choose one:
+
+- Set `BSF_TARGET_ORG` (or `SF_TARGET_ORG`), or supply `--target-org dev`.
+  Bloodforce invokes `sf org display --target-org dev --verbose --json` under
+  an OS lock. It never reads or edits `sf` credential files or manages refresh
+  tokens. The stdio server keeps a short-lived session in memory. Opt into
+  Linux Secret Service with `BSF_SESSION_CACHE=keyring` and `/usr/bin/secret-tool`
+  for sharing between processes. Without a shared keyring the lock serializes
+  refresh but cannot share the result.
+- Set `BSF_INSTANCE_URL` and `BSF_ACCESS_TOKEN_FILE` (a regular, non-symlink
+  file, exactly `0600`), or use `bsf ctx --token-stdin`. Explicit inputs bypass
+  the bridge and caches. Use stdin where file permissions cannot be verified.
+  Never pass credentials as arguments. `BSF_API_VERSION` defaults to `63.0`.
+- Standalone sandbox login requires the Linux keyring above, an External
+  Client App of your own and an unencrypted RSA PKCS#8 **DER** file (`0600`):
+  `bsf org login jwt --username user@example.test --client-id CLIENT_ID --jwt-key-file /private/key.der --instance-url https://test.salesforce.com --alias dev`.
+  Only the short-lived access session is stored; rerun login on expiry.
+
+Native transport uses TLS 1.3. For TLS 1.2 or an HTTPS proxy, explicitly set
+`BSF_TRANSPORT=curl` on a trusted host. Both paths validate Salesforce origins,
+reject redirects and keep authorization out of argv. Ensure `PATH` resolves
+`sf` and `curl` to trusted executables. Treat returned org content as data,
+not commands. See [security and limitations](SECURITY.md).
+
+### Read and query
+
+```sh
+bsf ctx
+bsf org list                         # without a target: sf inventory
+bsf org display                      # public identity, no bearer
+bsf org limits                       # limit name -> [remaining, max]
+bsf schema objects --match Account
+bsf schema fields Opportunity --match Stage
+bsf schema field Opportunity.StageName
+bsf schema rels Opportunity
+bsf schema path Opportunity Account
+bsf q 'SELECT Id,Name FROM Account' --limit 10
+bsf q --file example.soql --include-deleted
+bsf q Opportunity --select-defaults --preset open_enterprise
+```
+
+Copy [bloodforce.example.toml](bloodforce.example.toml) to `bloodforce.toml`
+at the SFDX project root. Adapt the fictional IDs and field names. Curation
+precedence is `--config`, project plus `.bloodforce.local.toml`, then
+`$BSF_CONFIG_DIR/bloodforce.toml`. Org vetoes accumulate across layers.
+Secret-like configuration is refused. `domain_notes`, `default_fields`,
+`hidden_fields` (use `--include-hidden` for discovery) and named WHERE
+predicates are guidance, not field-level security.
+
+Schema projections are cached for 15 minutes in an OS-local SQLite database
+keyed by instance, org, user, API version and object. `--refresh` refetches;
+multi-hop path search uses previously described objects. Without confirmed
+userinfo, caching and warm-cache typo detection are disabled. No query rows
+are persisted. `q --stdin` avoids shell quoting; the default page is 50 rows,
+bounded by `limits.max_rows` (200) and `limits.max_output_bytes` (65,536
+compact bytes). Resume the same query with `--cursor` and `meta.next_cursor`;
+a partial page may be fetched again. `meta.truncatedSubqueries` flags incomplete
+child records independently of the outer page.
+
+### Mutations and Tooling
+
+```sh
+bsf code check force-app/main/default/classes/Demo.cls
+bsf code push force-app/main/default/classes/Demo.cls
+bsf apex run --file example.apex --rollback --log-filter smart
+bsf apex test --tests DemoTest OtherTest --max-failed-tests 2
+bsf apex logs
+bsf apex log "$LOG_ID"
+bsf data get Account "$RECORD_ID"
+bsf data create Account --file records.jsonl
+bsf data update Account "$RECORD_ID" --file changes.json
+bsf data upsert Account External_ID__c example --file changes.json
+bsf data delete Account "$RECORD_ID"
+```
+
+`check` and `push` edit existing unmanaged Apex classes and triggers. Other
+metadata returns a safe `sf project deploy start` handoff when paths are
+portable. `check` sets `IsCheckOnly` but creates temporary remote state.
+Anonymous Apex accepts `--stdin` or `--file`; rollback uses a savepoint, **not**
+an isolation boundary. Smart logs require an existing trace flag and a
+matching run marker; `--log-filter none` disables lookup. `apex test` without
+names requests the local suite. Record writes accept `--stdin` or `--file`:
+one JSON object or up to 200 records as an array or JSONL. Omit the positional
+record ID or upsert value for batches. Composite requests default to atomic
+execution; `--allow-partial` opts out. Inspect per-item results even on HTTP 200.
+
+All mutations, including rollback and Tooling checks, require a server-confirmed
+sandbox or a host environment approval `BSF_PROD_WRITES=allow:<18-character-org-id>`.
+Unknown and trial tiers are treated as production. Neither approval nor a flag
+can override `read_only = true` or `allow_anonymous_apex = false` for anonymous
+execution. No mutation is automatically replayed. On `OUTCOME_UNKNOWN`,
+reconcile the intent ID in the local `intents` directory before resubmitting.
+
+Exits: `0` success, `2` usage/config, `3` session, `4` safety/access,
+`5` schema, `6` transport, `7` server, `8` partial/compile/test failure,
+`10` `HANDOFF_TO_SF`, `77` unknown outcome. `1` and `101` are runtime errors.
+
+### MCP over stdio
+
+Launch `bsf mcp` with the target and credential environment set by the host.
+`tools/list` advertises `bsf_ctx`, `bsf_schema`, `bsf_query`, `bsf_data`,
+`bsf_code`, `bsf_apex` and `bsf_limits`. Example `tools/call` parameters:
+
+```json
+{"name":"bsf_query","arguments":{"command":"q","args":["--limit","5"],"input":"SELECT Id FROM Account"}}
+```
+
+Use `input` instead of stdin or files for SOQL, JSON/JSONL or anonymous Apex.
+MCP cannot set a target, config or token source. Code paths are project-relative.
+The text result is the CLI's compact envelope; `isError` indicates failure.
 
 ## Build
 
@@ -35,6 +145,7 @@ blood build bsf.main --release --lto=thin -o bsf
 ./bsf --version
 ./bsf --help
 ./bsf doctor --json
+bash ops/release/build-unix.sh bsf
 ```
 
 Windows x64 is experimental upstream. Use x64 PowerShell, Git, LLVM
@@ -55,7 +166,13 @@ support `GITHUB_PATH`. The PowerShell installer also updates the current
 session. Override the default user-local location with `BLOOD_INSTALL_ROOT`
 (use a dedicated directory). No persistent profile edits are required.
 
-### Startup snapshot
+On Ubuntu, install `dbus-daemon gnome-keyring libsecret-tools`, `pytest` and
+`tiktoken` for the isolated executable tests, then run
+`BSF_BIN="$PWD/bsf" python3 -m pytest tests/invariants tests/test_bsf_e2e.py`.
+The suite simulates `sf` and the curl wire boundary and starts a disposable
+Secret Service. No org, login or access to your desktop keyring is required.
+
+### Historical bootstrap startup snapshot
 
 Linux x64 VM, thin-LTO release, 5,081,784 bytes. For each command, 31 new
 processes with the executable's file pages evicted (`POSIX_FADV_DONTNEED`,
@@ -75,8 +192,8 @@ guarantee or a comparison with the Salesforce CLI.
 
 | Location | Responsibility |
 | --- | --- |
-| [apps/bsf](apps/bsf) | Bloodforce entry point, offline diagnostics and deterministic tests |
-| [pkg](pkg) | Shared libraries only; planned `wug_cli`, `wug_vault`, `sfdc_core`, `sfdc_api`, `sfdc_project` |
+| [apps/bsf](apps/bsf) | Bloodforce CLI, stdio server, command handlers and tests |
+| [pkg](pkg) | Shared `wug_cli`, `wug_vault`, `sfdc_core`, `sfdc_api`, `sfdc_project` libraries |
 | [workspace.blood](workspace.blood) | Compiler pin, member discovery and reviewed transitive grants |
 | [ops/toolchain](ops/toolchain) | Reproducible compiler installation |
 | [ops/scaffold](ops/scaffold) | `python3 ops/scaffold/new_app.py hello` creates and checks a standalone app |
@@ -91,7 +208,7 @@ Networked builds must use `crypto.awslc` and `tls.awslc` over pure-Blood
 `*.Unaudited` providers. **Blood 0.0.30's crypto and TLS bindings are themselves
 unaudited.** [Upstream warns against production use](https://github.com/anomalyco/blood/releases/tag/v0.0.30).
 Provider selection is not a security audit. Do not use production credentials.
-The bootstrap is offline and does not link either provider.
+The executable links the two native providers through `sfdc_core.Native`.
 
 Licensed under [Apache-2.0](LICENSE). See [NOTICE](NOTICE) and
 [third-party notices](THIRD_PARTY_NOTICES.md) for attribution and trademark terms.

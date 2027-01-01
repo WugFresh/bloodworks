@@ -31,6 +31,12 @@ jobs:
           persist-credentials: false
       - run: bash ops/toolchain/install-blood.sh
       - run: blood build bsf.main -o ./bsf
+      - name: Exercise CLI, stdio MCP, keyring concurrency and token budgets
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dbus-daemon gnome-keyring libsecret-tools
+          python -m pip install pytest==9.2.0 tiktoken==0.14.0
+          BSF_BIN="$PWD/bsf" python -m pytest tests/test_bsf_e2e.py tests/invariants/test_bsf_budget.py
       - name: Check doctor initialization twice under an isolated BSF_HOME
         shell: python
         run: |

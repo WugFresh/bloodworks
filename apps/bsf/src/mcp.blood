@@ -1,0 +1,93 @@
+namespace bsf
+
+priv fn mcp_description(name: str) -> Option<str> {
+    match name {
+        "bsf_ctx" => .Some("Inspect org context before making changes"),
+        "bsf_limits" => .Some("Check org usage limits"),
+        "bsf_schema" => .Some("Explore objects and relationships. For fields, pass the object name in args"),
+        "bsf_query" => .Some("Query records with SOQL in input. Pass --limit or --cursor and its value in args"),
+        "bsf_data" => .Some("Read or write records. Put object and optional ID in args, JSON or JSONL in input"),
+        "bsf_code" => .Some("Check or deploy existing Apex classes and triggers. Pass project-relative paths in args"),
+        "bsf_apex" => .Some("Run Apex from input, run tests or inspect logs"),
+        _ => .None,
+    }
+}
+
+priv fn mcp_session() -> mcp.Session fails { std.json.Bad, mcp.Error } {
+    let tools = Vec.new<mcp.Tool>()
+    for tool in move wug_cli.tools()? {
+        let hints = tool.annotations
+        let description = mcp_description(tool.name)
+        // Text envelopes are not structuredContent; do not advertise outputSchema.
+        tools.push(.{
+            name: tool.name,
+            description,
+            input_schema: mcp.Schema.from_value(tool.input_schema)?,
+            annotations: .Some(.{
+                read_only_hint: .Some(hints.read_only_hint),
+                destructive_hint: .Some(hints.destructive_hint),
+                idempotent_hint: .Some(hints.idempotent_hint),
+            }),
+        })
+    }
+    let catalog = mcp.Catalog.new(.{ tools: move tools })?
+    mcp.Session.new(mcp.Session.Config.new("bsf", "0.1.0"), move catalog)?
+}
+
+// Session validates the outer JSON-RPC message, not the tool's input schema.
+// Reject duplicate (including escaped) keys and explicit nulls before routing.
+priv fn mcp_invocation(name: str, raw: str) -> Option<wug_cli.Invocation> fails { std.json.Bad } {
+    let fields = std.json.Cursor.new(raw)
+    let command: Option<str> = .None
+    let input: Option<str> = .None
+    let args = Vec.new<str>()
+    let seen_args = false
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        if field.key_eq("command") && command.is_none() {
+            command = .Some(field.value.as_str()?)
+        } else if field.key_eq("args") && !seen_args {
+            seen_args = true
+            let items = field.value
+            loop {
+                let .Some(item) = items.next_elem()? else { break }
+                args.push(item.as_str()?)
+            }
+        } else if field.key_eq("input") && input.is_none() {
+            if name != "bsf_query" && name != "bsf_data" && name != "bsf_apex" { return .None }
+            input = .Some(field.value.as_str()?)
+        } else {
+            return .None
+        }
+    }
+    let .Some(op) = command else { return .None }
+    let .Some(call) = wug_cli.parse_tool(name, op, args) else { return .None }
+    call.input = move input
+    .Some(call)
+}
+
+priv fn mcp_result(response: wug_cli.Response) -> mcp.Tool.Result {
+    if response.exit_code() != 0 { return mcp.Tool.Result.error(response.compact()) }
+    mcp.Tool.Result.text(response.compact())
+}
+
+fn serve(mut provider: wug_vault.SessionProvider) -> u8
+    needs { sfdc_core.Gateway, wug_vault.Keyring, std.sys.Env, std.sys.Fs, std.sys.Clock,
+        std.sys.Random, std.sys.Process, std.sys.Stdio }
+{
+    let session = mcp_session() ?? return 1
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        // next flushes queued replies before reading again, including at EOF.
+        let event = runner.next(mut session) ?? return 1
+        let .Some(message) = move event else { return 0 }
+        if message is .CallTool(request) {
+            let call = mcp_invocation(request.name, request.arguments_raw) ?? .None
+            let response = match call {
+                .Some(invocation) => dispatch(mut provider, invocation),
+                .None => issue(2, "USAGE"),
+            }
+            let _ = session.reply_tool(request.id, mcp_result(response))
+        }
+    }
+}

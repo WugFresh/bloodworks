@@ -40,7 +40,10 @@ test "sf receives only fixed arguments and a safe target" {
     assert cmd.args[4] == "--verbose" && cmd.args[5] == "--json"
     assert cmd.stdout is .Capture && cmd.stderr is .Null
     assert cmd.timeout_ns > 0
-    for bad in ["", "--help", "../alias", "a;cmd", "a\nb", "a🙂", "alias\\foo"] {
+    let default_org = display_command("")?
+    assert default_org.args.len() == 4
+    assert default_org.args[2] == "--verbose" && default_org.args[3] == "--json"
+    for bad in ["--help", "../alias", "a;cmd", "a\nb", "a🙂", "alias\\foo"] {
         let result = try display_command(bad)
         assert result is .Err(.InvalidTarget)
     }

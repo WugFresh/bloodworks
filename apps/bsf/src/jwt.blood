@@ -1,0 +1,186 @@
+namespace bsf
+
+priv const JWT_KEY_LIMIT: u64 = 16_384
+
+// Read one canonical definite-length DER header. A private key file is
+// capped at 16 KiB, so at most two length octets are needed.
+priv fn der_end(data: [u8], mut at: u64, tag: u8) -> Option<u64> {
+    if at + 2 > data.len() || data[at] != tag { return .None }
+    let size = data[at + 1].to_u64()
+    at += 2
+    if size >= 128 {
+        let count = size - 128
+        if count == 0 || count > 2 || at + count > data.len() || data[at] == 0 { return .None }
+        size = 0
+        for _ in 0..count {
+            size = size * 256 + data[at].to_u64()
+            at += 1
+        }
+        if size < 128 { return .None }
+    }
+    if at + size > data.len() { return .None }
+    .Some(at + size)
+}
+
+// Accept only unencrypted RSA PrivateKeyInfo, not naked PKCS#1, PEM or
+// concatenated objects. The Gateway's AWS-LC signer validates the key itself.
+priv fn jwt_der(data: [u8]) -> bool {
+    let at: u64 = 0
+    if der_end(data, mut at, 0x30) != .Some(data.len()) { return false }
+    // version 0 and AlgorithmIdentifier { rsaEncryption, NULL }
+    let rsa: Vec<u8> = [2, 1, 0, 0x30, 13, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 13, 1, 1, 1, 5, 0]
+    if !std.bytes.starts_with(data[at..], rsa) { return false }
+    at += rsa.len()
+    if der_end(data, mut at, 4) != .Some(data.len()) { return false }
+    der_end(data, mut at, 0x30) == .Some(data.len()) && at < data.len()
+}
+
+priv fn jwt_key(path: str) -> Option<std.Redacted<Vec<u8>>> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(st.kind is .File) || (st.mode & 0o7777) != 0o600 || st.len == 0 || st.len > JWT_KEY_LIMIT {
+        return .None
+    }
+    // No reallocation; probe one extra byte to detect growth after fstat.
+    let data = std.bytes.Bytes.with_capacity(st.len + 1)
+    while data.len() <= st.len {
+        let left = st.len + 1 - data.len()
+        let n = std.sys.Fs.read_some_max(fd, mut data, left) catch {
+            std.sys.IoError { .. } => { data.zeroize(); return .None }
+        }
+        if n == 0 { break }
+    }
+    if data.len() != st.len || !jwt_der(data) { data.zeroize(); return .None }
+    .Some(std.Redacted.new(data.into_vec()))
+}
+
+priv fn jwt_audience(url: str) -> bool {
+    if !sfdc_core.allowed_origin(url) { return false }
+    url == "https://test.salesforce.com" || url.ends_with(".sandbox.my.salesforce.com")
+}
+
+priv fn jwt_client(id: str) -> bool {
+    if id.is_empty() || id.len() > 256 || !id.is_ascii() { return false }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) && !"-._=".contains(id[i..i+1]) { return false }
+    }
+    true
+}
+
+priv fn jwt_username(name: str) -> bool {
+    if name.len() > 160 { return false }
+    let parts = name.split_views("@")
+    parts.len() == 2 && wug_vault.keyring_alias(parts[0]) && wug_vault.keyring_alias(parts[1])
+}
+
+// Salesforce normally supplies an identity URL. Never request it: the
+// Organization query below is the only authoritative source of identity.
+priv fn jwt_org_hint(url: str) -> Option<str> {
+    let pos = url.find("/id/") ?? return .None
+    if !sfdc_core.allowed_origin(url[0..pos]) { return .None }
+    let parts = url.split_views("/")
+    if parts.len() != 6 || parts[5].is_empty() { return .None }
+    let id = parts[4]
+    if id.len() != 15 && id.len() != 18 { return .None }
+    .Some(id.to_owned())
+}
+
+// Ignore unused fields (including refresh tokens) without decoding a tree.
+// Interpret each relevant key exactly once, even with escaped key names.
+priv fn jwt_fields(move root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let seen: u64 = 0
+    let keys = ["access_token", "instance_url", "id", "token_type", "error"]
+    loop {
+        let .Some(field) = root.next_field()? else { break }
+        for i in 0..keys.len() {
+            if field.key_eq(keys[i]) {
+                let bit = 1u64 << i
+                if (seen & bit) != 0 || keys[i] == "error" { return false }
+                seen |= bit
+            }
+        }
+    }
+    true
+}
+
+priv fn jwt_session(body: str, version: str) -> Option<wug_vault.Session> {
+    if body.len() > 65_536 { return .None }
+    let docs = std.json.Cursor.new(body)
+    let root = (docs.next_doc() ?? return .None)?
+    if !docs.at_end() || !(jwt_fields(root) ?? false) { return .None }
+    let origin = root.str_or("instance_url", "") ?? return .None
+    if !sfdc_core.allowed_origin(origin) { return .None }
+    if (root.get_field("token_type") ?? return .None) is .Some(kind) {
+        if !(kind.as_str() ?? return .None).eq_ignore_ascii_case("Bearer") { return .None }
+    }
+    let org = ""
+    if (root.get_field("id") ?? return .None) is .Some(identity) {
+        org = jwt_org_hint(identity.as_str() ?? return .None)?
+    }
+    let raw = (root.field("access_token") ?? return .None).as_str() ?? return .None
+    if org.is_empty() && raw.is_ascii() && raw.starts_with("00D") {
+        let end = raw.find("!") ?? 0
+        if end == 15 || end == 18 { org = raw[0..end].clone() }
+    }
+    try wug_vault.session(.{ org_id: org, instance_url: origin, api_version: version.clone() },
+        std.Redacted.new(move raw))
+}
+
+priv fn jwt_confirm(move session: wug_vault.Session, alias: str, lock_dir: str) -> wug_cli.Response
+    needs { sfdc_core.Gateway, wug_vault.Keyring, std.sys.Env, std.sys.Clock, std.sys.Fs }
+{
+    let target = sfdc_core.Target { org_id: "", journal_dir: "", lens: .{} }
+    let reply = sfdc_core.Gateway.send(session, target, sfdc_core.identity_request())
+    if reply.exit != 0 || reply.status != 200 {
+        reply.body.zeroize()
+        session.wipe()
+        return issue(if reply.exit == 0 { 3 } else { reply.exit }, "E_JWT_IDENTITY")
+    }
+    let parsed = sfdc_core.organization(reply.body)
+    reply.body.zeroize()
+    let .Some(org) = parsed else { session.wipe(); return issue(3, "E_JWT_IDENTITY") }
+    if org.tier != .Sandbox || (!session.org_id.is_empty()
+        && session.org_id != org.id && session.org_id != org.id[0..15]) {
+        session.wipe()
+        return issue(3, "E_JWT_IDENTITY")
+    }
+    session.org_id = org.id.clone()
+    wug_vault.persist_session(alias, lock_dir, move session) catch {
+        error => return issue(3, if error is .LockUnavailable { "E_AUTH_LOCK" } else { "E_KEYRING_STORE" })
+    }
+    let data = std.json.object()
+    data.push("authenticated", .Bool(true))
+    data.push("cache", .Str("keyring"))
+    wug_cli.success(.Some(.{ id: org.id.clone(), tier: "sandbox", read_only: false }), data.finish(), .{})
+}
+
+fn login_jwt(call: wug_cli.Invocation, lock_dir: str) -> wug_cli.Response
+    needs { sfdc_core.Gateway, wug_vault.Keyring, std.sys.Env, std.sys.Clock, std.sys.Fs }
+{
+    let username = call.options.lookup("--username") ?? ""
+    let client = call.options.lookup("--client-id") ?? ""
+    let path = call.options.lookup("--jwt-key-file") ?? ""
+    let audience = call.options.lookup("--instance-url") ?? ""
+    let alias = call.options.lookup("--alias") ?? ""
+    if !jwt_username(username) || !jwt_client(client) || path.is_empty() || path.contains("\0")
+        || audience.is_empty() || !wug_vault.keyring_alias(alias) { return issue(2, "E_JWT_ARGS") }
+    if !jwt_audience(audience) { return issue(3, "E_JWT_AUDIENCE") }
+    if !wug_vault.keyring_enabled() { return issue(3, "E_KEYRING_REQUIRED") }
+    if !std.path.is_abs(lock_dir) { return issue(3, "E_AUTH_LOCK") }
+    let now = std.sys.Clock.wall().ns
+    if now < 0 { return issue(3, "E_JWT_EXCHANGE") }
+    let claims = sfdc_core.JwsClaims {
+        iss: client, sub: username, aud: audience, exp: now.to_u64() / 1_000_000_000 + 120
+    }
+    let .Some(key) = jwt_key(path) else { return issue(3, "E_JWT_KEY") }
+    let reply = sfdc_core.Gateway.exchange(claims, move key)
+    if reply.exit != 0 || reply.status != 200 {
+        reply.body.zeroize()
+        return issue(if reply.exit == 0 { 3 } else { reply.exit }, "E_JWT_EXCHANGE")
+    }
+    let parsed = jwt_session(reply.body, std.sys.Env.var("BSF_API_VERSION") ?? "63.0")
+    reply.body.zeroize()
+    let .Some(session) = move parsed else { return issue(3, "E_JWT_SESSION") }
+    jwt_confirm(move session, alias, lock_dir)
+}

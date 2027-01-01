@@ -1,0 +1,65 @@
+namespace bsf
+
+test "MCP routes CLI operands and preserves inline input without reading stdin" {
+    let .Some(query) = mcp_invocation("bsf_query",
+        r#"{"input":"SELECT Id\nFROM Account","command":"q","args":["--limit","3"]}"#)?
+        else { assert false; return }
+    assert query.options.get("--limit")? == "3"
+    assert query.input == .Some("SELECT Id\nFROM Account")
+    assert !query.switches.contains("--stdin")
+    let .Some(data) = mcp_invocation("bsf_data",
+        r#"{"command":"data create","args":["Account"],"input":"{\"Name\":\"example\"}"}"#)?
+        else { assert false; return }
+    assert data.operands.len() == 1 && data.operands[0] == "Account"
+    assert data.input == .Some(r#"{"Name":"example"}"#)
+    let .Some(apex) = mcp_invocation("bsf_apex", r#"{"command":"apex run","input":""}"#)?
+        else { assert false; return }
+    assert apex.input == .Some("")
+    let .Some(ctx) = mcp_invocation("bsf_ctx", r#"{"command":"ctx"}"#)?
+        else { assert false; return }
+    assert ctx.input.is_none()
+    assert mcp_invocation("bsf_ctx", r#"{"command":"ctx","input":"unexpected"}"#)?.is_none()
+}
+
+test "MCP rejects ambiguous arguments, mismatched commands and host-only flags" {
+    for raw in [
+        "{}", r#"{"command":"ctx"}"#, r#"{"command":"q","extra":true}"#,
+        r#"{"command":"q","comm\u0061nd":"q"}"#, r#"{"command":"q","args":[],"args":[]}"#,
+        r#"{"command":"q","input":"one","input":"two"}"#, r#"{"command":"q","input":null}"#,
+        r#"{"command":"q","args":{}}"#, r#"{"command":"q","args":[42]}"#,
+        r#"{"command":"q","args":["--file","query"]}"#, r#"{"command":"q","args":["--stdin"]}"#,
+        r#"{"command":"q","args":["--token-stdin"]}"#, r#"{"command":"q","args":["--config","other"]}"#,
+        r#"{"command":"q","args":["--target-org","other"]}"#,
+    ] {
+        let parsed = mcp_invocation("bsf_query", raw) ?? .None
+        assert parsed.is_none()
+    }
+}
+
+test "MCP discovery reflects CLI schemas and conservative annotations" {
+    let session = mcp_session()?
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
+    assert session.feed(init).is_none()
+    let _ = session.take_outbound()
+    assert session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) is .Some(.Initialized)
+    assert session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).is_none()
+    let frames = session.take_outbound()
+    assert frames.len() == 1
+    let list = std.json.Value.parse(frames[0].bytes.to_str()?)?.get("result")?.get("tools")?
+    let expected = wug_cli.tools()?
+    assert list.len() == expected.len()
+    for i in 0..expected.len() {
+        let tool = list.at(i)?
+        assert tool.get("name")? == .Str(expected[i].name.clone())
+        assert tool.get("description")? is .Str(_)
+        assert tool.get("inputSchema")? == expected[i].input_schema
+        assert tool.get("annotations")? == std.json.Value.parse(std.json.encode(expected[i].annotations))?
+    }
+}
+
+test "MCP returns the exact compact envelope in one text block" {
+    let ok = wug_cli.success(.None, .Str("one\ntwo"), .{})
+    let error = issue(2, "USAGE")
+    assert mcp_result(ok) == mcp.Tool.Result.text(ok.compact())
+    assert mcp_result(error) == mcp.Tool.Result.error(error.compact())
+}
