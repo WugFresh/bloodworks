@@ -4,16 +4,6 @@ priv fn rest_invalid(code: str) -> sfdc_core.Response {
     sfdc_core.Response { status: 0, exit: 2, code: code.clone() }
 }
 
-// Raw HTTP fallback for transports that have not classified the response.
-priv fn rest_http_exit(status: u16, code: str) -> u8 {
-    if status == 0 || status == 408 { return 6 }
-    if status == 429 || status >= 500 || code == "REQUEST_LIMIT_EXCEEDED" { return 7 }
-    if status == 401 || status == 403 { return 3 }
-    if status == 404 || code == "INVALID_FIELD" || code == "INVALID_TYPE" || code == "INVALID_SOBJECT" { return 5 }
-    if status >= 400 && status < 500 { return 2 }
-    7
-}
-
 priv fn rest_send(req: sfdc_core.Request) -> sfdc_core.Response needs { sfdc_core.Transport } {
     let reply = sfdc_core.Transport.request(req)
     // A policy refusal or unknown outcome takes precedence over HTTP status.
@@ -23,9 +13,21 @@ priv fn rest_send(req: sfdc_core.Request) -> sfdc_core.Response needs { sfdc_cor
     if reply.status == 304 && req.method == .Get && !req.modified_since.is_empty() {
         return reply
     }
-    reply.exit = rest_http_exit(reply.status, reply.code)
-    if reply.code.is_empty() { reply.code = "SF_HTTP_ERROR" }
-    reply
+    if reply.status == 304 {
+        return sfdc_core.Response { status: 304, body: reply.body, exit: 7, code: "E_SERVER" }
+    }
+    let pre_code = reply.code.clone()
+    let classified = sfdc_core.classify_response(move reply)
+    if !pre_code.is_empty() && classified.sf_code.is_empty() {
+        if pre_code == "REQUEST_LIMIT_EXCEEDED" {
+            classified.exit = 7
+            classified.code = pre_code
+        } else if pre_code == "INVALID_FIELD" || pre_code == "INVALID_TYPE" || pre_code == "INVALID_SOBJECT" {
+            classified.exit = 5
+            classified.code = pre_code
+        }
+    }
+    classified
 }
 
 priv fn rest_name(name: str) -> bool {

@@ -16,6 +16,11 @@ pub struct ApexLogs {
     truncated: bool = false
 }
 
+pub struct LogSliceOptions {
+    pub max_bytes: u64 = 960
+    pub match_text: str = ""
+}
+
 priv fn tooling_log_error(reply: sfdc_core.Response) -> ApexLogs {
     let failure = tooling_failure(reply)
     ApexLogs { exit: failure.exit, code: failure.code }
@@ -41,40 +46,44 @@ pub fn apex_logs(limit: u64) -> ApexLogs needs { sfdc_core.Transport } {
     result
 }
 
-pub fn apex_log(id: str) -> ApexLogs needs { sfdc_core.Transport } {
+pub fn apex_log(id: str, options: LogSliceOptions = .{}) -> ApexLogs needs { sfdc_core.Transport } {
     if !tooling_id(id) { return ApexLogs { exit: 2, code: "INVALID_LOG_ID" } }
     let reply = sfdc_core.Transport.request(.{ path: "tooling/sobjects/ApexLog/$id/Body" })
     if !tooling_ok(reply) { return tooling_log_error(reply) }
-    apex_log_slice(reply.body)
+    apex_log_slice(reply.body, options)
 }
 
-// Trace flags are host-managed. Never enable one or assume the latest log
-// belongs to our run: other callers can share the same Salesforce principal.
-pub fn apex_run_log(user_id: str, marker: str) -> ApexLogs needs { sfdc_core.Transport } {
+// Trace flags are host-managed. Scan up to 5 recent ApexLog rows for our
+// run's correlation marker so concurrent logs under the same user don't hide it.
+pub fn apex_run_log(user_id: str, marker: str, options: LogSliceOptions = .{}) -> ApexLogs
+    needs { sfdc_core.Transport }
+{
     let unavailable = ApexLogs { exit: 5, code: "APEX_LOG_UNAVAILABLE" }
     if !tooling_id(user_id) || !user_id.starts_with("005") || !tooling_name(marker) {
         return unavailable
     }
-    let latest = tooling_query("SELECT Id FROM ApexLog WHERE LogUserId='$user_id' ORDER BY StartTime DESC LIMIT 1")
+    let latest = tooling_query("SELECT Id FROM ApexLog WHERE LogUserId='$user_id' ORDER BY StartTime DESC LIMIT 5")
     if !tooling_ok(latest) { return tooling_log_error(latest) }
     let data = std.json.Value.parse(latest.body) ?? .Null
     let rows = data.get("records") ?? .Null
-    let row = rows.at(0) ?? .Null
-    let id = tooling_text(row, "Id")
-    if !tooling_id(id) || !id.starts_with("07L") { return unavailable }
-    let reply = sfdc_core.Transport.request(.{ path: "tooling/sobjects/ApexLog/$id/Body" })
-    if !tooling_ok(reply) { return tooling_log_error(reply) }
+    if !rows.is_array() || rows.len() == 0 { return unavailable }
     let needle = "|USER_DEBUG|["
     let suffix = "]|ERROR|$marker"
-    loop (start: u64 = 0) {
-        if start >= reply.body.len() { break }
-        let end = reply.body.find_from("\n", start) ?? reply.body.len()
-        let line = reply.body[start..end].trim_end()
-        if line.contains(needle) && line.ends_with(suffix) {
-            // The marker is an implementation detail, not user debug output.
-            return apex_log_slice(reply.body[end..reply.body.len()])
+    for idx in 0..std.num.min(rows.len(), 5) {
+        let row = rows.at(idx) ?? .Null
+        let id = tooling_text(row, "Id")
+        if !tooling_id(id) || !id.starts_with("07L") { continue }
+        let reply = sfdc_core.Transport.request(.{ path: "tooling/sobjects/ApexLog/$id/Body" })
+        if !tooling_ok(reply) { return tooling_log_error(reply) }
+        loop (start: u64 = 0) {
+            if start >= reply.body.len() { break }
+            let end = reply.body.find_from("\n", start) ?? reply.body.len()
+            let line = reply.body[start..end].trim_end()
+            if line.contains(needle) && line.ends_with(suffix) {
+                return apex_log_slice(reply.body[end..reply.body.len()], options)
+            }
+            continue(end + 1)
         }
-        continue(end + 1)
     }
     unavailable
 }
@@ -89,22 +98,99 @@ priv fn tooling_governor(line: str) -> bool {
 priv fn tooling_append(mut target: str, line: str, cap: u64) -> bool {
     if target.len() >= cap { return false }
     let remaining = cap - target.len() - 1
-    target.push(tooling_short(line, remaining))
+    let clipped = tooling_short(line, remaining)
+    target.push(clipped)
     target.push("\n")
     line.len() <= remaining
 }
 
-// Independent UTF-8 byte budgets guarantee <300 tokens even for adversarial
-// debug strings. Reserve room for both a late fatal error and the counters.
-pub fn apex_log_slice(body: str) -> ApexLogs {
+priv fn all_digits(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return false }
+    }
+    true
+}
+
+// Compact `USER_DEBUG|[14]|DEBUG|msg` -> `[L14] msg` and `USER_DEBUG|[2]|INFO|msg` -> `[L2] INFO msg`.
+priv fn compact_user_debug(payload: str) -> str {
+    if payload.starts_with("[") {
+        if (try payload.find("]|")) is .Ok(close) {
+            let line_no = payload[1..close]
+            if all_digits(line_no) {
+                let rest = payload[close + 2..payload.len()]
+                if rest.starts_with("DEBUG|") {
+                    return "[L$line_no] ${rest[6..rest.len()]}"
+                }
+                if (try rest.find("|")) is .Ok(sep) {
+                    let level = rest[0..sep]
+                    let msg = rest[sep + 1..rest.len()]
+                    return "[L$line_no] $level $msg"
+                }
+                return "[L$line_no] $rest"
+            }
+        }
+    }
+    "[DBG] $payload"
+}
+
+// Conservative upper bound on o200k_base token count so default 960B slices
+// always stay strictly < 300 tokens even for symbol-dense or UTF-8 inputs.
+priv fn approx_tokens(text: str) -> u64 {
+    let tokens = 0u64
+    let run = 0u64
+    let i = 0u64
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if std.text.is_ascii_alnum(b) {
+            run += 1
+            i += 1
+        } else {
+            if run > 0 {
+                tokens += (run + 2) / 3
+                run = 0
+            }
+            if b == ' ' || b == '\n' {
+                i += 1
+            } else if b < 128 {
+                tokens += 1
+                i += 1
+            } else {
+                // Multi-byte UTF-8 scalar: up to 2 BPE tokens.
+                let width = if b >= 240 { 4u64 } else if b >= 224 { 3u64 } else { 2u64 }
+                tokens += 2
+                i = std.num.min(i + width, text.len())
+            }
+        }
+    }
+    if run > 0 { tokens += (run + 2) / 3 }
+    tokens
+}
+
+// Default 960 UTF-8 byte smart slice (<300 o200k_base tokens): preserves
+// latest debug lines, exceptions, fatal errors, and final governor summary.
+pub fn apex_log_slice(body: str, options: LogSliceOptions = .{}) -> ApexLogs {
+    let total_cap = std.num.clamp(options.max_bytes, 160, 16384)
+    let fatal_cap = std.num.max(48, total_cap / 8)
+    let exc_cap = std.num.max(64, total_cap / 5)
+    let limits_cap = std.num.max(96, total_cap / 5)
+    let footer_reserve = 32u64
+    let debug_cap = if total_cap > fatal_cap + exc_cap + limits_cap + footer_reserve {
+        total_cap - fatal_cap - exc_cap - limits_cap - footer_reserve
+    } else {
+        56u64
+    }
+    let needle = std.text.ascii_lower_str(options.match_text)
     let exceptions = ""
     let fatal = ""
-    let debug = ""
     let limits = ""
+    let debug_ring = Vec.new<str>()
+    let head = 0u64
+    let debug_bytes = 0u64
     let dml: u64 = 0
     let soql: u64 = 0
     let truncated = false
-    // Do not materialize all lines of a multi-megabyte log at once.
     loop (start: u64 = 0) {
         if start >= body.len() { break }
         let end = body.find_from("\n", start) ?? body.len()
@@ -116,24 +202,59 @@ pub fn apex_log_slice(body: str) -> ApexLogs {
             if event == "SOQL_EXECUTE_BEGIN" { soql += 1 }
             if parts.len() == 3 {
                 if event == "EXCEPTION_THROWN" {
-                    if !tooling_append(mut exceptions, "$event|${parts[2]}", 64) { truncated = true }
+                    if !tooling_append(mut exceptions, "$event|${parts[2]}", exc_cap) { truncated = true }
                 }
                 if event == "FATAL_ERROR" {
-                    if !tooling_append(mut fatal, "$event|${parts[2]}", 48) { truncated = true }
+                    if !tooling_append(mut fatal, "$event|${parts[2]}", fatal_cap) { truncated = true }
                 }
                 if event == "USER_DEBUG" {
-                    if !tooling_append(mut debug, "USER_DEBUG|${parts[2]}", 56) { truncated = true }
+                    let formatted = compact_user_debug(parts[2])
+                    if needle.is_empty() || std.text.ascii_lower_str(formatted).contains(needle) {
+                        let safe = tooling_short(formatted, std.num.min(debug_cap - 1, 240))
+                        if safe.len() < formatted.len() { truncated = true }
+                        let entry = "$safe\n"
+                        while head < debug_ring.len() && debug_bytes + entry.len() > debug_cap {
+                            debug_bytes -= debug_ring[head].len()
+                            head += 1
+                            truncated = true
+                        }
+                        if entry.len() <= debug_cap {
+                            debug_bytes += entry.len()
+                            debug_ring.push(move entry)
+                        } else {
+                            truncated = true
+                        }
+                    }
                 }
                 if event == "LIMIT_USAGE_FOR_NS" {
-                    // Repeated reports are cumulative. Retain the final block.
                     limits = ""
-                    if !tooling_append(mut limits, "$event|${parts[2]}", 42) { truncated = true }
+                    if !tooling_append(mut limits, "$event|${parts[2]}", std.num.min(48, limits_cap)) { truncated = true }
                 }
             }
         } else if tooling_governor(line.trim()) {
-            if !tooling_append(mut limits, line.trim(), 80) { truncated = true }
+            if !tooling_append(mut limits, line.trim(), limits_cap) { truncated = true }
         }
         continue(end + 1)
     }
-    ApexLogs { slice: "$fatal$exceptions$debug${limits}DML=$dml SOQL=$soql", truncated }
+    let footer = "DML=$dml SOQL=$soql"
+    // Enforce <300 o200k_base tokens on default 960B slices even for adversarial symbol/emoji bursts.
+    let token_cap = if options.max_bytes <= 960 { 280u64 } else { total_cap }
+    let base_tokens = approx_tokens(fatal) + approx_tokens(exceptions) + approx_tokens(limits) + approx_tokens(footer) + 8
+    loop {
+        if head >= debug_ring.len() { break }
+        let kept = debug_ring.slice(head, debug_ring.len())
+        let joined = std.text.join(kept, "")
+        if fatal.len() + exceptions.len() + joined.len() + limits.len() + footer.len() <= total_cap
+            && base_tokens + approx_tokens(joined) <= token_cap {
+            break
+        }
+        head += 1
+        truncated = true
+    }
+    let debug = if head < debug_ring.len() {
+        std.text.join(debug_ring.slice(head, debug_ring.len()), "")
+    } else {
+        ""
+    }
+    ApexLogs { slice: "$fatal$exceptions$debug$limits$footer", truncated }
 }

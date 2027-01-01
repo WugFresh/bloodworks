@@ -35,7 +35,7 @@ test "host allowlist compares complete labels of bare HTTPS origins" {
 
 test "invalid origin paths and headers never reach the sender" {
     provide { PolicyTest, StubTransport([]) } {
-        let policy = Policy { org_id: ORG, journal_dir: "intents" }
+        let policy = Policy { org_id: ORG, journal_dir: "/intents" }
         for path in ["https://evil.test", "//evil.test", "query/../tooling/executeAnonymous",
             "query/%2E%2E/tooling", "query/..%2Ftooling", "limits\r\nX: a"] {
             assert simulate(policy, .{ path: path.clone() }).exit == 2
@@ -47,7 +47,7 @@ test "invalid origin paths and headers never reach the sender" {
 
 test "only parent environment grants production permission, scoped to confirmed org" {
     provide { PolicyTest, StubTransport([Response { body: PRODUCTION }, Response { status: 201 }]) } {
-        let policy = Policy { org_id: ORG, journal_dir: "intents" }
+        let policy = Policy { org_id: ORG, journal_dir: "/intents" }
         let org = Organization { id: ORG, tier: .Unknown }
         assert !write_allowed(policy, org, false)
         std.sys.Env.Test.set("BSF_PROD_WRITES", "allow:00Dxx0000001gEREAX")
@@ -73,11 +73,11 @@ test "unknown, malformed, wrong org, trial and production fail closed" {
         r#"{"records":[{"Id":"00Dxx0000001gEREAX","IsSandbox":true}]}"#,
         r#"{"records":[{"Id":"00Dxx0000001gEREAY","IsSandbox":false,"TrialExpirationDate":"2030-01-01"}]}"#] {
         provide { PolicyTest, StubTransport([Response { body: body.clone() }]) } {
-            let policy = Policy { org_id: ORG, journal_dir: "intents", allow_anonymous_apex: true }
+            let policy = Policy { org_id: ORG, journal_dir: "/intents", allow_anonymous_apex: true }
             let reply = simulate(policy, .{ path: "tooling/executeAnonymous/?anonymousBody=x" })
             assert reply.exit == 4 && reply.code == "E_PROD_WRITE_BLOCKED"
             assert Recorder.calls() == 1
-            assert !std.sys.Fs.exists("intents")?
+            assert !std.sys.Fs.exists("/intents")?
         }
     }
 }
@@ -85,7 +85,7 @@ test "unknown, malformed, wrong org, trial and production fail closed" {
 test "GET backoff is bounded, redirects never followed" {
     provide { PolicyTest, StubTransport([Response { status: 429 }, Response { status: 503 },
         Response { status: 502 }, Response { status: 302 }]) } {
-        let policy = Policy { org_id: ORG, journal_dir: "intents" }
+        let policy = Policy { org_id: ORG, journal_dir: "/intents" }
         assert simulate(policy, .{ path: "limits" }).exit == 7
         assert Recorder.calls() == 3
         assert simulate(policy, .{ path: "limits" }).code == "E_REDIRECT"
@@ -93,10 +93,10 @@ test "GET backoff is bounded, redirects never followed" {
     }
 }
 
-test "post-send loss never replays and leaves a payload-free durable intent" {
+test "post-send loss, 408 and 5xx never replay and leave a payload-free durable intent, while pre-send stays exit 6" {
     for method in [Method.Post, Method.Patch, Method.Delete, Method.Get] {
         provide { PolicyTest, StubTransport([Response { body: SANDBOX }, fault(6, "E_CONNECTION")]) } {
-            let policy = Policy { org_id: ORG, journal_dir: "intents", allow_anonymous_apex: true }
+            let policy = Policy { org_id: ORG, journal_dir: "/intents", allow_anonymous_apex: true }
             let req = if method == .Get {
                 Request { path: "tooling/executeAnonymous/?anonymousBody=privateValue" }
             } else {
@@ -105,9 +105,48 @@ test "post-send loss never replays and leaves a payload-free durable intent" {
             let reply = simulate(policy, req)
             assert reply.exit == 77 && reply.code == "OUTCOME_UNKNOWN"
             assert Recorder.calls() == 2
-            let data = std.sys.Fs.read_text("intents/${reply.intent_id}.json")?
+            let data = std.sys.Fs.read_text("/intents/${reply.intent_id}.json")?
             assert data.contains(ORG) && data.contains(reply.intent_id)
             assert !data.contains("privateValue")
         }
+    }
+    for status in [408u16, 500u16, 503u16] {
+        provide { PolicyTest, StubTransport([Response { body: SANDBOX }, Response { status, body: r#"[{"errorCode":"UNABLE_TO_LOCK_ROW","message":"row lock"}]"# }]) } {
+            let policy = Policy { org_id: ORG, journal_dir: "/intents" }
+            let reply = simulate(policy, .{ method: .Patch, path: "sobjects/Account/001000000000001AAA", body: "{}" })
+            assert reply.exit == 77 && reply.code == "OUTCOME_UNKNOWN" && !reply.intent_id.is_empty()
+        }
+    }
+    for code in ["E_BEFORE_SEND", "E_CONNECT", "E_DNS", "E_TLS"] {
+        provide { PolicyTest, StubTransport([Response { body: SANDBOX }, fault(6, code)]) } {
+            let policy = Policy { org_id: ORG, journal_dir: "/intents" }
+            let reply = simulate(policy, .{ method: .Post, path: "sobjects/Account", body: "{}" })
+            assert reply.exit == 6 && reply.code == code
+        }
+    }
+}
+
+test "command-scoped WriteTicket reuses verified org and single intent within 10s window" {
+    provide { PolicyTest, StubTransport([
+        Response { body: r#"{"records":[{"Id":"00Dxx0000001gEREAY","IsSandbox":true,"OrganizationType":"Developer Edition","TrialExpirationDate":null}]}"# },
+        Response { status: 201, body: r#"{"id":"1dc000000000001AAA","success":true}"# },
+        Response { status: 201, body: r#"{"id":"1dr000000000001AAA","success":true}"# },
+        Response { status: 400, body: r#"[{"errorCode":"FIELD_CUSTOM_VALIDATION_EXCEPTION","message":"ERROR at Row:3:Column:12\nbad value","fields":["Name"]}]"# },
+    ]) } {
+        let policy = Policy { org_id: ORG, journal_dir: "/intents", session_bind: "bind-1" }
+        let first = simulate(policy, .{ method: .Post, path: "tooling/sobjects/MetadataContainer", body: "{}" })
+        assert first.status == 201 && Recorder.calls() == 2
+        assert (first.verified_org ?? Organization { id: "", tier: .Unknown }).edition == "Developer Edition"
+        policy.ticket = first.ticket
+        let second = simulate(policy, .{ method: .Post, path: "tooling/sobjects/ContainerAsyncRequest", body: "{}" })
+        assert second.status == 201 && Recorder.calls() == 3
+        assert second.intent_id == first.intent_id
+        assert list_intents("/intents").len() == 1
+        let dml = simulate(policy, .{ method: .Post, path: "sobjects/Account", body: "{}" })
+        assert dml.exit == 8 && dml.code == "VALIDATION_FAILED" && dml.sf_code == "FIELD_CUSTOM_VALIDATION_EXCEPTION"
+        let parsed = parse_sf_error(dml.body)
+        assert parsed.line == 3 && parsed.col == 12 && parsed.fields == ["Name"]
+        assert clear_intent("/intents", first.intent_id)
+        assert list_intents("/intents").is_empty()
     }
 }

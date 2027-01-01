@@ -194,6 +194,16 @@ pub fn apex_test_status(job_id: str) -> ToolingResult needs { sfdc_core.Transpor
     let result = ToolingResult { state: state.clone(), job_id: job_id.clone() }
     if state == "Queued" || state == "Processing" || state == "Preparing" { return result }
     if state == "Aborted" || state == "Failed" {
+        let failed_count = (row.get("MethodsFailed") ?? .Null).as_u64() ?? 1
+        let detail = tooling_query("SELECT ApexClass.Name,MethodName,Message,StackTrace FROM ApexTestResult WHERE AsyncApexJobId='$job_id' AND Outcome IN ('Fail','CompileFail') LIMIT 50")
+        if tooling_ok(detail) {
+            let records = std.json.Value.parse(detail.body) ?? .Null
+            let failures = records.get("records") ?? .Null
+            if failures.is_array() && failures.len() > 0 {
+                let summary = tooling_test_summary(failures, std.num.max(failed_count, failures.len()), true)
+                return ToolingResult { job_id: job_id.clone(), state, ..summary }
+            }
+        }
         return ToolingResult { exit: 8, code: "APEX_TEST_FAILED", ..result }
     }
     let failed = row.get("MethodsFailed") ?? .Null

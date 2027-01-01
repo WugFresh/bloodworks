@@ -9,6 +9,7 @@ pub struct Request {
     path: str
     body: str = ""
     modified_since: str = ""
+    batch_size: u16 = 0
 }
 
 pub struct Response {
@@ -17,7 +18,10 @@ pub struct Response {
     last_modified: str = ""
     exit: u8 = 0
     code: str = ""
+    sf_code: str = ""
     intent_id: str = ""
+    verified_org: Option<Organization> = .None
+    ticket: Option<WriteTicket> = .None
 }
 
 pub service Transport {

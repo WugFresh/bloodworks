@@ -17,10 +17,15 @@ fn cache_test_scope() -> CacheScope {
     }
 }
 
-test "schema cache only accepts local absolute roots and ignores project paths" {
+test "schema cache supports BSF_HOME override and only accepts local absolute roots" {
     provide { CacheHarness } {
-        std.sys.Env.Test.set("BSF_HOME", "/project")
+        std.sys.Env.Test.set("BSF_HOME", "relative/project")
         assert schema_cache_path().is_none()
+        std.sys.Env.Test.set("BSF_HOME", "")
+        assert schema_cache_path().is_none()
+        std.sys.Env.Test.set("BSF_HOME", "/override/state")
+        assert (cache_location(.Linux) ?? "") == "/override/state/cache.db"
+        std.sys.Env.Test.unset("BSF_HOME")
         cache_test_root()
         assert (cache_location(.Linux) ?? "") == "/local/cache/bloodforce/cache.db"
         assert (cache_location(.Windows) ?? "") == "C:\\local\\Bloodforce\\cache.db"
