@@ -1,0 +1,382 @@
+namespace bsf
+
+priv fn suggest_report_columns(input_name: str, known_cols: [sfdc_api.ReportColumnInfo]) -> Vec<str> {
+    let scored = Vec.new<(i64, str)>()
+    for col in known_cols {
+        let cand = if !col.entity_column_name.is_empty() { col.entity_column_name.clone() } else { col.key.clone() }
+        let sc = sfdc_api.score_candidate_name(input_name, cand)
+        if sc > 0 {
+            scored.push((sc, col.key.clone()))
+        } else {
+            let sc2 = sfdc_api.score_candidate_name(input_name, col.key)
+            if sc2 > 0 { scored.push((sc2, col.key.clone())) }
+        }
+    }
+    scored.sort_by({ a, b => b.0.cmp(a.0) })
+    let out = Vec.new<str>()
+    let seen = Set.new<str>()
+    for (_, k) in move scored {
+        if seen.insert(k.clone()) { out.push(move k) }
+        if out.len() >= 5 { break }
+    }
+    out
+}
+
+priv fn split_csv_arg(raw: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if raw.trim().is_empty() { return out }
+    for part in raw.split(",") {
+        let p = part.trim()
+        if !p.is_empty() { out.push(p.clone()) }
+    }
+    out
+}
+
+priv fn compile_report_spec(
+    ctx: Context,
+    call: wug_cli.Invocation,
+    folder_id: str,
+) -> Result<(std.json.Value, Vec<str>), Reply>
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let raw_json = input_text(call) ?? ""
+    let spec_obj = if !raw_json.is_empty() {
+        let .Ok(parsed) = try std.json.Value.parse(raw_json) else {
+            return .Err(custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), "INVALID_REPORT_SPEC", "Report spec must be valid JSON."))
+        }
+        if parsed.get_view("reportMetadata") is .Some(rm_v) { rm_v.to_owned() } else { parsed }
+    } else {
+        std.json.object().finish()
+    }
+
+    for forbidden in ["buckets", "crossFilters", "reportBlocks"] {
+        if spec_obj.get_view(forbidden) is .Some(fv) {
+            if !(fv is .Null) && (if fv is .List { items } { items.len() > 0 } else { true }) {
+                return .Err(custom_failure(
+                    .Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()),
+                    "E_UNSUPPORTED_REPORT_SPEC",
+                    "Report '$forbidden' is not supported in greenfield specs; clone a template report instead.",
+                ))
+            }
+        }
+    }
+
+    let rtype = call.options.lookup("--type") ?? (
+        if spec_obj.get_view("reportType") is .Some(rtv) {
+            if rtv is .Str(s) { s.clone() }
+            else if rtv.get_view("type") is .Some(tv) && tv is .Str(ts) { ts.clone() }
+            else { "" }
+        } else { "" }
+    )
+    if !sfdc_api.valid_report_type_key(rtype) {
+        return .Err(custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), "INVALID_REPORT_TYPE", "Valid --type <reportType> is required."))
+    }
+
+    let name_raw = call.options.lookup("--name") ?? (
+        if spec_obj.get_view("name") is .Some(nv) && nv is .Str(ns) { ns.clone() } else { "" }
+    )
+    let name = name_raw.trim().clone()
+    if name.is_empty() || name.len() > 120 {
+        return .Err(custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), "INVALID_REPORT_NAME", "Report --name (1..120 chars) is required."))
+    }
+
+    let raw_group = split_csv_arg(call.options.lookup("--group-by") ?? "")
+    if raw_group.is_empty() && spec_obj.get_view("groupBy") is .Some(gbv) && gbv is .List { items } {
+        for i in 0..items.len() {
+            if items.get(i) is .Str(gs) { raw_group.push(gs.clone()) }
+        }
+    } else if raw_group.is_empty() && spec_obj.get_view("groupingsDown") is .Some(gdv) && gdv is .List { items: gdi } {
+        for i in 0..gdi.len() {
+            if gdi.get(i).get_view("name") is .Some(gn) && gn is .Str(gns) { raw_group.push(gns.clone()) }
+        }
+    }
+
+    let fmt_in = call.options.lookup("--format") ?? (
+        if spec_obj.get_view("reportFormat") is .Some(rfv) && rfv is .Str(rfs) { rfs.clone() }
+        else if spec_obj.get_view("format") is .Some(fv2) && fv2 is .Str(fs2) { fs2.clone() }
+        else if !raw_group.is_empty() { "SUMMARY" } else { "TABULAR" }
+    )
+    let fmt = std.text.ascii_upper_str(fmt_in)
+    if fmt != "TABULAR" && fmt != "SUMMARY" {
+        return .Err(custom_failure(
+            .Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()),
+            "E_UNSUPPORTED_REPORT_FORMAT",
+            "Greenfield report specs support TABULAR and SUMMARY only; use bsf report clone for MATRIX reports.",
+        ))
+    }
+    if fmt == "TABULAR" && !raw_group.is_empty() {
+        return .Err(custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), "INVALID_REPORT_SPEC", "TABULAR reports cannot specify --group-by; use --format SUMMARY."))
+    }
+    if fmt == "SUMMARY" && (raw_group.is_empty() || raw_group.len() > 3) {
+        return .Err(custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), "INVALID_REPORT_SPEC", "SUMMARY reports require 1..3 --group-by columns."))
+    }
+
+    let known_cols = match fetch_or_cached_report_columns(ctx, rtype, call.switches.contains("--refresh")) {
+        .Ok(c) => c,
+        .Err(err) => return .Err(err),
+    }
+
+    let raw_cols = split_csv_arg(call.options.lookup("--columns") ?? "")
+    if raw_cols.is_empty() && spec_obj.get_view("columns") is .Some(cv) && cv is .List { items } {
+        for i in 0..items.len() { if items.get(i) is .Str(cs) { raw_cols.push(cs.clone()) } }
+    } else if raw_cols.is_empty() && spec_obj.get_view("detailColumns") is .Some(dcv) && dcv is .List { items: dci } {
+        for i in 0..dci.len() { if dci.get(i) is .Str(dcs) { raw_cols.push(dcs.clone()) } }
+    }
+    if raw_cols.is_empty() {
+        for i in 0..known_cols.len() {
+            if raw_cols.len() >= 5 { break }
+            if !sfdc_api.is_report_column_hidden(ctx.lens, false, known_cols[i].key, known_cols[i].entity_column_name) {
+                raw_cols.push(known_cols[i].key.clone())
+            }
+        }
+    }
+    if raw_cols.is_empty() || raw_cols.len() > 20 {
+        return .Err(custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), "INVALID_REPORT_SPEC", "Report specs require 1..20 detail columns."))
+    }
+
+    let unmapped = Vec.new<str>()
+    let detail_buf = std.buf.new<std.json.Value>()
+    for rc in raw_cols {
+        if resolve_column_key(rc, known_cols) is .Some(mapped) {
+            detail_buf.push(.Str(mapped))
+        } else {
+            unmapped.push(rc.clone())
+        }
+    }
+    let group_buf = std.buf.new<std.json.Value>()
+    for rg in raw_group {
+        if resolve_column_key(rg, known_cols) is .Some(mapped_g) {
+            let g_obj = std.json.object()
+            g_obj.push("name", .Str(mapped_g))
+            g_obj.push("sortOrder", .Str("Asc"))
+            g_obj.push("dateGranularity", .Str("None"))
+            group_buf.push(g_obj.finish())
+        } else {
+            unmapped.push(rg.clone())
+        }
+    }
+
+    let filters_vec = match parse_filter_shorthand(call.options.lookup("--filter") ?? "", known_cols) {
+        .Ok(fv) => fv,
+        .Err((code, msg)) => return .Err(custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), code, msg)),
+    }
+    if filters_vec.is_empty() && spec_obj.get_view("reportFilters") is .Some(rfv2) && rfv2 is .List { items: rfi } {
+        for i in 0..rfi.len() { filters_vec.push(rfi.get(i).clone()) }
+    }
+    if filters_vec.len() > 20 {
+        return .Err(custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), "INVALID_REPORT_SPEC", "Report specs allow at most 20 filters."))
+    }
+    let filters_buf = std.buf.new<std.json.Value>()
+    for f in move filters_vec { filters_buf.push(move f) }
+
+    let dev_in = call.options.lookup("--developer-name") ?? ""
+    let dev_name = if !dev_in.is_empty() && schema_name(dev_in) && dev_in.len() <= 40 {
+        dev_in
+    } else {
+        sfdc_api.sanitize_report_developer_name(name, "${ctx.org.id}|$folder_id|$rtype")
+    }
+
+    let rt_obj = std.json.object()
+    rt_obj.push("type", .Str(rtype))
+
+    let agg_buf = std.buf.new<std.json.Value>()
+    agg_buf.push(.Str("RowCount"))
+
+    let rm = std.json.object()
+    rm.push("name", .Str(name))
+    rm.push("developerName", .Str(dev_name))
+    if !folder_id.is_empty() { rm.push("folderId", .Str(folder_id.clone())) }
+    rm.push("reportFormat", .Str(fmt))
+    rm.push("reportType", rt_obj.finish())
+    rm.push("detailColumns", .List(detail_buf))
+    rm.push("groupingsDown", .List(group_buf))
+    rm.push("groupingsAcross", .List(std.buf.new()))
+    rm.push("aggregates", .List(agg_buf))
+    rm.push("reportFilters", .List(filters_buf))
+    .Ok((rm.finish(), unmapped))
+}
+
+fn report_plan_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let folder = call.options.lookup("--folder") ?? ""
+    let (rm, unmapped) = match compile_report_spec(ctx, call, folder) {
+        .Ok(pair) => pair,
+        .Err(err) => return err,
+    }
+    let suggestions = Map.new<str, Vec<str>>()
+    if !unmapped.is_empty() {
+        let rtype = if rm.get_view("reportType") is .Some(rt) && rt.get_view("type") is .Some(tv) && tv is .Str(ts) { ts.clone() } else { "" }
+        if !rtype.is_empty() {
+            if fetch_or_cached_report_columns(ctx, rtype, false) is .Ok(known) {
+                for u in unmapped {
+                    suggestions.insert(u.clone(), suggest_report_columns(u, known))
+                }
+            }
+        }
+    }
+    let um_buf = std.buf.new<std.json.Value>()
+    for u in unmapped { um_buf.push(.Str(u.clone())) }
+    let out = std.json.object()
+    out.push("ready", .Bool(unmapped.is_empty()))
+    out.push("unmappedColumns", .List(um_buf))
+    if !suggestions.is_empty() {
+        if (try std.json.Value.parse(std.json.encode(suggestions))) is .Ok(sv) {
+            out.push("didYouMean", sv)
+        }
+    }
+    out.push("reportMetadata", rm)
+    ok(ctx, out.finish(), .{ rows: 1 })
+}
+
+priv fn resolve_save_folder(ctx: Context, call: wug_cli.Invocation) -> Result<(str, str), Reply> {
+    let is_priv = call.switches.contains("--private")
+    let folder_opt = call.options.lookup("--folder") ?? ""
+    if (is_priv && !folder_opt.is_empty()) || (!is_priv && folder_opt.is_empty()) {
+        return .Err(custom_failure(
+            .Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()),
+            "E_REPORT_FOLDER_REQUIRED",
+            "Specify exactly one of --private or --folder <00l...|005...>.",
+        ))
+    }
+    if is_priv {
+        if !sfdc_api.valid_report_folder_id(ctx.scope.user_id) {
+            return .Err(problem(ctx, 3, "E_IDENTITY"))
+        }
+        return .Ok((ctx.scope.user_id.clone(), "private"))
+    }
+    if !sfdc_api.valid_report_folder_id(folder_opt) {
+        return .Err(custom_failure(
+            .Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()),
+            "INVALID_FOLDER_ID",
+            "Report --folder must be a 15/18-char 00l (shared folder) or 005 (user private folder) ID.",
+        ))
+    }
+    let vis = if folder_opt.starts_with("005") { "private" } else { "shared" }
+    .Ok((folder_opt, vis))
+}
+
+priv fn format_saved_report_reply(
+    ctx: Context,
+    rep: sfdc_core.Response,
+    fallback_name: str,
+    fallback_dev_name: str,
+    folder_id: str,
+    visibility: str,
+) -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    if rep.exit != 0 { return failed(ctx, rep) }
+    let .Ok(root) = try std.json.Value.parse(rep.body) else {
+        return problem(ctx, 7, "INVALID_REPORT_RESPONSE")
+    }
+    let rm: std.json.Value = if root.get_view("reportMetadata") is .Some(rmv) { rmv.to_owned() } else { root }
+    let new_id = if rm.get_view("id") is .Some(iv) && iv is .Str(s) { s.clone() } else { "" }
+    if !sfdc_api.valid_report_id(new_id) {
+        return problem(ctx, 7, "INVALID_REPORT_RESPONSE")
+    }
+    let saved_name = if rm.get_view("name") is .Some(nv) && nv is .Str(ns) && !ns.is_empty() { ns.clone() } else { fallback_name.clone() }
+    let saved_dev = if rm.get_view("developerName") is .Some(dv) && dv is .Str(ds) && !ds.is_empty() { ds.clone() } else { fallback_dev_name.clone() }
+    let base_url = ctx.scope.instance_url.clone()
+    while base_url.ends_with("/") && base_url.len() > 0 {
+        base_url = base_url[0..base_url.len() - 1].clone()
+    }
+    let url = "$base_url/lightning/r/Report/$new_id/view"
+
+    let out = std.json.object()
+    out.push("id", .Str(new_id))
+    out.push("name", .Str(saved_name))
+    out.push("developerName", .Str(saved_dev))
+    out.push("folderId", .Str(folder_id.clone()))
+    out.push("visibility", .Str(visibility.clone()))
+    out.push("url", .Str(url))
+    ok(ctx, out.finish(), .{ rows: 1 })
+}
+
+fn report_clone_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    if call.operands.is_empty() { return problem(ctx, 2, "USAGE") }
+    let (folder_id, visibility) = match resolve_save_folder(ctx, call) {
+        .Ok(pair) => pair,
+        .Err(err) => return err,
+    }
+    let .Some(template_id) = resolve_report_target(call.operands[0]) else {
+        return problem(ctx, 5, "REPORT_NOT_FOUND")
+    }
+    let desc_rep = sfdc_api.describe_report(template_id)
+    if desc_rep.exit != 0 { return failed(ctx, desc_rep) }
+    let .Ok(d_root) = try std.json.Value.parse(desc_rep.body) else {
+        return problem(ctx, 7, "INVALID_REPORT_RESPONSE")
+    }
+    let .Some(base_rm) = d_root.get_view("reportMetadata") else {
+        return problem(ctx, 7, "INVALID_REPORT_RESPONSE")
+    }
+    let orig_name = if base_rm.get_view("name") is .Some(nv) && nv is .Str(ns) { ns.clone() } else { "Cloned Report" }
+    let target_name = (call.options.lookup("--name") ?? "$orig_name (Copy)").trim().clone()
+    let dev_in = call.options.lookup("--developer-name") ?? ""
+    let dev_name = if !dev_in.is_empty() && schema_name(dev_in) && dev_in.len() <= 40 {
+        dev_in
+    } else {
+        sfdc_api.sanitize_report_developer_name(target_name, "${ctx.org.id}|$folder_id|$template_id")
+    }
+
+    let filter_opt = call.options.lookup("--filter") ?? ""
+    let extra_filters: Vec<std.json.Value> = if !filter_opt.is_empty() {
+        match parse_filter_shorthand(filter_opt, []) {
+            .Ok(ef) => ef,
+            .Err((code, msg)) => return custom_failure(.Usage, .Some(org_view(ctx)), .Some(ctx.org.clone()), code, msg),
+        }
+    } else { [] }
+
+    let new_rm = std.json.object()
+    if base_rm is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i).clone()
+            if k == "id" || k == "name" || k == "developerName" || k == "folderId" { continue }
+            if k == "reportFilters" && !extra_filters.is_empty() { continue }
+            new_rm.push(k, values.get(i).clone())
+        }
+    }
+    new_rm.push("name", .Str(target_name.clone()))
+    new_rm.push("developerName", .Str(dev_name.clone()))
+    new_rm.push("folderId", .Str(folder_id.clone()))
+    if !extra_filters.is_empty() {
+        let fb = std.buf.new<std.json.Value>()
+        if base_rm.get_view("reportFilters") is .Some(of) && of is .List { items } {
+            for i in 0..items.len() { fb.push(items.get(i).clone()) }
+        }
+        for ef in move extra_filters { fb.push(move ef) }
+        new_rm.push("reportFilters", .List(fb))
+    }
+    let wrap = std.json.object()
+    wrap.push("reportMetadata", new_rm.finish())
+    let save_rep = sfdc_api.clone_report(template_id, wrap.finish().encode())
+    format_saved_report_reply(ctx, save_rep, target_name, dev_name, folder_id, visibility)
+}
+
+fn report_create_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let (folder_id, visibility) = match resolve_save_folder(ctx, call) {
+        .Ok(pair) => pair,
+        .Err(err) => return err,
+    }
+    let (rm, unmapped) = match compile_report_spec(ctx, call, folder_id) {
+        .Ok(pair) => pair,
+        .Err(err) => return err,
+    }
+    if !unmapped.is_empty() {
+        return custom_failure(
+            .Validation, .Some(org_view(ctx)), .Some(ctx.org.clone()),
+            "UNMAPPED_REPORT_COLUMNS",
+            "Unknown report columns: ${std.text.join(unmapped, ", ")}. Run bsf report plan or bsf report columns first.",
+        )
+    }
+    let name = if rm.get_view("name") is .Some(nv) && nv is .Str(ns) { ns.clone() } else { "Report" }
+    let dev_name = if rm.get_view("developerName") is .Some(dv) && dv is .Str(ds) { ds.clone() } else { "" }
+    let wrap = std.json.object()
+    wrap.push("reportMetadata", rm)
+    let save_rep = sfdc_api.create_report(wrap.finish().encode())
+    format_saved_report_reply(ctx, save_rep, name, dev_name, folder_id, visibility)
+}

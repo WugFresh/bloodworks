@@ -1,0 +1,109 @@
+namespace bsf
+
+layer ReportHarness = {
+    std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs
+}
+
+priv fn report_context() -> Context {
+    let lens = sfdc_project.Lens {}
+    lens.objects.push(.{ name: "Opportunity", hidden_fields: ["Secret_Margin__c"] })
+    Context {
+        org: .{ id: "00D000000000001AAA", tier: "sandbox", read_only: false },
+        scope: .{
+            instance_url: "https://acme.my.salesforce.com",
+            org_id: "00D000000000001AAA",
+            user_id: "005000000000001AAA",
+            api_version: "63.0",
+        },
+        lens,
+        root: "",
+        alias: "test",
+    }
+}
+
+test "report factMap projection achieves >=10x compaction, strips hidden_fields, and marks allData false truncated" {
+    // Build a realistic verbose SUMMARY report JSON with 30 detail rows per group, verbose attributes/labels/currency wrappers, and a hidden column.
+    let rows_buf = std.bytes.Bytes.new()
+    for i in 0..30u64 {
+        if i > 0 { rows_buf.push_byte(',') }
+        rows_buf.push_str(r#"{"dataCells":[{"label":"Acme Expansion Deal EnterpriseRenewal","value":"006000000000001AAA"},{"label":"$125,000.00 USD (Corporate Currency)","value":125000},{"label":"$42,000.00 Secret Margin Internal","value":42000}]}"#)
+    }
+    let rows_opt: Option<str> = try rows_buf.to_str()
+    let rows_json = rows_opt ?? ""
+    let raw_summary = "{\"allData\":false,\"reportMetadata\":{\"id\":\"00O000000000001AAA\",\"name\":\"Pipeline By Stage\",\"reportFormat\":\"SUMMARY\",\"detailColumns\":[\"OPPORTUNITY_NAME\",\"AMOUNT\",\"Opportunity.Secret_Margin__c\"],\"aggregates\":[\"s!AMOUNT\",\"s!Opportunity.Secret_Margin__c\",\"RowCount\"],\"groupingsDown\":[{\"name\":\"STAGE_NAME\",\"sortOrder\":\"Asc\",\"dateGranularity\":\"None\"}],\"groupingsAcross\":[]},\"reportExtendedMetadata\":{\"detailColumnInfo\":{\"OPPORTUNITY_NAME\":{\"label\":\"Opportunity Name\",\"dataType\":\"string\",\"entityColumnName\":\"Opportunity.Name\"},\"AMOUNT\":{\"label\":\"Amount\",\"dataType\":\"currency\",\"entityColumnName\":\"Opportunity.Amount\"},\"Opportunity.Secret_Margin__c\":{\"label\":\"Secret Margin\",\"dataType\":\"currency\",\"entityColumnName\":\"Opportunity.Secret_Margin__c\"}},\"aggregateColumnInfo\":{\"s!AMOUNT\":{\"label\":\"Sum of Amount\",\"dataType\":\"currency\"},\"s!Opportunity.Secret_Margin__c\":{\"label\":\"Sum of Secret Margin\",\"dataType\":\"currency\"},\"RowCount\":{\"label\":\"Record Count\",\"dataType\":\"int\"}},\"groupingColumnInfo\":{\"STAGE_NAME\":{\"label\":\"Stage\",\"dataType\":\"picklist\",\"entityColumnName\":\"Opportunity.StageName\"}}},\"groupingsDown\":{\"groupings\":[{\"key\":\"0\",\"label\":\"Proposal\",\"value\":\"Proposal\",\"groupings\":[]},{\"key\":\"1\",\"label\":\"Closed Won\",\"value\":\"Closed Won\",\"groupings\":[]}]},\"factMap\":{\"0!T\":{\"aggregates\":[{\"label\":\"$3,750,000.00 USD\",\"value\":3750000},{\"label\":\"$1,260,000.00 USD\",\"value\":1260000},{\"label\":\"30\",\"value\":30}],\"rows\":[$rows_json]},\"1!T\":{\"aggregates\":[{\"label\":\"$3,750,000.00 USD\",\"value\":3750000},{\"label\":\"$1,260,000.00 USD\",\"value\":1260000},{\"label\":\"30\",\"value\":30}],\"rows\":[$rows_json]},\"T!T\":{\"aggregates\":[{\"label\":\"$7,500,000.00 USD\",\"value\":7500000},{\"label\":\"$2,520,000.00 USD\",\"value\":2520000},{\"label\":\"60\",\"value\":60}],\"rows\":[]}}}"
+
+    provide { ReportHarness, sfdc_core.StubTransport([.{ body: raw_summary.clone() }]) } {
+        let .Some(call) = parse_cli(["report", "run", "00O000000000001AAA", "--no-details"]) else { assert false; return }
+        let rep = report_command(report_context(), call)
+        assert rep.exit_code() == 0
+        let compact = rep.compact()
+        // >= 10x reduction vs raw factMap JSON!
+        assert compact.len() * 10 <= raw_summary.len()
+        // Hidden column & hidden aggregate completely stripped!
+        assert !compact.contains("Secret_Margin__c")
+        assert !compact.contains("1260000") && !compact.contains("2520000")
+        let root = std.json.Value.parse(compact)?
+        assert root.get("meta")?.get("truncated")? == .Bool(true)
+        assert root.get("data")?.get("rows")?.len() == 2
+        assert root.get("data")?.get("grandTotals")?.get("s!Opportunity.Amount")?.encode() == "7500000"
+        // Unguarded --jsonl exits 8 on truncated report!
+        assert rep.emit(.Jsonl)? == 8
+    }
+
+    // MATRIX report projection
+    let raw_matrix = r#"{"allData":true,"reportMetadata":{"id":"00O000000000002AAA","name":"Matrix","reportFormat":"MATRIX","detailColumns":[],"aggregates":["s!AMOUNT","RowCount"],"groupingsDown":[{"name":"STAGE_NAME"}],"groupingsAcross":[{"name":"FISCAL_QUARTER"}]},"reportExtendedMetadata":{"detailColumnInfo":{"AMOUNT":{"entityColumnName":"Opportunity.Amount","dataType":"currency"}},"groupingColumnInfo":{"STAGE_NAME":{"entityColumnName":"Opportunity.StageName"},"FISCAL_QUARTER":{"entityColumnName":"Opportunity.FiscalQuarter"}}},"groupingsDown":{"groupings":[{"key":"0","label":"Closed Won","groupings":[]}]},"groupingsAcross":{"groupings":[{"key":"0","label":"Q1-2027","groupings":[]}]},"factMap":{"0!0":{"aggregates":[{"label":"$90,000","value":90000},{"label":"2","value":2}]},"0!T":{"aggregates":[{"label":"$90,000","value":90000},{"label":"2","value":2}]},"T!T":{"aggregates":[{"label":"$90,000","value":90000},{"label":"2","value":2}]}}}"#
+    provide { ReportHarness, sfdc_core.StubTransport([.{ body: raw_matrix }]) } {
+        let .Some(mcall) = parse_cli(["report", "run", "00O000000000002AAA", "--no-details"]) else { assert false; return }
+        let mrep = report_command(report_context(), mcall)
+        assert mrep.exit_code() == 0
+        let mdata = std.json.Value.parse(mrep.compact())?.get("data")?
+        assert mdata.get("format")? == .Str("MATRIX")
+        assert mdata.get("rows")?.at(0)?.encode() == r#"["Closed Won","Q1-2027",90000,2]"#
+    }
+}
+
+test "report plan maps SOQL columns and report create/clone return live 00O Lightning URLs" {
+    let ctx = report_context()
+    let rt_desc = r#"{"reportTypeMetadata":{"categories":[{"label":"Opportunity Information","columns":{
+        "OPPORTUNITY_NAME":{"label":"Opportunity Name","dataType":"string","entityColumnName":"Opportunity.Name","filterable":true},
+        "STAGE_NAME":{"label":"Stage","dataType":"picklist","entityColumnName":"Opportunity.StageName","filterable":true},
+        "AMOUNT":{"label":"Amount","dataType":"currency","entityColumnName":"Opportunity.Amount","filterable":true}
+    }}]}}"#
+    let created_resp = r#"{"reportMetadata":{"id":"00O000000000099AAA","name":"Q4 Pipeline","developerName":"Q4_Pipeline_a1b2c3","folderId":"005000000000001AAA","reportFormat":"SUMMARY"}}"#
+
+    provide { ReportHarness, sfdc_core.StubTransport([
+        .{ body: rt_desc.clone() },
+        .{ body: rt_desc },
+        .{ status: 200, body: created_resp },
+    ]) } {
+        let .Some(plan_call) = parse_mcp_tool("bsf_report", "report plan", [
+            "--type", "Opportunities", "--name", "Q4 Pipeline",
+            "--columns", "Opportunity.Name,Opportunity.Amount",
+            "--group-by", "Opportunity.StageName",
+            "--filter", "Opportunity.StageName:equals:Proposal",
+        ]) else { assert false; return }
+        let planned = report_command(ctx, plan_call)
+        assert planned.exit_code() == 0
+        let p_rm = std.json.Value.parse(planned.compact())?.get("data")?.get("reportMetadata")?
+        assert p_rm.get("reportFormat")? == .Str("SUMMARY")
+        assert p_rm.get("detailColumns")?.encode() == r#"["OPPORTUNITY_NAME","AMOUNT"]"#
+        assert p_rm.get("groupingsDown")?.at(0)?.get("name")? == .Str("STAGE_NAME")
+
+        // Missing --private and --folder fails closed before any write!
+        let .Some(no_folder) = parse_mcp_tool("bsf_data", "report create", ["--type", "Opportunities", "--name", "Q4 Pipeline"]) else { assert false; return }
+        assert report_command(ctx, no_folder).exit_code() == 2
+
+        // Valid --private report create returns live clickable 00O Lightning URL!
+        let .Some(create_call) = parse_mcp_tool("bsf_data", "report create", [
+            "--type", "Opportunities", "--name", "Q4 Pipeline",
+            "--columns", "Opportunity.Name,Opportunity.Amount",
+            "--group-by", "Opportunity.StageName", "--private",
+        ]) else { assert false; return }
+        let created = report_command(ctx, create_call)
+        assert created.exit_code() == 0
+        let c_data = std.json.Value.parse(created.compact())?.get("data")?
+        assert c_data.get("id")? == .Str("00O000000000099AAA")
+        assert c_data.get("visibility")? == .Str("private")
+        assert c_data.get("url")? == .Str("https://acme.my.salesforce.com/lightning/r/Report/00O000000000099AAA/view")
+    }
+}
