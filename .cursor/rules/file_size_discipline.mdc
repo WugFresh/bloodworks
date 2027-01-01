@@ -1,0 +1,10 @@
+---
+description: Keep Blood sources small enough to review
+alwaysApply: true
+---
+
+Split `.blood` files by responsibility near 800 lines (soft limit); never
+exceed 1,200 lines. Keep tests in sibling `*_tests.blood` files. A namespace
+can span multiple files. Prefer extracting types and focused helpers to
+introducing a new package without a reusable boundary. Do not raise limits,
+grow existing exceptions, or compress code to bypass a budget.

@@ -1,0 +1,18 @@
+---
+description: T-shaped dependency graph and agent-facing CLI contracts
+alwaysApply: true
+---
+
+Each app is a standalone entry point. No app-to-app edges or library-to-app
+edges, including tests, paths, subprocess calls and generated sources. Share
+code through acyclic `pkg/*` libraries referenced by manifest name. Keep the
+checkout name out of import paths. Apps wire host providers; libraries declare
+`needs` and narrow `caps`.
+
+For Bloodforce, share typed operations between CLI and MCP. Default to compact
+structured responses for agents; support explicit `--compact` and `--json`.
+Reserve stdout for results and stderr for diagnostics; no spinners on pipes.
+Use stable codes and file/line/column spans on errors. Filter schema fields,
+page results, and expose continuations instead of dumping whole orgs.
+Preview writes by default for agents, distinguish sandbox from production, and
+require explicit production confirmation bound to the chosen target.

@@ -1,0 +1,16 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+__pycache__/
+/.pytest_cache/
+/dist/
+/bsf
+/apps/bsf/bsf
+*.db
+*.db-wal
+*.db-shm

@@ -1,0 +1,17 @@
+---
+description: Suite conventions for focused commits and branch safety
+alwaysApply: true
+---
+
+Use a lowercase feature branch off the assigned base (`dev` for daily work
+when available, otherwise `main`; `main` is the release channel). Follow the
+task's branch naming requirements. Don't commit directly to a shared trunk.
+
+Use lowercase `<area> - <subarea> - <imperative>` subjects. Example:
+`git commit -m "bsf - doctor - check local state"`. Use one PowerShell-safe
+command per line. Review `git status`, `git diff`, `git diff --cached` and
+`git log -3 --oneline`. Stage only intended files. Run the gates in `AGENTS.md`.
+
+Commit, push and open PRs when requested. Never bypass hooks, force-push to
+shared branches, merge, publish or tag without authorization. Keep each
+app's `VERSION` and manifest version aligned; release tags use `<app>-vX.Y.Z`.

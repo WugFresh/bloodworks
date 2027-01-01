@@ -1,0 +1,44 @@
+namespace bsf
+
+fn init_state(home: str) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError, sql.Error }
+{
+    if home == "" { return false }
+    std.sys.Fs.make_dir_all(home)?
+    provide { sql.sqlite.Open(std.path.join(home, "state.db"), .{}) } {
+        if sql.sqlite.Sqlite.pragma_str("journal_mode")? != "wal" { return false }
+        sql.Db.exec_script("CREATE TABLE IF NOT EXISTS bsf_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")?
+        true
+    }
+}
+
+fn run(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    if args.len() == 0 || (args.len() == 1 && (args[0] == "--help" || args[0] == "-h")) {
+        std.sys.Stdio.write_out("Bloodforce - independent CLI for Salesforce orgs\nUsage: bsf --version | --help | doctor --json\n")?
+    } else if args.len() == 1 && args[0] == "--version" {
+        std.sys.Stdio.write_out("bsf 0.1.0\n")?
+    } else if args.len() == 2 && args[0] == "doctor" && args[1] == "--json" {
+        if std.sys.Env.var("BSF_HOME") is .Some(home) {
+            if !(init_state(home) ?? false) {
+                std.sys.Stdio.write_out("{\"error\":\"state_init_failed\"}\n")?
+                return 1
+            }
+        }
+        std.sys.Stdio.write_out("{\"name\":\"bsf\",\"version\":\"0.1.0\",\"mode\":\"bootstrap\"}\n")?
+    } else {
+        std.sys.Stdio.eprintln("bsf: invalid arguments; see bsf --help")
+        return 2
+    }
+    0
+}
+
+pub fn main() -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError }
+{
+    run(std.os.args())?
+}

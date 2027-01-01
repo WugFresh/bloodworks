@@ -1,0 +1,12 @@
+Package {
+    name: "bsf"
+    version: "0.1.0"
+    entry: "bsf.main"
+    src: "src"
+    caps: [.Env, .Stdio, .Clock, .Fs, .Random]
+    deps: [
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    windows: Windows { product: "Bloodforce", description: "Independent CLI for Salesforce orgs" }
+}
