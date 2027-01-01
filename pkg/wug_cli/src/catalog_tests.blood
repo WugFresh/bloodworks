@@ -23,6 +23,8 @@ test "catalog generates CLI and tool routing with identical effects and flags" {
         assert call.format() == .Json
         assert spec.switches.contains("--compact")
         assert spec.switches.contains("--jsonl")
+        assert spec.switches.contains("--ascii")
+        assert spec.switches.contains("--allow-truncated")
         if spec.tool is .Some(name) {
             let .Some(other) = parse_tool(name, spec.name, tool_args) else { assert false; return }
             assert other.spec.effect == call.spec.effect
@@ -94,4 +96,93 @@ test "route rejects malformed flags and wrong tool even for valid operations" {
     assert run.spec.effect == .MutateCodeOrExec
     let .Some(check) = parse(["code", "check", "example.cls"]) else { assert false; return }
     assert check.spec.effect == .CheckOnly
+}
+
+test "flexible CLI supports -o/-f aliases, --opt=value, leading global flags, -- and --ascii while MCP stays strict" {
+    let .Some(leading) = parse(["-o", "dev", "q", "SELECT Id FROM Account", "--json"]) else { assert false; return }
+    assert leading.spec.name == "q"
+    assert leading.options.get("--target-org")? == "dev"
+    assert leading.operands == ["SELECT Id FROM Account"]
+    assert leading.format() == .Json && !leading.ascii()
+
+    let .Some(eq_split) = parse(["--target-org=sandbox", "q", "-f=query.soql", "--limit=5", "--jsonl", "--ascii"]) else { assert false; return }
+    assert eq_split.spec.name == "q"
+    assert eq_split.options.get("--target-org")? == "sandbox"
+    assert eq_split.options.get("--file")? == "query.soql"
+    assert eq_split.options.get("--limit")? == "5"
+    assert eq_split.ascii()
+    assert eq_split.format() == .JsonlBoundedAscii
+
+    let .Some(short_file) = parse(["data", "create", "Account", "-o=dev", "-f", "acc.json"]) else { assert false; return }
+    assert short_file.options.get("--target-org")? == "dev"
+    assert short_file.options.get("--file")? == "acc.json"
+
+    let .Some(ddash) = parse(["-o", "dev", "q", "--", "-weird-soql-operand"]) else { assert false; return }
+    assert ddash.operands == ["-weird-soql-operand"]
+    assert ddash.options.get("--target-org")? == "dev"
+
+    // Leading -o on commands without --target-org or duplicate -o / --target-org must fail.
+    assert parse(["-o", "dev", "doctor"]).is_none()
+    assert parse(["-o", "dev", "q", "--target-org", "prod"]).is_none()
+    assert parse(["q", "--json=true"]).is_none()
+    assert parse(["q", "--limit="]).is_none()
+    assert parse(["q", "--limit=-1"]).is_none()
+
+    // MCP parse_tool remains strict against CLI-only aliases, = splitting, and --.
+    let forbidden: Vec<Vec<str>> = [
+        ["-o", "dev"], ["--target-org=dev"], ["-o=dev"],
+        ["-f", "x.soql"], ["--file=x.soql"], ["-f=x.soql"],
+        ["--config=bsf.toml"], ["--", "SELECT 1"], ["--help"], ["-h"]
+    ]
+    for item in forbidden {
+        assert parse_tool("bsf_query", "q", item).is_none()
+    }
+    assert parse_tool("bsf_query", "q", ["--limit=5"]).is_none()
+}
+
+test "subcommand --help, -h and help <cmd> [--json] cover all commands offline without scare disclaimers" {
+    provide { std.sys.Stdio.Capture } {
+        let specs = catalog()
+        for spec in specs {
+            let .Some(txt) = command_help(spec.name) else { assert false; return }
+            assert txt.contains("bsf ${spec.name}")
+            assert !txt.ascii_lower_str().contains("unaudited")
+            assert !txt.ascii_lower_str().contains("pre-audit")
+            let .Some(js) = command_help_json(spec.name) else { assert false; return }
+            let parsed = std.json.Value.parse(js)?
+            assert parsed.get("ok")? == .Bool(true)
+            assert parsed.get("data")?.get("name")? == .Str(spec.name.clone())
+
+            let flag_args = spec.name.split(" ")
+            flag_args.push("--help")
+            let .Some(h1) = parse(flag_args) else { assert false; return }
+            assert h1.spec.name == "help"
+            assert h1.help_topic() == .Some(spec.name.clone())
+            assert success(.None, .Null, .{}).emit(h1.format())? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == txt
+            std.sys.Stdio.Capture.clear_stdout()
+
+            let short_args = spec.name.split(" ")
+            short_args.push("-h")
+            let .Some(h2) = parse(short_args) else { assert false; return }
+            assert h2.spec.name == "help" && h2.help_topic() == .Some(spec.name.clone())
+
+            let topic_args: Vec<str> = ["help"]
+            for w in spec.name.split(" ") { topic_args.push(w.clone()) }
+            let .Some(h3) = parse(topic_args.clone()) else { assert false; return }
+            assert h3.spec.name == "help" && h3.help_topic() == .Some(spec.name.clone())
+
+            topic_args.push("--json")
+            let .Some(h4) = parse(topic_args) else { assert false; return }
+            assert success(.None, .Null, .{}).emit(h4.format())? == 0
+            let pretty_doc = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert pretty_doc.get("data")?.get("name")? == .Str(spec.name.clone())
+            std.sys.Stdio.Capture.clear_stdout()
+        }
+        assert command_help("nonexistent").is_none()
+        assert command_help_json("nonexistent").is_none()
+        assert parse(["help", "nonexistent"]).is_none()
+        assert parse(["nonexistent", "--help"]).is_none()
+        assert parse(["q", "--unknown", "--help"]).is_none()
+    }
 }
