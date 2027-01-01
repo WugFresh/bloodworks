@@ -104,6 +104,8 @@ def test_readme_and_security_posture_and_benchmarks():
         "ops/build.sh",
         r".\ops\build.ps1",
         "by WugFresh · a `bloodworks` initiative",
+        "## Built with Blood & Acknowledgments",
+        "https://github.com/anomalyco/blood",
         "not affiliated with, endorsed by, or sponsored by Salesforce",
     ):
         assert required in readme, f"README.md missing required content: {required}"

@@ -317,6 +317,14 @@ Both scripts verify the Blood `0.0.30` compiler archive against pinned SHA-256 d
 
 ---
 
+## Built with Blood & Acknowledgments
+
+**Bloodforce (`bsf`)** is Wug Fresh's ([@WugFresh](https://github.com/WugFresh)) first open-source project written in **[Blood](https://github.com/anomalyco/blood)**.
+
+Thank you to the [Blood language](https://github.com/anomalyco/blood) team for building the compiler, algebraic effect handlers (`provide` and capability-scoped `needs`), native `crypto.awslc` and `tls.awslc` bindings, and standard library (`std`, `http`, `sql.sqlite`, `json`, `toml`) that make sub-millisecond startup and single-binary agent tooling practical without a runtime dependency tree. `bsf` is the opening release in the `bloodworks` initiative — excited to build and ship more native developer tools on this foundation.
+
+---
+
 ## Security & Licensing
 
 - **Zero telemetry & strict origin policy:** `bsf` sends zero analytics or telemetry anywhere. Native transport uses TLS 1.3 via `crypto.awslc` and `tls.awslc` (or set `BSF_TRANSPORT=curl` for TLS 1.2 / corporate HTTPS proxies). Both paths enforce Salesforce HTTPS origins, reject redirects, and keep credentials out of `argv` and SQLite. See [`SECURITY.md`](SECURITY.md) for security architecture and private vulnerability disclosure.
