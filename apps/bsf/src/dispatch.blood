@@ -37,7 +37,7 @@ fn tier_name(tier: sfdc_core.Tier) -> str {
     }
 }
 
-priv fn lens_required_env() -> bool needs { std.sys.Env } {
+fn lens_required_env() -> bool needs { std.sys.Env } {
     let val = std.text.ascii_lower_str(std.sys.Env.var("BSF_REQUIRE_LENS") ?? "")
     val == "1" || val == "true"
 }
@@ -187,7 +187,7 @@ fn execute(mut cache: Identities, session: wug_vault.Session, call: wug_cli.Invo
     }
 }
 
-priv fn vault_error_reply(error: wug_vault.VaultError, alias: str) -> Reply {
+fn vault_error_reply(error: wug_vault.VaultError, alias: str) -> Reply {
     let code = error.code()
     let msg = error.message()
     if error is .SfTimeout {

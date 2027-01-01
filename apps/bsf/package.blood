@@ -17,6 +17,8 @@ Package {
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "csv", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
     ]
     windows: Windows { product: "Bloodforce", description: "Independent CLI for Salesforce orgs" }
 }

@@ -1,0 +1,594 @@
+namespace bsf
+
+@derive(Copy, Eq, Show)
+enum StreamFormat { Csv, Tsv, Jsonl }
+
+@derive(std.Json)
+priv struct ExportReceipt {
+    path: str,
+    rows: u64,
+    bytes: u64,
+    sha256: str,
+    cols: Vec<str>,
+    complete: bool = true,
+}
+
+enum StreamOutcome {
+    Reply(Reply),
+    PipeDone,
+    PipeFailed(u8),
+}
+
+priv fn detect_stream_format(call: wug_cli.Invocation, out_path: str) -> Option<StreamFormat> {
+    let explicit: Option<StreamFormat> = if call.switches.contains("--csv") {
+        .Some(.Csv)
+    } else if call.switches.contains("--tsv") {
+        .Some(.Tsv)
+    } else if call.switches.contains("--jsonl") {
+        .Some(.Jsonl)
+    } else {
+        .None
+    }
+    if call.switches.contains("--compact") || call.switches.contains("--json") { return .None }
+    if out_path.is_empty() { return explicit }
+    let low = std.text.ascii_lower_str(out_path)
+    let ext_fmt: StreamFormat = if low.ends_with(".csv") {
+        .Csv
+    } else if low.ends_with(".tsv") {
+        .Tsv
+    } else if low.ends_with(".jsonl") {
+        .Jsonl
+    } else {
+        return .None
+    }
+    if explicit is .Some(exp) {
+        if exp != ext_fmt { return .None }
+    }
+    .Some(ext_fmt)
+}
+
+priv fn resolve_jailed_export_path(root: str, raw_rel: str) -> Option<(str, str)>
+    needs { std.sys.Fs }
+{
+    if raw_rel.is_empty() || raw_rel.len() > 512 || raw_rel.contains("\0") || raw_rel.contains(":") {
+        return .None
+    }
+    if std.path.is_abs_in(.Posix, raw_rel) || std.path.is_abs_in(.Windows, raw_rel) {
+        return .None
+    }
+    let normalized = raw_rel.replace("\\", "/")
+    if normalized.starts_with("/") || normalized.ends_with("/") { return .None }
+    let parts = normalized.split("/")
+    if parts.is_empty() { return .None }
+    for i in 0..parts.len() {
+        let seg = parts[i]
+        if seg.is_empty() || seg == "." || seg == ".." { return .None }
+        let low = std.text.ascii_lower_str(seg)
+        if i == 0 && (low == ".git" || low == ".sfdx" || low == ".sf") { return .None }
+        if i + 1 == parts.len() && (low == "bloodforce.toml" || low == ".bloodforce.local.toml") {
+            return .None
+        }
+    }
+    let flavor = std.path.host_flavor()
+    let base = if root.is_empty() {
+        let .Ok(resolved) = try std.sys.Fs.resolve(".") else { return .None }
+        resolved
+    } else {
+        root.clone()
+    }
+    let cur = base.clone()
+    for i in 0..parts.len() - 1 {
+        cur = std.path.join_in(flavor, cur, parts[i])
+        if std.sys.Fs.exists(cur) ?? false {
+            let st = std.sys.Fs.lstat(cur) ?? return .None
+            if !(st.kind is .Dir) { return .None }
+        } else {
+            std.sys.Fs.create_dir_mode(cur, 0o700) ?? {
+                if !(std.sys.Fs.exists(cur) ?? false) { return .None }
+            }
+            let st = std.sys.Fs.lstat(cur) ?? return .None
+            if !(st.kind is .Dir) { return .None }
+        }
+    }
+    let full = std.path.join_in(flavor, cur, parts[parts.len() - 1])
+    if std.sys.Fs.exists(full) ?? false {
+        let st = std.sys.Fs.lstat(full) ?? return .None
+        if !(st.kind is .File) { return .None }
+    }
+    .Some((normalized, full))
+}
+
+priv fn flatten_record_cols(
+    prefix: str,
+    obj: std.json.Value,
+    obj_lens: sfdc_project.ObjectLens,
+    include_hidden: bool,
+    mut cols: Vec<str>,
+    mut seen: Set<str>,
+) {
+    let .Object { keys, values } = obj else { return }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let path = if prefix.is_empty() { k.clone() } else { "$prefix.$k" }
+        if !include_hidden && (obj_lens.hidden(k) || obj_lens.hidden(path)) { continue }
+        let v = values.get(i)
+        if v is .Object { .. } && v.get_view("records").is_none() {
+            flatten_record_cols(path, v.clone(), obj_lens, include_hidden, mut cols, mut seen)
+        } else if seen.insert(path.clone()) {
+            cols.push(path)
+        }
+    }
+}
+
+priv fn lookup_flat_value(obj: std.json.Value, col_path: str) -> std.json.Value {
+    let parts = col_path.split(".")
+    let cur = obj.clone()
+    for i in 0..parts.len() {
+        let .Some(next) = cur.get_view(parts[i]) else { return .Null }
+        cur = next.to_owned()
+    }
+    cur
+}
+
+priv fn scalar_cell_bytes(val: std.json.Value, ascii: bool) -> str {
+    let text = match val {
+        .Null => "",
+        .Str(s) => s.clone(),
+        _ => val.encode(),
+    }
+    if ascii { wug_cli.escape_json_ascii(text) } else { text }
+}
+
+priv fn write_delimited_row(mut out: std.bytes.Bytes, cells: [str], opts: csv.Options) {
+    for i in 0..cells.len() {
+        if i > 0 { out.push_byte(opts.delimiter) }
+        csv.write_field(mut out, std.bytes.of_str(cells[i]), opts)
+    }
+    out.push_byte('\n')
+}
+
+priv fn filter_record_hidden(
+    obj: std.json.Value,
+    prefix: str,
+    obj_lens: sfdc_project.ObjectLens,
+    include_hidden: bool,
+) -> std.json.Value {
+    if include_hidden { return obj.clone() }
+    let .Object { keys, values } = obj else { return obj.clone() }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let path = if prefix.is_empty() { k.clone() } else { "$prefix.$k" }
+        if obj_lens.hidden(k) || obj_lens.hidden(path) { continue }
+        let v = values.get(i).clone()
+        if v is .Object { .. } && v.get_view("records").is_none() {
+            out.push(k, filter_record_hidden(v, path, obj_lens, include_hidden))
+        } else {
+            out.push(k, v)
+        }
+    }
+    out.finish()
+}
+
+priv fn format_page_chunk(
+    records: [std.json.Value],
+    fmt: StreamFormat,
+    ascii: bool,
+    obj_lens: sfdc_project.ObjectLens,
+    include_hidden: bool,
+    fallback_cols: [str],
+    mut locked_cols: Vec<str>,
+    mut header_written: bool,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    out.clear()
+    if fmt is .Jsonl {
+        for rec in records {
+            let .Object { keys, .. } = rec else { return false }
+            let dup = Set.new<str>()
+            for j in 0..keys.len() {
+                if !dup.insert(keys.get(j).clone()) { return false }
+            }
+            if locked_cols.is_empty() {
+                let seen = Set.new<str>()
+                flatten_record_cols("", rec.clone(), obj_lens, include_hidden, mut locked_cols, mut seen)
+            }
+            let cleaned = filter_record_hidden(rec.clone(), "", obj_lens, include_hidden)
+            let line = cleaned.encode()
+            if ascii { out.push_str(wug_cli.escape_json_ascii(line)) } else { out.push_str(line) }
+            out.push_byte('\n')
+        }
+        return true
+    }
+    let csv_opts = if fmt is .Csv { csv.Options.rfc4180() } else { csv.Options.tsv() }
+    if locked_cols.is_empty() {
+        let seen = Set.new<str>()
+        for rec in records {
+            let .Object { keys, .. } = rec else { return false }
+            let dup = Set.new<str>()
+            for j in 0..keys.len() {
+                if !dup.insert(keys.get(j).clone()) { return false }
+            }
+            flatten_record_cols("", rec.clone(), obj_lens, include_hidden, mut locked_cols, mut seen)
+        }
+        if locked_cols.is_empty() {
+            for col in fallback_cols {
+                if (!include_hidden && obj_lens.hidden(col)) || !seen.insert(col.clone()) { continue }
+                locked_cols.push(col.clone())
+            }
+        }
+    }
+    if !header_written && !locked_cols.is_empty() {
+        write_delimited_row(mut out, locked_cols, csv_opts)
+        header_written = true
+    }
+    for rec in records {
+        let .Object { keys, .. } = rec else { return false }
+        let dup = Set.new<str>()
+        for j in 0..keys.len() {
+            if !dup.insert(keys.get(j).clone()) { return false }
+        }
+        let cells = Vec.with_capacity<str>(locked_cols.len())
+        for col in locked_cols {
+            cells.push(scalar_cell_bytes(lookup_flat_value(rec.clone(), col), ascii))
+        }
+        write_delimited_row(mut out, cells, csv_opts)
+    }
+    true
+}
+
+fn emit_bounded_delimited(reply: Reply, call: wug_cli.Invocation) -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let ascii = call.switches.contains("--ascii")
+    if reply.status != 0 {
+        return reply.emit(if ascii { .CompactAscii } else { .Compact })?
+    }
+    let .Ok(root) = try std.json.Value.parse(reply.json) else { return reply.emit(.Compact)? }
+    if root.get_view("meta") is .Some(meta) {
+        let trunc = (meta.get("truncated") ?? .Null) == .Bool(true)
+        let trunc_sub = (meta.get("truncatedSubqueries") ?? .Null) == .Bool(true)
+        let allowed = call.switches.contains("--allow-truncated") || call.options.contains("--limit")
+        if (trunc || trunc_sub) && !allowed {
+            let err = issue(2, "E_JSONL_TRUNCATED")
+            return err.emit(if ascii { .CompactAscii } else { .Compact })?
+        }
+    }
+    let .Some(data) = root.get_view("data") else { return reply.emit(.Compact)? }
+    let .Some(cols_val) = data.get_view("cols") else { return reply.emit(.Compact)? }
+    let .Some(rows_val) = data.get_view("rows") else { return reply.emit(.Compact)? }
+    let .List { items: col_items } = cols_val else { return reply.emit(.Compact)? }
+    let .List { items: row_items } = rows_val else { return reply.emit(.Compact)? }
+    if col_items.len() == 0 && row_items.len() == 0 { return 0 }
+    let csv_opts = if call.switches.contains("--csv") { csv.Options.rfc4180() } else { csv.Options.tsv() }
+    let buf = std.bytes.Bytes.new()
+    let headers = Vec.new<str>()
+    for i in 0..col_items.len() {
+        headers.push(if col_items.get(i) is .Str(s) { s.clone() } else { col_items.get(i).encode() })
+    }
+    write_delimited_row(mut buf, headers, csv_opts)
+    for r in 0..row_items.len() {
+        let .List { items: cells_v } = row_items.get(r) else { continue }
+        let row_cells = Vec.new<str>()
+        for c in 0..cells_v.len() {
+            row_cells.push(scalar_cell_bytes(cells_v.get(c).clone(), ascii))
+        }
+        write_delimited_row(mut buf, row_cells, csv_opts)
+    }
+    std.sys.Stdio.write_out(buf.to_str() ?? "")?
+    0
+}
+
+priv fn step_page_bound(
+    session: wug_vault.Session,
+    target: sfdc_core.Target,
+    soql: str,
+    locator: str,
+    include_deleted: bool,
+) -> sfdc_api.QueryPage
+    needs { sfdc_core.Gateway, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process }
+{
+    provide { sfdc_core.Bound(session, target) } {
+        sfdc_api.query_page_step(soql, locator, include_deleted, 2000)
+    }
+}
+
+fn dispatch_streaming_query(
+    mut provider: wug_vault.SessionProvider,
+    mut cache: Identities,
+    call: wug_cli.Invocation,
+    project_override: str = "",
+) -> StreamOutcome
+    needs { sfdc_core.Gateway, wug_vault.Keyring, std.sys.Env, std.sys.Fs, std.sys.Clock,
+        std.sys.Random, std.sys.Process, std.sys.Stdio }
+{
+    let root = project_root_from(project_override) ?? return .Reply(issue(2, "E_PROJECT_ROOT"))
+    let state = state_dir()
+    if wug_vault.session_cache_mode() == "invalid" { return .Reply(issue(2, "E_SESSION_CACHE")) }
+    if !call.switches.contains("--all") {
+        return .Reply(custom_failure(
+            .Usage, .None, .None, "E_USAGE",
+            "Pass --all with --out <path> to stream all pages.",
+            .None, .None, [], ["bsf q \"<SOQL>\" --all --out exports/rows.csv"],
+        ))
+    }
+    if call.options.contains("--cursor") || call.options.contains("--limit") {
+        return .Reply(issue(2, "INVALID_QUERY_OPTIONS"))
+    }
+    let raw_out = call.options.lookup("--out") ?? ""
+    let .Some(fmt) = detect_stream_format(call, raw_out) else {
+        let code = if raw_out.is_empty() { "E_STREAM_FORMAT_REQUIRED" } else { "E_EXPORT_PATH" }
+        return .Reply(issue(2, code))
+    }
+    let out_pair: Option<(str, str)> = if raw_out.is_empty() {
+        .None
+    } else {
+        let .Some(pair) = resolve_jailed_export_path(root, raw_out) else {
+            return .Reply(issue(2, "E_EXPORT_PATH"))
+        }
+        .Some(pair)
+    }
+    let config = call.options.lookup("--config") ?? ""
+    let dir = std.sys.Env.var("BSF_CONFIG_DIR") ?? ""
+    let lens = sfdc_project.load_lens(config, root, dir) catch {
+        error => return .Reply(issue(2, error.code()))
+    }
+    if lens_required_env() && !lens.has_source {
+        return .Reply(issue(4, "E_LENS_REQUIRED"))
+    }
+    let resolved_target = resolve_target_org(call, root)
+    let locks = if state.is_empty() { "" } else { std.path.join_in(std.path.host_flavor(), state, "locks") }
+    let alias = resolved_target.alias.clone()
+    let stdin_tok = call.switches.contains("--token-stdin")
+    let session = provider.resolve(alias, locks, stdin_tok) catch {
+        error => return .Reply(vault_error_reply(error, alias))
+    }
+    if !sfdc_core.allowed_origin(session.instance_url) {
+        session.wipe()
+        return .Reply(issue(3, "E_ORIGIN_OR_ORG"))
+    }
+    let journal = if state.is_empty() { "" } else { std.path.join_in(std.path.host_flavor(), state, "intents") }
+    let target = sfdc_core.Target { org_id: "", journal_dir: journal, lens: lens.clone() }
+    let key = sfdc_core.Gateway.identity_tag(session, "lookup") ?? ""
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    let user = ""
+    let org_res: Option<sfdc_core.Organization> = if !call.switches.contains("--refresh") {
+        if recall_identity(cache, state, key) is .Some(row) {
+            if verified_org(session, row, key, now) is .Some(hit) {
+                user = row.user_id.clone()
+                .Some(hit)
+            } else { .None }
+        } else { .None }
+    } else { .None }
+    let org = if org_res is .Some(hit) {
+        hit
+    } else {
+        let id_rep = sfdc_core.Gateway.send(session, target, sfdc_core.identity_request())
+        if id_rep.status == 401 && session.generation >= 0 {
+            let gen = session.generation
+            session.wipe()
+            session = provider.refresh_after_401(alias, locks, gen) catch {
+                error => return .Reply(vault_error_reply(error, alias))
+            }
+            let retry_id = sfdc_core.Gateway.send(session, target, sfdc_core.identity_request())
+            if retry_id.exit != 0 {
+                session.wipe()
+                return .Reply(issue(retry_id.exit, retry_id.code))
+            }
+            let .Some(parsed) = sfdc_core.organization(retry_id.body) else {
+                session.wipe()
+                return .Reply(issue(3, "E_IDENTITY"))
+            }
+            parsed
+        } else if id_rep.exit != 0 {
+            session.wipe()
+            return .Reply(issue(id_rep.exit, id_rep.code))
+        } else {
+            let .Some(parsed) = sfdc_core.organization(id_rep.body) else {
+                session.wipe()
+                return .Reply(issue(3, "E_IDENTITY"))
+            }
+            parsed
+        }
+    }
+    target.org_id = org.id.clone()
+    let policy = lens.policy_for(org.id)
+    let ctx = Context {
+        org: .{ id: org.id.clone(), tier: tier_name(org.tier), read_only: policy.read_only },
+        edition: org.edition.clone(),
+        scope: .{ org_id: org.id.clone(), instance_url: session.instance_url.clone(),
+            api_version: session.api_version.clone(), user_id: user.clone() },
+        lens: lens.clone(), root: root.clone(), state: state.clone(),
+        alias: if !alias.is_empty() { alias.clone() } else { session.alias.clone() },
+    }
+    if ctx.scope.user_id.is_empty() {
+        provide { sfdc_core.Bound(session, target) } {
+            ctx.scope.user_id = principal_id(org.id)
+        }
+    }
+    let .Some(soql) = query_text(ctx, call) else {
+        session.wipe()
+        return .Reply(problem(ctx, 2, "INVALID_QUERY_INPUT"))
+    }
+    if soql.trim().is_empty() {
+        session.wipe()
+        return .Reply(problem(ctx, 2, "INVALID_QUERY_INPUT"))
+    }
+    let selection = query_projection(soql)
+    if !call.switches.contains("--refresh") {
+        if selection is .Some(simple) {
+            if preflight(ctx, soql, simple) is .Some(err_rep) {
+                session.wipe()
+                return .Reply(err_rep)
+            }
+        }
+    }
+    let from_obj = if selection is .Some(s) { s.object.clone() } else { query_from_object(soql) }
+    let obj_lens = ctx.lens.object_for(from_obj)
+    let fallback_cols: Vec<str> = if selection is .Some(s) { s.fields.clone() } else { [] }
+    let include_deleted = call.switches.contains("--include-deleted") || call.switches.contains("--query-all")
+    let include_hidden = call.switches.contains("--include-hidden")
+    let ascii = call.switches.contains("--ascii")
+
+    if out_pair is .Some((rel_clean, full_path)) {
+        let .Ok(staged) = try std.sys.AtomicFile.create(full_path, 0o600) else {
+            session.wipe()
+            return .Reply(problem(ctx, 2, "E_EXPORT_IO"))
+        }
+        let sha = std.crypto.Sha256.new()
+        let total_rows = 0u64
+        let total_bytes = 0u64
+        let locked_cols = Vec.new<str>()
+        let header_written = false
+        let locator = ""
+        let visited = Set.new<str>()
+        let chunk = std.bytes.Bytes.new()
+        for _page_no in 0..5000u64 {
+            if !visited.insert(locator.clone()) {
+                staged.abort()
+                session.wipe()
+                return .Reply(problem(ctx, 7, "QUERY_CURSOR_LOOP"))
+            }
+            let step = step_page_bound(session, target, soql, locator, include_deleted)
+            if (step.response.status == 401 || step.response.code == "E_SESSION") && session.generation >= 0 {
+                let gen = session.generation
+                session.wipe()
+                let refreshed = try provider.refresh_after_401(alias, locks, gen)
+                match move refreshed {
+                    .Ok(fresh_sess) => {
+                        session = move fresh_sess
+                        let check_org = sfdc_core.Gateway.send(session, target, sfdc_core.identity_request())
+                        let same_org = if check_org.exit == 0 {
+                            if sfdc_core.organization(check_org.body) is .Some(v_org) { v_org.id == org.id } else { false }
+                        } else { false }
+                        if same_org {
+                            step = step_page_bound(session, target, soql, locator, include_deleted)
+                        } else {
+                            step = .{ response: .{ exit: 3, code: "E_ORIGIN_OR_ORG" } }
+                        }
+                    },
+                    .Err(v_err) => {
+                        staged.abort()
+                        return .Reply(vault_error_reply(v_err, alias))
+                    },
+                }
+            }
+            if step.response.exit != 0 {
+                staged.abort()
+                session.wipe()
+                if step.response.code == "E_AGGREGATE_TOO_LARGE" {
+                    return .Reply(problem(ctx, 5, "E_AGGREGATE_TOO_LARGE"))
+                }
+                return .Reply(failed_with_schema(ctx, step.response, from_obj))
+            }
+            let .Ok(records) = try std.json.decode<Vec<std.json.Value>>(step.response.body) else {
+                staged.abort()
+                session.wipe()
+                return .Reply(problem(ctx, 7, "INVALID_QUERY_RESPONSE"))
+            }
+            if !format_page_chunk(records, fmt, ascii, obj_lens, include_hidden, fallback_cols, mut locked_cols, mut header_written, mut chunk) {
+                staged.abort()
+                session.wipe()
+                return .Reply(problem(ctx, 7, "INVALID_QUERY_RESPONSE"))
+            }
+            if chunk.len() > 0 {
+                if (try staged.write_all(chunk.view_of())).is_err() {
+                    staged.abort()
+                    session.wipe()
+                    return .Reply(problem(ctx, 2, "E_EXPORT_IO"))
+                }
+                sha.update(chunk.view_of())
+                total_bytes += chunk.len()
+            }
+            total_rows += records.len()
+            let .Some(next) = step.next_cursor else { break }
+            locator = next.locator
+        }
+        session.wipe()
+        if (try staged.commit_durable(.Stable)).is_err() {
+            return .Reply(problem(ctx, 2, "E_EXPORT_IO"))
+        }
+        let rec_json = std.json.encode(ExportReceipt {
+            path: rel_clean,
+            rows: total_rows,
+            bytes: total_bytes,
+            sha256: hex_lower(sha.finish()),
+            cols: locked_cols,
+        })
+        let rec_val = std.json.Value.parse(rec_json) ?? .Null
+        return .Reply(ok(ctx, move rec_val, .{ rows: total_rows, total: .Some(total_rows), truncated: false }))
+    }
+
+    // Pipe mode: stream pages directly to stdout with per-uncommitted-page 401 refresh.
+    let locked_cols = Vec.new<str>()
+    let header_written = false
+    let locator = ""
+    let visited = Set.new<str>()
+    let chunk = std.bytes.Bytes.new()
+    for _page_no in 0..5000u64 {
+        if !visited.insert(locator.clone()) {
+            session.wipe()
+            let err = problem(ctx, 7, "QUERY_CURSOR_LOOP")
+            std.sys.Stdio.eprintln(err.compact())
+            return .PipeFailed(err.exit_code())
+        }
+        let step = step_page_bound(session, target, soql, locator, include_deleted)
+        if (step.response.status == 401 || step.response.code == "E_SESSION") && session.generation >= 0 {
+            let gen = session.generation
+            session.wipe()
+            let refreshed = try provider.refresh_after_401(alias, locks, gen)
+            match move refreshed {
+                .Ok(fresh_sess) => {
+                    session = move fresh_sess
+                    let check_org = sfdc_core.Gateway.send(session, target, sfdc_core.identity_request())
+                    let same_org = if check_org.exit == 0 {
+                        if sfdc_core.organization(check_org.body) is .Some(v_org) { v_org.id == org.id } else { false }
+                    } else { false }
+                    if same_org {
+                        step = step_page_bound(session, target, soql, locator, include_deleted)
+                    } else {
+                        step = .{ response: .{ exit: 3, code: "E_ORIGIN_OR_ORG" } }
+                    }
+                },
+                .Err(v_err) => {
+                    let err = vault_error_reply(v_err, alias)
+                    std.sys.Stdio.eprintln(err.compact())
+                    return .PipeFailed(err.exit_code())
+                },
+            }
+        }
+        if step.response.exit != 0 {
+            session.wipe()
+            let err = if step.response.code == "E_AGGREGATE_TOO_LARGE" {
+                problem(ctx, 5, "E_AGGREGATE_TOO_LARGE")
+            } else {
+                failed_with_schema(ctx, step.response, from_obj)
+            }
+            std.sys.Stdio.eprintln(err.compact())
+            return .PipeFailed(err.exit_code())
+        }
+        let .Ok(records) = try std.json.decode<Vec<std.json.Value>>(step.response.body) else {
+            session.wipe()
+            let err = problem(ctx, 7, "INVALID_QUERY_RESPONSE")
+            std.sys.Stdio.eprintln(err.compact())
+            return .PipeFailed(err.exit_code())
+        }
+        if !format_page_chunk(records, fmt, ascii, obj_lens, include_hidden, fallback_cols, mut locked_cols, mut header_written, mut chunk) {
+            session.wipe()
+            let err = problem(ctx, 7, "INVALID_QUERY_RESPONSE")
+            std.sys.Stdio.eprintln(err.compact())
+            return .PipeFailed(err.exit_code())
+        }
+        if chunk.len() > 0 {
+            if (try std.sys.Stdio.write_out(chunk.to_str() ?? "")).is_err() {
+                session.wipe()
+                return .PipeFailed(1)
+            }
+        }
+        let .Some(next) = step.next_cursor else { break }
+        locator = next.locator
+    }
+    session.wipe()
+    .PipeDone
+}

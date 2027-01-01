@@ -123,8 +123,20 @@ pub fn main() -> u8
             return status
         }
         let cache = Identities { persistent: true }
+        if call.spec.name == "q" && (call.switches.contains("--all") || call.options.contains("--out")) {
+            let outcome = dispatch_streaming_query(mut provider, mut cache, call, "")
+            provider.clear()
+            return match move outcome {
+                .Reply(rep) => rep.emit(call.format())?,
+                .PipeDone => 0,
+                .PipeFailed(code) => code,
+            }
+        }
         let result = dispatch(mut provider, mut cache, call, "")
         provider.clear()
+        if call.switches.contains("--csv") || call.switches.contains("--tsv") {
+            return emit_bounded_delimited(result, call)?
+        }
         result.emit(call.format())?
     }
 }
