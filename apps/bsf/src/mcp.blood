@@ -2,12 +2,12 @@ namespace bsf
 
 priv fn mcp_description(name: str) -> Option<str> {
     match name {
-        "bsf_ctx" => .Some("Inspect org context before making changes"),
-        "bsf_limits" => .Some("Check org usage limits"),
-        "bsf_schema" => .Some("Explore objects and relationships. For fields, pass the object name in args"),
-        "bsf_query" => .Some("Query records with SOQL in input. Pass --limit or --cursor and its value in args"),
-        "bsf_data" => .Some("Read or write records. Put object and optional ID in args, JSON or JSONL in input"),
-        "bsf_code" => .Some("Check or deploy existing Apex classes and triggers. Pass project-relative paths in args"),
+        "bsf_ctx" => .Some("Inspect org before writes"),
+        "bsf_limits" => .Some("Show org limits"),
+        "bsf_schema" => .Some("Explore schema. For fields put object in args"),
+        "bsf_query" => .Some("SOQL in input; --limit or --cursor and value in args"),
+        "bsf_data" => .Some("Read/write records. args: object, optional ID; input: JSON or JSONL"),
+        "bsf_code" => .Some("Check/deploy existing Apex classes or triggers; project-relative paths in args"),
         "bsf_apex" => .Some("Run Apex from input, run tests or inspect logs"),
         _ => .None,
     }

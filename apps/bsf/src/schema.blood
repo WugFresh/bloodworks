@@ -85,7 +85,7 @@ priv fn schema_slice(ctx: Context, move grid: SliceGrid, offset: u64, total: u64
         let meta = wug_cli.Meta { rows, total: .Some(total), truncated: end < total }
         if end < total { meta.next_cursor = .Some("$end") }
         let result = grid_reply(ctx, grid, move meta)
-        if result.compact().len() < ctx.lens.limits.max_output_bytes { return result }
+        if result.compact_len() < ctx.lens.limits.max_output_bytes { return result }
         if rows <= 1 { return problem(ctx, 2, "OUTPUT_LIMIT_TOO_SMALL") }
         grid.rows = grid.rows.slice(0, rows / 2)
     }
@@ -94,7 +94,7 @@ priv fn schema_slice(ctx: Context, move grid: SliceGrid, offset: u64, total: u64
 priv fn schema_detail(ctx: Context, text: str, rows: u64) -> wug_cli.Response {
     let .Ok(data) = try std.json.Value.parse(text) else { return problem(ctx, 7, "INVALID_SCHEMA") }
     let result = ok(ctx, move data, .{ rows })
-    if result.compact().len() >= ctx.lens.limits.max_output_bytes {
+    if result.compact_len() >= ctx.lens.limits.max_output_bytes {
         return problem(ctx, 2, "OUTPUT_LIMIT_TOO_SMALL")
     }
     result

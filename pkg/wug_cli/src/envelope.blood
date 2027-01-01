@@ -103,6 +103,11 @@ pub fn Response.compact(response: Response) -> str {
     response.json.clone()
 }
 
+/// Budget the serialized envelope without copying it. Excludes the CLI newline.
+pub fn Response.compact_len(response: Response) -> u64 {
+    response.json.len()
+}
+
 pub fn Response.exit_code(response: Response) -> u8 {
     response.status
 }

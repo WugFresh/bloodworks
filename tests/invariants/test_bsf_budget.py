@@ -19,7 +19,7 @@ def test_agent_context_budget():
         assert tool["inputSchema"]["additionalProperties"] is False
     assert ctx["v"] == query["v"] == "bsf/1"
     assert query["meta"]["rows"] == len(query["data"]["rows"]) == 2
-    for obj, max_bytes, max_tokens in [(tools, 3000, 799), (ctx, 500, 150), (query, 400, 125)]:
+    for obj, max_bytes, max_tokens in [(tools, 2700, 640), (ctx, 500, 150), (query, 400, 125)]:
         compact = json.dumps(obj, separators=(",", ":"))
         assert len(compact.encode()) <= max_bytes
         if os.environ.get("BSF_BIN"):
