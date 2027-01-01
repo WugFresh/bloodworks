@@ -22,6 +22,10 @@ test "MCP routes CLI operands and preserves inline input without reading stdin" 
         else { assert false; return }
     assert ctx.input.is_none()
     assert mcp_invocation("bsf_ctx", r#"{"command":"ctx","input":"unexpected"}"#)?.is_none()
+    let .Some(rep_plan) = mcp_invocation("bsf_report",
+        r#"{"command":"report plan","args":["--type","Opportunities","--name","Pipe"],"input":"{}"}"#)?
+        else { assert false; return }
+    assert rep_plan.spec.name == "report plan"
 }
 
 test "MCP rejects ambiguous arguments, mismatched commands, CLI-only onboarding and host-only flags" {
@@ -33,6 +37,7 @@ test "MCP rejects ambiguous arguments, mismatched commands, CLI-only onboarding 
         r#"{"command":"q","args":["--file","query"]}"#, r#"{"command":"q","args":["--stdin"]}"#,
         r#"{"command":"q","args":["--token-stdin"]}"#, r#"{"command":"q","args":["--config","other"]}"#,
         r#"{"command":"q","args":["--target-org","other"]}"#,
+        r#"{"command":"q","args":["--all"]}"#, r#"{"command":"q","args":["--out","out.csv"]}"#,
     ] {
         let parsed = mcp_invocation("bsf_query", raw) ?? .None
         assert parsed.is_none()
@@ -41,7 +46,7 @@ test "MCP rejects ambiguous arguments, mismatched commands, CLI-only onboarding 
     assert (mcp_invocation("bsf_ctx", r#"{"command":"init"}"#) ?? .None).is_none()
 }
 
-test "MCP discovery reflects CLI schemas and --read-only restricts to 4 read tools" {
+test "MCP discovery advertises 7 effect-pure tools with zero reads in destructive tools" {
     let session = mcp_session(false)?
     let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
     assert session.feed(init).is_none()
@@ -51,8 +56,18 @@ test "MCP discovery reflects CLI schemas and --read-only restricts to 4 read too
     let frames = session.take_outbound()
     assert frames.len() == 1
     let list = std.json.Value.parse(frames[0].bytes.to_str()?)?.get("result")?.get("tools")?
-    let expected = wug_cli.tools()?
-    assert list.len() == expected.len()
+    assert list.len() == 7
+
+    // Zero EffectClass.Read commands may appear on destructive tools (bsf_data, bsf_code, bsf_apex).
+    for spec in extended_command_specs() {
+        if spec.tool is .Some(tname) {
+            if tname == "bsf_data" || tname == "bsf_code" || tname == "bsf_apex" {
+                assert spec.effect != .Read
+            } else {
+                assert spec.effect == .Read
+            }
+        }
+    }
 
     let ro_session = mcp_session(true)?
     assert ro_session.feed(init).is_none()
@@ -63,15 +78,19 @@ test "MCP discovery reflects CLI schemas and --read-only restricts to 4 read too
     let ro_tools = std.json.Value.parse(ro_frames[0].bytes.to_str()?)?.get("result")?.get("tools")?
     assert ro_tools.len() == 4
     assert frames[0].bytes.to_str()?.contains(r#""code status""#)
-    assert (mcp_invocation("bsf_data", r#"{"command":"data get","args":["Account","001000000000001"]}"#, true) ?? .None).is_none()
+    assert (mcp_invocation("bsf_data", r#"{"command":"data get","args":["Account","001000000000001"]}"#, false) ?? .None).is_none()
+    assert (mcp_invocation("bsf_query", r#"{"command":"data get","args":["Account","001000000000001"]}"#, true) ?? .None).is_some()
+    assert (mcp_invocation("bsf_ctx", r#"{"command":"org limits"}"#, true) ?? .None).is_some()
+    assert (mcp_invocation("bsf_ctx", r#"{"command":"org map"}"#, true) ?? .None).is_some()
+    assert (mcp_invocation("bsf_ctx", r#"{"command":"apex logs"}"#, true) ?? .None).is_some()
     assert (mcp_invocation("bsf_code", r#"{"command":"code status","args":["1dr000000000001"]}"#, true) ?? .None).is_none()
     assert (mcp_invocation("bsf_apex", r#"{"command":"apex run","input":"x();"}"#, true) ?? .None).is_none()
-    assert (mcp_invocation("bsf_limits", r#"{"command":"org limits"}"#, true) ?? .None).is_some()
 }
 
-test "MCP returns the exact compact envelope in one text block" {
+test "MCP returns the exact compact envelope in one text block and includes synopsis on USAGE" {
     let ok = wrap_response(wug_cli.success(.None, .Str("one\ntwo"), .{}))
-    let error = issue(2, "USAGE")
+    let error = mcp_usage_issue(r#"{"command":"find"}"#)
+    assert error.compact().contains("bsf find <query>")
     assert mcp_result(ok) == mcp.Tool.Result.text(ok.compact())
     assert mcp_result(error) == mcp.Tool.Result.error(error.compact())
 }

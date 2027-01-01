@@ -353,7 +353,7 @@ fn find_command(ctx: Context, call: wug_cli.Invocation) -> Reply
                     strategy = "filtered"
                     if (try std.json.decode<Vec<std.json.Value>>(fb_step.response.body)) is .Ok(fb_rows) {
                         for rec in fb_rows {
-                            if evaluate_candidate(primary.name.clone(), name_col, cols, rec, raw_query, facets) is .Some((cand, _hit)) {
+                            if evaluate_candidate(primary.name, name_col, cols, rec, raw_query, facets) is .Some((cand, _hit)) {
                                 by_id.insert(cand.id.clone(), move cand)
                             }
                         }

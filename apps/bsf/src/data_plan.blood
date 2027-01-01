@@ -319,7 +319,10 @@ priv fn validate_steps_against_contracts(
         let contract = if contract_cache.lookup(cache_key) is .Some(hit) {
             hit
         } else {
-            let resolved = match resolve_object_contract(ctx, step.object, step.op, step.record_type, step.quick_action, refresh, true) {
+            let resolved = match resolve_object_contract(ctx, .{
+                object: step.object.clone(), op: step.op.clone(), rt_arg: step.record_type.clone(),
+                qa_arg: step.quick_action.clone(), refresh, include_hidden: true,
+            }) {
                 .Ok(c) => c,
                 .Err(err) => return .Err(err),
             }

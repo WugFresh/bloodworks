@@ -151,15 +151,23 @@ priv fn read_fact_aggregates(
     out
 }
 
+@derive(Copy)
+pub struct ReportProjectOptions {
+    pub include_hidden: bool = false,
+    pub include_details: bool = false,
+    pub row_limit: u64 = 0,
+}
+
 /// Project a raw Salesforce Analytics REST report payload (`TABULAR`, `SUMMARY`, `MATRIX`)
 /// into a compact `bsf/1` `{cols, rows, grandTotals, subtotals}` structure.
 pub fn project_report_result(
     raw_body: str,
     lens: sfdc_project.Lens,
-    include_hidden: bool,
-    include_details: bool,
-    row_limit: u64 = 0,
+    options: ReportProjectOptions = .{},
 ) -> Result<ProjectedReport, (str, str)> {
+    let include_hidden = options.include_hidden
+    let include_details = options.include_details
+    let row_limit = options.row_limit
     let .Ok(root) = try std.json.Value.parse(raw_body) else {
         return .Err(("INVALID_REPORT_RESPONSE", "Malformed Analytics REST report JSON."))
     }

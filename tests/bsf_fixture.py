@@ -12,6 +12,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 ORG = "00D000000000001AAA"
 USER = "005000000000001AAA"
 RECORD = "001000000000001AAA"
+OPP_ID = "006000000000001AAA"
+REPORT_ID = "00O000000000001AAA"
 LOG = "07L000000000001AAA"
 ORIGIN = "https://unit.sandbox.my.salesforce.com"
 
@@ -26,6 +28,173 @@ def respond(body, status=200):
 def trace(event):
     with Path("requests").open("a", encoding="utf-8") as out:
         print(event, file=out)
+
+
+def describe_payload(obj_name, mode):
+    if obj_name == "Account":
+        fields = [
+            dict(name="Id", type="id", createable=False, updateable=False, nillable=False, defaultedOnCreate=True),
+            dict(name="Name", type="string", length=255, createable=True, updateable=True, nillable=False, defaultedOnCreate=False),
+            dict(name="BillingCity", type="string", length=40, createable=True, updateable=True, nillable=True),
+            dict(name="BillingState", type="string", length=80, createable=True, updateable=True, nillable=True),
+            dict(name="BillingStreet", type="textarea", length=255, createable=True, updateable=True, nillable=True),
+            dict(name="Phone", type="phone", length=40, createable=True, updateable=True, nillable=True),
+            dict(name="Site", type="string", length=80, createable=True, updateable=True, nillable=True),
+            dict(name="Legacy_Secret__c", type="string", createable=True, updateable=True, nillable=True),
+            dict(name="Legacy__c", type="string", createable=True, updateable=True, nillable=True),
+            dict(name="OwnerId", type="reference", referenceTo=["User"], relationshipName="Owner", createable=True, updateable=True, nillable=False, defaultedOnCreate=True),
+        ]
+        if mode == "schema-evolved":
+            fields.append(dict(name="FreshField__c", type="string", createable=True, updateable=True, nillable=True))
+        return dict(name="Account", label="Account", labelPlural="Accounts", keyPrefix="001", custom=False, fields=fields)
+
+    if obj_name == "Opportunity":
+        # validFor Base64: "gAAA" -> bit 0 (Proposal), "QAAA" -> bit 1 (Closed Won)
+        return dict(
+            name="Opportunity", label="Opportunity", labelPlural="Opportunities", keyPrefix="006", custom=False, layoutable=True,
+            recordTypeInfos=[
+                dict(recordTypeId="012000000000001AAA", name="Enterprise", developerName="Enterprise", active=True, available=True, defaultRecordTypeMapping=True, master=False),
+            ],
+            fields=[
+                dict(name="Id", type="id", createable=False, updateable=False, nillable=False, defaultedOnCreate=True),
+                dict(name="Name", type="string", length=120, createable=True, updateable=True, nillable=False, defaultedOnCreate=False),
+                dict(name="AccountId", type="reference", referenceTo=["Account"], relationshipName="Account", createable=True, updateable=True, nillable=True),
+                dict(name="StageName", type="picklist", createable=True, updateable=True, nillable=False, defaultedOnCreate=False, restrictedPicklist=True,
+                     picklistValues=[dict(value="Proposal", label="Proposal", active=True), dict(value="Closed Won", label="Closed Won", active=True)]),
+                dict(name="Loss_Reason__c", type="picklist", controllerName="StageName", createable=True, updateable=True, nillable=True, defaultedOnCreate=False, restrictedPicklist=True,
+                     picklistValues=[dict(value="Price", label="Price", active=True, validFor="gAAA"), dict(value="None", label="None", active=True, validFor="QAAA")]),
+                dict(name="CloseDate", type="date", createable=True, updateable=True, nillable=False, defaultedOnCreate=False),
+                dict(name="Amount", type="currency", createable=True, updateable=True, nillable=True, defaultedOnCreate=False),
+                dict(name="IsPrivate", type="boolean", createable=True, updateable=True, nillable=False, defaultedOnCreate=True),
+                dict(name="Legacy_Margin__c", type="currency", createable=True, updateable=True, nillable=True),
+            ],
+        )
+
+    if obj_name == "Task":
+        return dict(
+            name="Task", label="Task", labelPlural="Tasks", keyPrefix="00T", custom=False,
+            fields=[
+                dict(name="Id", type="id", createable=False, updateable=False, nillable=False, defaultedOnCreate=True),
+                dict(name="Subject", type="combobox", length=255, createable=True, updateable=True, nillable=False, defaultedOnCreate=False),
+                dict(name="Status", type="picklist", createable=True, updateable=True, nillable=False, defaultedOnCreate=True,
+                     picklistValues=[dict(value="Not Started", active=True), dict(value="Completed", active=True)]),
+                dict(name="Priority", type="picklist", createable=True, updateable=True, nillable=False, defaultedOnCreate=True,
+                     picklistValues=[dict(value="Normal", active=True), dict(value="High", active=True)]),
+                dict(name="IsReminderSet", type="boolean", createable=True, updateable=True, nillable=False, defaultedOnCreate=True),
+                dict(name="WhoId", type="reference", referenceTo=["Contact", "Lead"], relationshipName="Who", createable=True, updateable=True, nillable=True),
+                dict(name="WhatId", type="reference", referenceTo=["Account", "Opportunity"], relationshipName="What", createable=True, updateable=True, nillable=True),
+            ],
+        )
+
+    if obj_name == "Custom_Deal__c":
+        return dict(
+            name="Custom_Deal__c", label="Custom Deal", labelPlural="Custom Deals", keyPrefix="a01", custom=True,
+            fields=[
+                dict(name="Id", type="id", createable=False, updateable=False, nillable=False, defaultedOnCreate=True),
+                dict(name="Name", type="string", length=80, createable=True, updateable=True, nillable=False, defaultedOnCreate=False),
+                dict(name="Account__c", type="reference", referenceTo=["Account"], relationshipName="Account__r", relationshipOrder=1, createable=True, updateable=False, nillable=False, defaultedOnCreate=False),
+                dict(name="Auto_Flag__c", type="boolean", createable=True, updateable=True, nillable=False, defaultedOnCreate=True),
+            ],
+        )
+
+    return dict(
+        name=obj_name, label=obj_name, labelPlural=obj_name + "s", keyPrefix="a99", custom=obj_name.endswith("__c"),
+        fields=[
+            dict(name="Id", type="id", createable=False, updateable=False, nillable=False, defaultedOnCreate=True),
+            dict(name="Name", type="string", length=80, createable=True, updateable=True, nillable=True, defaultedOnCreate=False),
+        ],
+    )
+
+
+def build_report_payload(fmt, all_data=True):
+    rows = [
+        dict(dataCells=[
+            dict(label=f"Acme Enterprise Expansion Deal #{i:02d}", value=f"0060000000000{i:02d}AAA"),
+            dict(label="$125,000.00 USD (Corporate)", value=125000.50),
+            dict(label="$45,000.00 Hidden Legacy Margin", value=45000.00),
+        ])
+        for i in range(1, 26)
+    ]
+    if fmt == "TABULAR":
+        return dict(
+            allData=all_data,
+            reportMetadata=dict(
+                id=REPORT_ID, name="Open Deals Tabular", developerName="Open_Deals_Tabular",
+                reportFormat="TABULAR", folderId=USER, reportType=dict(type="Opportunities", label="Opportunities"),
+                detailColumns=["OPPORTUNITY_NAME", "AMOUNT", "Opportunity.Legacy_Margin__c"],
+                aggregates=["s!AMOUNT", "RowCount"], groupingsDown=[], groupingsAcross=[], reportFilters=[],
+            ),
+            reportExtendedMetadata=dict(
+                detailColumnInfo={
+                    "OPPORTUNITY_NAME": dict(label="Opportunity Name", dataType="string", entityColumnName="Opportunity.Name"),
+                    "AMOUNT": dict(label="Amount", dataType="currency", entityColumnName="Opportunity.Amount"),
+                    "Opportunity.Legacy_Margin__c": dict(label="Legacy Margin", dataType="currency", entityColumnName="Opportunity.Legacy_Margin__c"),
+                },
+                aggregateColumnInfo={"s!AMOUNT": dict(label="Sum of Amount", dataType="currency"), "RowCount": dict(label="Record Count", dataType="int")},
+                groupingColumnInfo={},
+            ),
+            factMap={"T!T": dict(aggregates=[dict(label="$3,125,012.50 USD", value=3125012.50), dict(label="25", value=25)], rows=rows)},
+        )
+    if fmt == "MATRIX":
+        return dict(
+            allData=all_data,
+            reportMetadata=dict(
+                id="00O000000000003AAA", name="Pipeline Matrix", developerName="Pipeline_Matrix",
+                reportFormat="MATRIX", folderId=USER, reportType=dict(type="Opportunities", label="Opportunities"),
+                detailColumns=["OPPORTUNITY_NAME", "AMOUNT"],
+                aggregates=["s!AMOUNT", "RowCount"],
+                groupingsDown=[dict(name="STAGE_NAME")], groupingsAcross=[dict(name="FISCAL_QUARTER")], reportFilters=[],
+            ),
+            reportExtendedMetadata=dict(
+                detailColumnInfo={"OPPORTUNITY_NAME": dict(entityColumnName="Opportunity.Name", dataType="string"), "AMOUNT": dict(entityColumnName="Opportunity.Amount", dataType="currency")},
+                aggregateColumnInfo={"s!AMOUNT": dict(label="Sum of Amount"), "RowCount": dict(label="Record Count")},
+                groupingColumnInfo={"STAGE_NAME": dict(entityColumnName="Opportunity.StageName"), "FISCAL_QUARTER": dict(entityColumnName="Opportunity.FiscalQuarter")},
+            ),
+            groupingsDown=dict(groupings=[dict(key="0", label="Proposal", groupings=[]), dict(key="1", label="Closed Won", groupings=[])]),
+            groupingsAcross=dict(groupings=[dict(key="0", label="Q1", groupings=[]), dict(key="1", label="Q2", groupings=[])]),
+            factMap={
+                "0!0": dict(aggregates=[dict(label="$500,000.00 USD", value=500000), dict(label="4", value=4)], rows=rows),
+                "0!1": dict(aggregates=[dict(label="$750,000.00 USD", value=750000), dict(label="6", value=6)], rows=rows),
+                "1!0": dict(aggregates=[dict(label="$900,000.00 USD", value=900000), dict(label="8", value=8)], rows=rows),
+                "1!1": dict(aggregates=[dict(label="$1,100,000.00 USD", value=1100000), dict(label="7", value=7)], rows=rows),
+                "0!T": dict(aggregates=[dict(label="$1,250,000.00 USD", value=1250000), dict(label="10", value=10)], rows=[]),
+                "1!T": dict(aggregates=[dict(label="$2,000,000.00 USD", value=2000000), dict(label="15", value=15)], rows=[]),
+                "T!T": dict(aggregates=[dict(label="$3,250,000.00 USD", value=3250000), dict(label="25", value=25)], rows=[]),
+            },
+        )
+    return dict(
+        allData=all_data,
+        reportMetadata=dict(
+            id="00O000000000002AAA", name="Pipeline Summary", developerName="Pipeline_Summary",
+            reportFormat="SUMMARY", folderId=USER, reportType=dict(type="Opportunities", label="Opportunities"),
+            detailColumns=["OPPORTUNITY_NAME", "AMOUNT", "Opportunity.Legacy_Margin__c"],
+            aggregates=["s!AMOUNT", "s!Opportunity.Legacy_Margin__c", "RowCount"],
+            groupingsDown=[dict(name="STAGE_NAME", sortOrder="Asc", dateGranularity="None")],
+            groupingsAcross=[], reportFilters=[],
+        ),
+        reportExtendedMetadata=dict(
+            detailColumnInfo={
+                "OPPORTUNITY_NAME": dict(label="Opportunity Name", dataType="string", entityColumnName="Opportunity.Name"),
+                "AMOUNT": dict(label="Amount", dataType="currency", entityColumnName="Opportunity.Amount"),
+                "Opportunity.Legacy_Margin__c": dict(label="Legacy Margin", dataType="currency", entityColumnName="Opportunity.Legacy_Margin__c"),
+            },
+            aggregateColumnInfo={
+                "s!AMOUNT": dict(label="Sum of Amount", dataType="currency"),
+                "s!Opportunity.Legacy_Margin__c": dict(label="Sum of Legacy Margin", dataType="currency"),
+                "RowCount": dict(label="Record Count", dataType="int"),
+            },
+            groupingColumnInfo={"STAGE_NAME": dict(label="Stage", dataType="picklist", entityColumnName="Opportunity.StageName")},
+        ),
+        groupingsDown=dict(groupings=[
+            dict(key="0", label="Proposal", value="Proposal", groupings=[]),
+            dict(key="1", label="Closed Won", value="Closed Won", groupings=[]),
+        ]),
+        factMap={
+            "0!T": dict(aggregates=[dict(label="$1,500,000.00 USD", value=1500000), dict(label="$400,000.00", value=400000), dict(label="12", value=12)], rows=rows),
+            "1!T": dict(aggregates=[dict(label="$2,250,000.00 USD", value=2250000), dict(label="$600,000.00", value=600000), dict(label="13", value=13)], rows=rows),
+            "T!T": dict(aggregates=[dict(label="$3,750,000.00 USD", value=3750000), dict(label="$1,000,000.00", value=1000000), dict(label="25", value=25)], rows=[]),
+        },
+    )
 
 
 def main():
@@ -52,7 +221,9 @@ def main():
         trace("sf")
         org = dict(alias="dev", orgId=ORG, id=ORG, instanceUrl=ORIGIN, apiVersion="63.0",
                    username="example@unit.test", accessToken="synthetic-only")
-        if mode == "renew":
+        if mode in ("renew", "export-401") and Path("page2_401").exists():
+            org["accessToken"] = "synthetic-renewed"
+        elif mode == "renew":
             org["accessToken"] = "synthetic-renewed"
         if mode in ("masked", "invalid", "failed"):
             org["accessToken"] = "[REDACTED] Use 'sf org auth show-access-token' to view"
@@ -89,12 +260,14 @@ def main():
         trace("login")
         respond(dict(instance_url=ORIGIN, access_token="synthetic-only"))
     assert url.netloc == urlsplit(os.getenv("BSF_INSTANCE_URL", ORIGIN)).netloc
-    assert "Sforce-Call-Options: client=bloodforce/0.2.1" in headers
+    assert "Sforce-Call-Options: client=bloodforce/0.3.0" in headers
     if mode == "renew":
         if cfg["header"] == "Authorization: Bearer synthetic-only":
             trace("expired")
             respond({}, 401)
         assert cfg["header"] == "Authorization: Bearer synthetic-renewed"
+    elif mode == "export-401":
+        assert cfg["header"] in ("Authorization: Bearer synthetic-only", "Authorization: Bearer synthetic-renewed")
     else:
         token = "synthetic-rotated" if mode == "rotated" else "synthetic-only"
         assert cfg["header"] == "Authorization: Bearer " + token
@@ -130,19 +303,203 @@ def main():
                 respond({"errorCode": "REQUEST_LIMIT_EXCEEDED"}, 403)
             respond({}, int(mode))
         respond({"DailyApiRequests": {"Max": 15000, "Remaining": 14991}})
+
+    # Cartographer endpoints (tabs, AppSwitcher, sobjects)
+    if path == "tabs":
+        respond([
+            dict(sobjectName="Account", label="Accounts", custom=False),
+            dict(sobjectName="Opportunity", label="Opportunities", custom=False),
+            dict(sobjectName="Custom_Deal__c", label="Custom Deals", custom=True),
+        ])
+    if path == "appMenu/AppSwitcher":
+        respond(dict(appMenuItems=[dict(label="Sales Console", name="Sales")]))
     if path == "sobjects":
-        respond({"sobjects": [dict(name="Account", queryable=True)]})
-    if path == "sobjects/Account/describe":
-        fields = [
-            dict(name="Id", type="id"), dict(name="Name", type="string"),
-            dict(name="Legacy__c", type="string"),
-            dict(name="OwnerId", type="reference", referenceTo=["User"], relationshipName="Owner"),
+        if mode == "cartographer":
+            objs = [
+                dict(name="Account", label="Account", labelPlural="Accounts", keyPrefix="001", queryable=True, retrieveable=True, createable=True, updateable=True, layoutable=True, custom=False),
+                dict(name="Contact", label="Contact", labelPlural="Contacts", keyPrefix="003", queryable=True, retrieveable=True, createable=True, updateable=True, layoutable=True, custom=False),
+                dict(name="Opportunity", label="Opportunity", labelPlural="Opportunities", keyPrefix="006", queryable=True, retrieveable=True, createable=True, updateable=True, layoutable=True, custom=False),
+                dict(name="Task", label="Task", labelPlural="Tasks", keyPrefix="00T", queryable=True, retrieveable=True, createable=True, updateable=True, layoutable=False, custom=False),
+                dict(name="Custom_Deal__c", label="Custom Deal", labelPlural="Custom Deals", keyPrefix="a01", queryable=True, retrieveable=True, createable=True, updateable=True, layoutable=False, custom=True),
+            ]
+            for idx in range(1, 16):
+                objs.append(dict(
+                    name=f"Work_Item_{idx}__c", label=f"Work Item {idx}", labelPlural=f"Work Items {idx}",
+                    keyPrefix=f"a{idx:02d}", queryable=True, retrieveable=True, createable=True, updateable=True, layoutable=True, custom=True,
+                ))
+            respond({"sobjects": objs})
+        respond({"sobjects": [dict(name="Account", label="Account", labelPlural="Accounts", keyPrefix="001", queryable=True)]})
+
+    # SObject describes & layouts & UI-API picklist values
+    if path.startswith("sobjects/") and path.endswith("/describe"):
+        obj_name = path.split("/")[1]
+        respond(describe_payload(obj_name, mode))
+    if path == "sobjects/Opportunity/describe/layouts/012000000000001AAA":
+        respond(dict(editLayoutSections=[dict(layoutRows=[dict(layoutItems=[
+            dict(required=True, editableForNew=True, editableForUpdate=False, layoutComponents=[dict(type="Field", value="Amount")]),
+        ])])]))
+    if path.startswith("sobjects/") and "/describe/layouts" in path:
+        respond([dict(errorCode="NOT_FOUND", message="No layout")], 404)
+    if path == "ui-api/object-info/Opportunity/picklist-values/012000000000001AAA":
+        respond(dict(picklistFieldValues={
+            "StageName": dict(values=[dict(value="Proposal"), dict(value="Closed Won")]),
+            "Loss_Reason__c": dict(controllerValues={"Proposal": 0, "Closed Won": 1}, values=[
+                dict(value="Price", validFor=[0]), dict(value="None", validFor=[1]),
+            ]),
+        }))
+    if path.startswith("ui-api/object-info/"):
+        respond([dict(errorCode="NOT_FOUND", message="Unsupported on UI-API")], 404)
+
+    # SOSL parameterizedSearch (40-account Austin/TX triangulation fixture)
+    if path == "parameterizedSearch" and method == "POST":
+        body = json.loads(cfg["data-raw"])
+        q_str = body["q"]
+        assert 2 <= len(q_str) <= 80
+        recs = []
+        for idx in range(1, 41):
+            city = "Austin" if idx <= 5 else "Dallas"
+            state = "Texas" if idx % 2 == 1 else "TX"
+            street = "500 Congress Ave" if idx == 3 else (
+                "100 Main St" if idx in (1, 2) else f"{idx * 10} Commerce Blvd"
+            )
+            recs.append({
+                "attributes": {"type": "Account"},
+                "Id": f"001000000000{idx:03d}AAA",
+                "Name": "Acme Corp" if idx <= 10 else f"Acme Branch {idx}",
+                "BillingCity": city,
+                "BillingState": state,
+                "BillingStreet": street,
+                "Phone": f"512-555-{idx:04d}",
+                "Site": "HQ-South" if idx == 3 else f"Branch-{idx}",
+            })
+        respond({"searchRecords": recs})
+
+    # Analytics REST Reports
+    if path == "analytics/reportTypes":
+        respond([dict(label="Opportunities", reportTypes=[
+            dict(type="Opportunities", label="Opportunities"),
+        ])])
+    if path == "analytics/reportTypes/Opportunities":
+        respond(dict(reportTypeMetadata=dict(categories=[dict(label="Opportunity Information", columns={
+            "OPPORTUNITY_NAME": dict(label="Opportunity Name", dataType="string", entityColumnName="Opportunity.Name", filterable=True),
+            "STAGE_NAME": dict(label="Stage", dataType="picklist", entityColumnName="Opportunity.StageName", filterable=True),
+            "AMOUNT": dict(label="Amount", dataType="currency", entityColumnName="Opportunity.Amount", filterable=True),
+            "Opportunity.Legacy_Margin__c": dict(label="Legacy Margin", dataType="currency", entityColumnName="Opportunity.Legacy_Margin__c", filterable=True),
+        })])))
+    if path.startswith("analytics/reports/") and path.endswith("/describe"):
+        rid = path.split("/")[2]
+        fmt = "MATRIX" if rid.endswith("3AAA") else ("SUMMARY" if rid.endswith("2AAA") else "TABULAR")
+        respond(build_report_payload(fmt, all_data=(mode != "report-truncated")))
+    if path.startswith("analytics/reports/") and method in ("GET", "POST") and "/describe" not in path:
+        rid = path.split("/")[2]
+        fmt = "MATRIX" if rid.endswith("3AAA") else ("SUMMARY" if rid.endswith("2AAA") else "TABULAR")
+        payload = build_report_payload(fmt, all_data=(mode != "report-truncated"))
+        if method == "POST":
+            override = json.loads(cfg["data-raw"])
+            assert "reportMetadata" in override
+            payload["reportMetadata"]["reportFilters"] = override["reportMetadata"].get("reportFilters", [])
+        respond(payload)
+    if path == "analytics/reports" and method == "POST":
+        body = json.loads(cfg["data-raw"])
+        rm = body["reportMetadata"]
+        new_id = "00O000000000088AAA" if "cloneId=" in text else "00O000000000099AAA"
+        rm["id"] = new_id
+        respond(dict(reportMetadata=rm), 200)
+
+    # Multi-page query locator streaming (`query/01g...`)
+    if path.startswith("query/01g"):
+        page_num = int(path.split("page")[1])
+        total_pages = 25 if mode == "export-50k" else 3
+        if mode == "export-500" and page_num == 2:
+            respond([{"errorCode": "UNKNOWN_EXCEPTION", "message": "Mid-stream server fault"}], 500)
+        if mode == "export-401" and page_num == 2 and not Path("page2_401").exists():
+            Path("page2_401").touch()
+            respond([{"errorCode": "INVALID_SESSION_ID", "message": "Session expired"}], 401)
+        start_row = (page_num - 1) * 2000 + 1
+        rows = [
+            dict(
+                attributes={"type": "Opportunity"},
+                Id=f"006{r:012d}AAA",
+                Name=f"Deal {r}",
+                Amount=1234.56,
+                Legacy_Margin__c=99.99,
+            )
+            for r in range(start_row, start_row + 2000)
         ]
-        if mode == "schema-evolved":
-            fields.append(dict(name="FreshField__c", type="string"))
-        respond(dict(name="Account", fields=fields))
+        done = page_num >= total_pages
+        resp = dict(done=done, totalSize=total_pages * 2000, records=rows)
+        if not done:
+            resp["nextRecordsUrl"] = f"/services/data/v63.0/query/01g00000000page{page_num + 1}"
+        respond(resp)
+
+    # Standard / Aggregate / Count / Filtered SOQL queries
     if path in ("query", "queryAll"):
         assert text.startswith("q=SELECT ")
+        if "SELECT COUNT() FROM Account" in text:
+            assert "Sforce-Query-Options: batchSize=200" not in headers
+            respond(dict(done=True, totalSize=12450, records=[]))
+        if "GROUP BY Type" in text and "RecentlyViewed" in text:
+            assert "Sforce-Query-Options: batchSize=200" not in headers
+            respond(dict(done=True, totalSize=4, records=[
+                dict(attributes={"type": "AggregateResult"}, Type="Opportunity", cnt=48),
+                dict(attributes={"type": "AggregateResult"}, Type="Account", cnt=35),
+                dict(attributes={"type": "AggregateResult"}, Type="Task", cnt=22),
+                dict(attributes={"type": "AggregateResult"}, Type="Custom_Deal__c", cnt=19),
+            ]))
+        if "GROUP BY StageName" in text:
+            assert "Sforce-Query-Options: batchSize=200" not in headers
+            if mode == "agg-overflow":
+                respond(dict(done=False, totalSize=2500, nextRecordsUrl="/services/data/v63.0/query/01gagg", records=[
+                    dict(attributes={"type": "AggregateResult"}, StageName="S0", cnt=1)
+                ]))
+            agg_rows = [
+                dict(attributes={"type": "AggregateResult"}, StageName=f"Stage_{i:03d}", cnt=i + 1)
+                for i in range(300)
+            ]
+            respond(dict(done=True, totalSize=300, records=agg_rows))
+        if "FROM Report" in text:
+            respond(dict(done=True, totalSize=1, records=[dict(
+                attributes={"type": "Report"}, Id=REPORT_ID, Name="Open Deals Tabular",
+                DeveloperName="Open_Deals_Tabular", FolderName="Private Reports", Format="Tabular", LastRunDate="2027-01-01",
+            )]))
+        if "FROM UserRecordAccess" in text:
+            respond(dict(done=True, totalSize=1, records=[dict(
+                attributes={"type": "UserRecordAccess"}, RecordId=OPP_ID, HasEditAccess=(mode != "no-edit-access"),
+            )]))
+        if "FROM FlowDefinitionView" in text:
+            respond(dict(done=True, totalSize=1, records=[dict(
+                attributes={"type": "FlowDefinitionView"},
+                ApiName="Opportunity_Before_Save", Label="Opportunity Before Save",
+                ProcessType="AutoLaunchedFlow", TriggerType="RecordBeforeSave",
+            )]))
+        if "FROM ApexTrigger" in text:
+            respond(dict(done=True, totalSize=1, records=[dict(
+                attributes={"type": "ApexTrigger"},
+                Name="OpportunityTrigger", Status="Active",
+                UsageBeforeInsert=True, UsageBeforeUpdate=True, UsageAfterInsert=False, UsageAfterUpdate=True,
+            )]))
+        if "WHERE Name = 'NO_MATCH'" in text:
+            respond(dict(done=True, totalSize=0, records=[]))
+        if mode in ("export-50k", "export-401", "export-500") and "FROM Opportunity" in text:
+            assert "Sforce-Query-Options: batchSize=2000" in headers
+            total_pages = 25 if mode == "export-50k" else 3
+            rows = [
+                dict(
+                    attributes={"type": "Opportunity"},
+                    Id=f"006{r:012d}AAA",
+                    Name=f"Deal {r}",
+                    Amount=1234.56,
+                    Legacy_Margin__c=99.99,
+                )
+                for r in range(1, 2001)
+            ]
+            respond(dict(
+                done=False,
+                totalSize=total_pages * 2000,
+                nextRecordsUrl="/services/data/v63.0/query/01g00000000page2",
+                records=rows,
+            ))
+
         assert "Sforce-Query-Options: batchSize=200" in headers
         rows = [dict(Id=RECORD, Name=name, attributes={"url": "unused"}) for name in ("one", "two")]
         if "FreshField__c" in text:
@@ -160,7 +517,26 @@ def main():
         if "WHERE" in text and "Account" in text and "Name != null" in text:
             assert "WHERE Name != null" in text
         respond(dict(done=True, totalSize=2, records=rows))
+
+    # Tooling queries (ApexLog, ApexTest*, ValidationRule, FlowDefinitionView, ApexTrigger)
     if path == "tooling/query":
+        if "FROM ValidationRule" in text:
+            respond(dict(done=True, totalSize=1, records=[dict(
+                ValidationName="Require_Executive_Sponsor_On_Closed_Won",
+                Active=True,
+                ErrorDisplayField="StageName",
+                ErrorMessage="Executive Sponsor is required when Stage is Closed Won",
+            )]))
+        if "FROM FlowDefinitionView" in text:
+            respond(dict(done=True, totalSize=1, records=[dict(
+                ApiName="Opportunity_Before_Save", Label="Opportunity Before Save",
+                ProcessType="AutoLaunchedFlow", TriggerType="RecordBeforeSave", ActiveVersionId="301000000000001AAA",
+            )]))
+        if "FROM ApexTrigger" in text:
+            respond(dict(done=True, totalSize=1, records=[dict(
+                Name="OpportunityTrigger", Status="Active",
+                UsageBeforeInsert=True, UsageBeforeUpdate=True, UsageAfterInsert=False, UsageAfterUpdate=True,
+            )]))
         if "FROM ApexLog" in text:
             respond({"records": [dict(Id=LOG, StartTime="now", LogLength=100)]})
         if "FROM ApexTestRunResult" in text:
@@ -178,6 +554,7 @@ def main():
                 {"Id": "01p000000000002AAA", "Name": "Second"},
             ]})
         respond({"done": True, "records": [{"Id": "01p000000000001AAA"}]})
+
     if path.endswith("/Body"):
         marker = Path("marker").read_text(encoding="utf-8") if Path("marker").exists() else ""
         respond(f"0|USER_DEBUG|[1]|ERROR|{marker}\n0|NOISE|ignore\n0|USER_DEBUG|[2]|INFO|done\n")
@@ -212,11 +589,63 @@ def main():
             trace("check=" + str(json.loads(cfg["data-raw"])["IsCheckOnly"]))
         prefix = "1dc" if kind == "MetadataContainer" else "1dr"
         respond(dict(id=prefix + "000000000001AAA", success=True), 201)
+
+    # Atomic multi-record REST composite (`/services/data/v63.0/composite`)
+    if path == "composite" and method == "POST":
+        body = json.loads(cfg["data-raw"])
+        assert body["allOrNone"] is True
+        subs = body["compositeRequest"]
+        for s in subs:
+            assert s["url"].startswith("/services/data/v63.0/sobjects/")
+            if s["url"].endswith("/ContentDocumentLink"):
+                assert s["body"]["Visibility"] == "InternalUsers"
+                assert s["body"]["ShareType"] == "V"
+        if mode == "composite-drop":
+            Path("composite_committed").write_text("1", encoding="utf-8")
+            sys.exit(56)
+        if mode == "composite-rollback":
+            out = []
+            for idx, s in enumerate(subs):
+                if idx == len(subs) - 1:
+                    out.append(dict(
+                        referenceId=s["referenceId"],
+                        httpStatusCode=400,
+                        body=[dict(
+                            errorCode="FIELD_CUSTOM_VALIDATION_EXCEPTION",
+                            message="Executive Sponsor is required when Stage is Closed Won",
+                            fields=["StageName"],
+                        )],
+                    ))
+                else:
+                    out.append(dict(
+                        referenceId=s["referenceId"],
+                        httpStatusCode=400,
+                        body=[dict(errorCode="PROCESSING_HALTED", message="The transaction was rolled back.", fields=[])],
+                    ))
+            respond(dict(compositeResponse=out), 200)
+
+        out = []
+        for idx, s in enumerate(subs, start=1):
+            if s["method"] == "PATCH":
+                out.append(dict(referenceId=s["referenceId"], httpStatusCode=204, body=None))
+            else:
+                prefix = "069" if s["url"].endswith("/ContentNote") else ("06A" if s["url"].endswith("/ContentDocumentLink") else "00T")
+                out.append(dict(referenceId=s["referenceId"], httpStatusCode=201, body=dict(id=f"{prefix}00000000000{idx}AAA", success=True)))
+        Path("composite_committed").write_text("1", encoding="utf-8")
+        respond(dict(compositeResponse=out), 200)
+
     if path == "composite/sobjects":
         body = json.loads(cfg["data-raw"])
         assert body["allOrNone"] and len(body["records"]) == 2
         respond([dict(success=True, id=RECORD), dict(success=False, errors=[
             dict(statusCode="INVALID_FIELD", fields=["Name"], message="do not reflect")])])
+
+    if path.startswith("sobjects/Opportunity"):
+        if method == "GET":
+            stage = "Closed Won" if Path("composite_committed").exists() else "Proposal"
+            respond(dict(Id=OPP_ID, StageName=stage, Amount=50000, attributes={}))
+        respond("", 204)
+
     if path.startswith("sobjects/Account"):
         if method == "GET":
             respond(dict(Id=RECORD, Name="one", attributes={}, Legacy__c="hidden"))

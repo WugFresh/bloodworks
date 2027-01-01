@@ -33,6 +33,7 @@ struct ObjectContract {
     @std.Json(omit_empty)
     quick_action: Option<str> = .None,
     sources: Vec<str>,
+    guarantee: str = "schema",
     required_fields: Vec<str>,
     fields: Vec<ContractField>,
     @std.Json(omit_empty)
@@ -99,17 +100,27 @@ priv fn select_record_type(
     .Ok(.None)
 }
 
-fn resolve_object_contract(
-    ctx: Context,
+struct ContractQuery {
     object: str,
     op: str,
-    rt_arg: str,
-    qa_arg: str,
-    refresh: bool,
-    include_hidden: bool,
+    rt_arg: str = "",
+    qa_arg: str = "",
+    refresh: bool = false,
+    include_hidden: bool = false,
+}
+
+fn resolve_object_contract(
+    ctx: Context,
+    query: ContractQuery,
 ) -> Result<ObjectContract, Reply>
     needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
+    let object = query.object
+    let op = query.op
+    let rt_arg = query.rt_arg
+    let qa_arg = query.qa_arg
+    let refresh = query.refresh
+    let include_hidden = query.include_hidden
     if op != "create" && op != "update" {
         return .Err(problem(ctx, 2, "INVALID_CONTRACT_OP"))
     }
@@ -258,6 +269,7 @@ fn resolve_object_contract(
         constraints.push("WhoId referencing a Lead (00Q) cannot be combined with a non-null WhatId.")
     }
 
+    let top_guarantee = std.text.join(sources, "+")
     .Ok(ObjectContract {
         object: desc.name,
         op: op.clone(),
@@ -265,6 +277,7 @@ fn resolve_object_contract(
         record_type_name: rt_name,
         quick_action: if qa_arg.is_empty() { .None } else { .Some(qa_arg.clone()) },
         sources,
+        guarantee: top_guarantee,
         required_fields: required_names,
         fields: contract_fields,
         constraints,
@@ -275,13 +288,15 @@ fn schema_contract_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
     if call.operands.len() != 1 { return problem(ctx, 2, "INVALID_SCHEMA_ARGUMENTS") }
-    let object = call.operands[0]
+    let object = call.operands[0].clone()
     let op = call.options.lookup("--op") ?? "create"
     let rt = call.options.lookup("--record-type") ?? ""
     let qa = call.options.lookup("--quick-action") ?? ""
     let refresh = call.switches.contains("--refresh")
     let include_hidden = call.switches.contains("--include-hidden")
-    let contract = match resolve_object_contract(ctx, object, op, rt, qa, refresh, include_hidden) {
+    let contract = match resolve_object_contract(ctx, .{
+        object, op, rt_arg: rt, qa_arg: qa, refresh, include_hidden,
+    }) {
         .Ok(c) => c,
         .Err(err) => return err,
     }

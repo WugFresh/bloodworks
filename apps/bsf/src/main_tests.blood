@@ -83,11 +83,11 @@ test "malformed arguments never reflect input and symmetric banner stays pure" {
         assert issue(2, "USAGE").emit(.Compact)? == 2
         assert !std.sys.Stdio.Capture.stdout_text()?.contains("unexpected")
         let plain = banner_text(true)
-        assert plain.contains("BLOODFORCE  bsf 0.2.1")
+        assert plain.contains("BLOODFORCE  bsf 0.3.0")
         assert plain.contains("  /\\") && !plain.contains("/\\\\")
         assert !plain.contains("\x1b")
         assert banner_text(false).len() <= 550
-        assert blood_banner() == "bsf 0.2.1\n"
+        assert blood_banner() == "bsf 0.3.0\n"
     }
 }
 
@@ -144,7 +144,7 @@ test "bsf init supports dry-run and writes bloodforce.toml, cursor mcp config, a
 
 test "banner fast-path emits compact version on pipes, 7-bit <=550B crest on TTY, and checks Windows VT support" {
     provide { Harness } {
-        assert blood_banner() == "bsf 0.2.1\n"
+        assert blood_banner() == "bsf 0.3.0\n"
         let plain = banner_text(true)
         let ansi = banner_text(false)
         assert plain.len() <= 550 && ansi.len() <= 550

@@ -262,6 +262,7 @@ fn dispatch(
     needs { sfdc_core.Gateway, wug_vault.Keyring, std.sys.Env, std.sys.Fs, std.sys.Clock,
         std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
+    if call.spec.name == "help" { return help() }
     let root = project_root_from(project_override) ?? return issue(2, "E_PROJECT_ROOT")
     if call.spec.name == "init" { return init_command(root, call) }
     let state = state_dir()

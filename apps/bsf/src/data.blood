@@ -121,7 +121,7 @@ fn data_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     if reply.exit != 0 && reply.code != "PARTIAL_FAILURE" && reply.code != "INVALID_COMPOSITE_RESPONSE" {
         let info = sfdc_core.parse_sf_error(reply.body)
         let sf_str = if !reply.sf_code.is_empty() { reply.sf_code.clone() } else { info.sf_code }
-        let vrs = if sf_str == "FIELD_CUSTOM_VALIDATION_EXCEPTION" {
+        let vrs = if !redact_dml_enabled(ctx) && sf_str == "FIELD_CUSTOM_VALIDATION_EXCEPTION" {
             matching_validation_rules(name, info.fields, info.message)
         } else {
             []

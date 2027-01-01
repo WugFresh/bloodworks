@@ -42,12 +42,6 @@ pub struct QueryPage {
     next_cursor: Option<QueryCursor> = .None
 }
 
-// Never forward a server URL. Accept only Salesforce query locators and
-// rebuild the path relative to the configured origin and API version.
-pub fn valid_query_locator(value: str) -> Option<str> {
-    rest_locator(value)
-}
-
 /// Detect unaliased `SELECT COUNT() FROM ...` queries (`records: []`, `totalSize: N`).
 pub fn is_unaliased_count_query(soql: str) -> bool {
     let n = soql.len()
@@ -264,7 +258,11 @@ priv fn rest_project(value: std.json.Cursor, mut row: std.bytes.Bytes, budget: u
 
 // Read one validated server page with borrowed cursors. The accumulator
 // contains only records that fit; reserve one byte for its closing bracket.
+@derive(Copy)
 priv enum CollectOutcome { Ok, Invalid, AggregateTooLarge }
+
+@derive(Copy)
+priv enum QueryShape { Rows, CountOnly, Aggregate }
 
 priv fn is_aggregate_row(row: std.json.Cursor) -> bool fails { std.json.Bad } {
     if row.get_field("attributes")? is .Some(attr) {
@@ -283,11 +281,12 @@ priv fn rest_collect(
     body: str,
     cursor: QueryCursor,
     opts: QueryOptions,
-    count_only: bool,
-    aggregate_hint: bool,
+    shape: QueryShape,
     mut page: QueryPage,
     mut out: std.bytes.Bytes,
 ) -> CollectOutcome fails { std.json.Bad, ChildError } {
+    let count_only = shape is .CountOnly
+    let aggregate_hint = shape is .Aggregate
     let stream = std.json.Cursor.new(body)
     let .Some(doc) = stream.next_doc()? else { return .Invalid }
     if !stream.at_end() { return .Invalid }
@@ -391,7 +390,8 @@ pub fn query_page_step(
         max_pages: 1,
         cursor: QueryCursor { locator: resolved_locator, skip: 0 },
     }
-    let outcome = rest_collect(reply.body, step_opts.cursor, step_opts, count_only, agg, mut page, mut out) ?? .Invalid
+    let shape: QueryShape = if count_only { .CountOnly } else if agg { .Aggregate } else { .Rows }
+    let outcome = rest_collect(reply.body, step_opts.cursor, step_opts, shape, mut page, mut out) ?? .Invalid
     if outcome is .AggregateTooLarge {
         return QueryPage { response: sfdc_core.Response { status: reply.status, exit: 5, code: "E_AGGREGATE_TOO_LARGE" } }
     }
@@ -437,7 +437,8 @@ pub fn query(soql: str, options: QueryOptions = QueryOptions {}) -> QueryPage ne
         let batch_size: u16 = if count_only || agg { 0 } else if options.max_rows <= 200 { 200 } else { 0 }
         let reply = rest_send(.{ path, batch_size })
         if reply.exit != 0 { return QueryPage { response: reply } }
-        let outcome = rest_collect(reply.body, cursor, options, count_only, agg, mut page, mut out) ?? .Invalid
+        let shape: QueryShape = if count_only { .CountOnly } else if agg { .Aggregate } else { .Rows }
+        let outcome = rest_collect(reply.body, cursor, options, shape, mut page, mut out) ?? .Invalid
         if outcome is .AggregateTooLarge {
             return QueryPage { response: sfdc_core.Response { status: reply.status, exit: 5, code: "E_AGGREGATE_TOO_LARGE" } }
         }

@@ -52,23 +52,15 @@ struct CachedOrgMap {
 
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
-priv struct CompactWorkingObject {
-    name: str,
-    label: str,
-    custom: bool,
-    recent_views: u64,
-    in_tabs: bool,
-}
-
-@derive(std.Json)
-@std.Json(rename_all: "camelCase")
 priv struct OrgMapSummary {
     from_cache: bool,
     fetched_at: i64,
     working_set_count: u64,
-    working_set: Vec<CompactWorkingObject>,
+    working_set: Vec<str>,
+    @std.Json(omit_empty)
+    custom_objects: Vec<str> = [],
     dag_edge_count: u64,
-    dag_preview: Vec<DagEdge>,
+    dag_preview: Vec<str>,
     glossary_count: u64,
     contextual_strings: Vec<str>,
     cached: bool,
@@ -139,26 +131,33 @@ priv fn push_vocab(mut vocab: Vec<str>, mut seen: Set<str>, phrase: str) {
     if seen.insert(low) { vocab.push(trimmed) }
 }
 
-priv fn render_org_map_summary(ctx: Context, map: CachedOrgMap, from_cache: bool, saved: bool) -> Reply {
-    let compact_ws = Vec.new<CompactWorkingObject>()
+@derive(Copy, Eq)
+priv enum OrgMapOrigin { CacheHit, FreshSaved, FreshUnsaved }
+
+priv fn render_org_map_summary(ctx: Context, map: CachedOrgMap, origin: OrgMapOrigin) -> Reply {
+    let from_cache = origin is .CacheHit
+    let saved = origin is .CacheHit | .FreshSaved
+    let compact_ws = Vec.new<str>()
+    let custom_objs = Vec.new<str>()
     let ws_cap = std.num.min(map.working_set.len(), 20u64)
-    for i in 0..ws_cap {
+    for i in 0..map.working_set.len() {
         let w = map.working_set[i]
-        compact_ws.push(CompactWorkingObject {
-            name: w.name.clone(),
-            label: w.label.clone(),
-            custom: w.custom,
-            recent_views: w.recent_views,
-            in_tabs: w.in_tabs,
-        })
+        if i < ws_cap { compact_ws.push(w.name.clone()) }
+        if w.custom && custom_objs.len() < 12 { custom_objs.push(w.name.clone()) }
     }
-    let preview_edges = map.dag.slice(0, std.num.min(map.dag.len(), 12u64))
-    let preview_vocab = map.contextual_strings.slice(0, std.num.min(map.contextual_strings.len(), 24u64))
+    let preview_edges = Vec.new<str>()
+    let edge_cap = std.num.min(map.dag.len(), 8u64)
+    for i in 0..edge_cap {
+        let e = map.dag[i]
+        preview_edges.push("${e.r#from}.${e.field}->${std.text.join(e.to, "|")}(${e.kind})")
+    }
+    let preview_vocab = map.contextual_strings.slice(0, std.num.min(map.contextual_strings.len(), 12u64))
     let summary = OrgMapSummary {
         from_cache,
         fetched_at: map.fetched_at,
         working_set_count: map.working_set.len(),
         working_set: compact_ws,
+        custom_objects: custom_objs,
         dag_edge_count: map.dag.len(),
         dag_preview: preview_edges,
         glossary_count: map.glossary.len(),
@@ -180,7 +179,7 @@ fn org_map_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     if !refresh {
         if load_cached_org_map(ctx, now_s) is .Some(hit) {
-            return render_org_map_summary(ctx, hit, true, true)
+            return render_org_map_summary(ctx, hit, .CacheHit)
         }
     }
     let global_rep = sfdc_api.objects()
@@ -333,5 +332,5 @@ fn org_map_command(ctx: Context, call: wug_cli.Invocation) -> Reply
         contextual_strings: vocab,
     }
     let saved = save_cached_org_map(ctx, map)
-    render_org_map_summary(ctx, map, false, saved)
+    render_org_map_summary(ctx, map, if saved { .FreshSaved } else { .FreshUnsaved })
 }

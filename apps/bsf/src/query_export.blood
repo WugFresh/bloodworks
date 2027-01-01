@@ -113,7 +113,7 @@ priv fn flatten_record_cols(
         if !include_hidden && (obj_lens.hidden(k) || obj_lens.hidden(path)) { continue }
         let v = values.get(i)
         if v is .Object { .. } && v.get_view("records").is_none() {
-            flatten_record_cols(path, v.clone(), obj_lens, include_hidden, mut cols, mut seen)
+            flatten_record_cols(path, v, obj_lens, include_hidden, mut cols, mut seen)
         } else if seen.insert(path.clone()) {
             cols.push(path)
         }
@@ -170,17 +170,25 @@ priv fn filter_record_hidden(
     out.finish()
 }
 
-priv fn format_page_chunk(
-    records: [std.json.Value],
+@derive(Copy)
+priv struct ChunkFormatOptions {
     fmt: StreamFormat,
     ascii: bool,
-    obj_lens: sfdc_project.ObjectLens,
     include_hidden: bool,
+}
+
+priv fn format_page_chunk(
+    records: [std.json.Value],
+    options: ChunkFormatOptions,
+    obj_lens: sfdc_project.ObjectLens,
     fallback_cols: [str],
     mut locked_cols: Vec<str>,
     mut header_written: bool,
     mut out: std.bytes.Bytes,
 ) -> bool {
+    let fmt = options.fmt
+    let ascii = options.ascii
+    let include_hidden = options.include_hidden
     out.clear()
     if fmt is .Jsonl {
         for rec in records {
@@ -191,9 +199,9 @@ priv fn format_page_chunk(
             }
             if locked_cols.is_empty() {
                 let seen = Set.new<str>()
-                flatten_record_cols("", rec.clone(), obj_lens, include_hidden, mut locked_cols, mut seen)
+                flatten_record_cols("", rec, obj_lens, include_hidden, mut locked_cols, mut seen)
             }
-            let cleaned = filter_record_hidden(rec.clone(), "", obj_lens, include_hidden)
+            let cleaned = filter_record_hidden(rec, "", obj_lens, include_hidden)
             let line = cleaned.encode()
             if ascii { out.push_str(wug_cli.escape_json_ascii(line)) } else { out.push_str(line) }
             out.push_byte('\n')
@@ -209,7 +217,7 @@ priv fn format_page_chunk(
             for j in 0..keys.len() {
                 if !dup.insert(keys.get(j).clone()) { return false }
             }
-            flatten_record_cols("", rec.clone(), obj_lens, include_hidden, mut locked_cols, mut seen)
+            flatten_record_cols("", rec, obj_lens, include_hidden, mut locked_cols, mut seen)
         }
         if locked_cols.is_empty() {
             for col in fallback_cols {
@@ -230,7 +238,7 @@ priv fn format_page_chunk(
         }
         let cells = Vec.with_capacity<str>(locked_cols.len())
         for col in locked_cols {
-            cells.push(scalar_cell_bytes(lookup_flat_value(rec.clone(), col), ascii))
+            cells.push(scalar_cell_bytes(lookup_flat_value(rec, col), ascii))
         }
         write_delimited_row(mut out, cells, csv_opts)
     }
@@ -287,7 +295,7 @@ priv fn step_page_bound(
     locator: str,
     include_deleted: bool,
 ) -> sfdc_api.QueryPage
-    needs { sfdc_core.Gateway, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process }
+    needs { sfdc_core.Gateway }
 {
     provide { sfdc_core.Bound(session, target) } {
         sfdc_api.query_page_step(soql, locator, include_deleted, 2000)
@@ -487,7 +495,7 @@ fn dispatch_streaming_query(
                 session.wipe()
                 return .Reply(problem(ctx, 7, "INVALID_QUERY_RESPONSE"))
             }
-            if !format_page_chunk(records, fmt, ascii, obj_lens, include_hidden, fallback_cols, mut locked_cols, mut header_written, mut chunk) {
+            if !format_page_chunk(records, .{ fmt, ascii, include_hidden }, obj_lens, fallback_cols, mut locked_cols, mut header_written, mut chunk) {
                 staged.abort()
                 session.wipe()
                 return .Reply(problem(ctx, 7, "INVALID_QUERY_RESPONSE"))
@@ -574,7 +582,7 @@ fn dispatch_streaming_query(
             std.sys.Stdio.eprintln(err.compact())
             return .PipeFailed(err.exit_code())
         }
-        if !format_page_chunk(records, fmt, ascii, obj_lens, include_hidden, fallback_cols, mut locked_cols, mut header_written, mut chunk) {
+        if !format_page_chunk(records, .{ fmt, ascii, include_hidden }, obj_lens, fallback_cols, mut locked_cols, mut header_written, mut chunk) {
             session.wipe()
             let err = problem(ctx, 7, "INVALID_QUERY_RESPONSE")
             std.sys.Stdio.eprintln(err.compact())

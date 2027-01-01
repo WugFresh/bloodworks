@@ -89,7 +89,7 @@ priv fn save_reconcile_descriptor(ctx: Context, intent_id: str, steps: [ParsedPl
 }
 
 fn record_apply_command(ctx: Context, call: wug_cli.Invocation) -> Reply
-    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { sfdc_core.Transport, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let ticket = call.options.lookup("--ticket") ?? ""
     if ticket.is_empty() {
@@ -192,6 +192,10 @@ fn record_apply_command(ctx: Context, call: wug_cli.Invocation) -> Reply
             .None, .None, [], hints, .Some(details.finish()),
         )
     }
+    if reply.exit != 77 && !reply.intent_id.is_empty() && !ctx.state.is_empty() {
+        let jdir = std.path.join_in(std.path.host_flavor(), ctx.state, "intents")
+        let _ = sfdc_core.clear_intent(jdir, reply.intent_id)
+    }
     if reply.exit != 0 && reply.code != "COMPOSITE_ROLLED_BACK" {
         return failed(ctx, reply)
     }
@@ -212,7 +216,7 @@ fn record_apply_command(ctx: Context, call: wug_cli.Invocation) -> Reply
         } else {
             "Composite transaction rolled back at step '$step_name' (0 records committed)."
         }
-        let vr_names = if root_fail.sf_code == "FIELD_CUSTOM_VALIDATION_EXCEPTION" && !fail_obj.is_empty() {
+        let vr_names = if allow_msg && root_fail.sf_code == "FIELD_CUSTOM_VALIDATION_EXCEPTION" && !fail_obj.is_empty() {
             matching_validation_rules(fail_obj, root_fail.fields, root_fail.message)
         } else {
             []

@@ -24,7 +24,7 @@ fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
         if spec.name == "data get" {
             spec.tool = .Some("bsf_query")
         }
-        if spec.name == "apex logs" || spec.name == "apex log" {
+        if spec.name == "apex logs" || spec.name == "apex log" || spec.name == "org limits" || spec.name == "help" {
             spec.tool = .Some("bsf_ctx")
         }
         if spec.name == "code check" || spec.name == "code push" {
@@ -77,7 +77,7 @@ fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
         },
         .{
             name: "record reconcile", effect: .MutateData, tool: .Some("bsf_data"),
-            switches: write_sw.clone(),
+            switches: write_sw,
             options: ["--intent", "--target-org", "--config"],
         },
         .{

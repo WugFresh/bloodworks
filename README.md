@@ -8,7 +8,7 @@
 
 <br>
 
-[![Release bsf-v0.2.1](https://img.shields.io/badge/release-bsf--v0.2.1-E11D48?style=flat-square)](https://github.com/WugFresh/bloodworks/releases/tag/bsf-v0.2.1)
+[![Release bsf-v0.3.0](https://img.shields.io/badge/release-bsf--v0.3.0-E11D48?style=flat-square)](https://github.com/WugFresh/bloodworks/releases/tag/bsf-v0.3.0)
 [![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-0F172A?style=flat-square)](LICENSE)
 [![Language Blood 0.0.30](https://img.shields.io/badge/language-Blood%200.0.30-BE123C?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
 [![Dependencies 0 npm packages](https://img.shields.io/badge/dependencies-0%20npm%20packages-1E293B?style=flat-square)](#head-to-head-vs-sf-cli)
@@ -73,7 +73,7 @@ Prebuilt native archives include `bsf` (`bsf.exe`), `LICENSE`, `NOTICE`, and `TH
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $ver = '0.2.1'
+    $ver = '0.3.0'
     $base = 'https://github.com/WugFresh/bloodworks/releases/latest/download'
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "bsf-install-$PID"
     New-Item -ItemType Directory -Force -Path $tmp | Out-Null
@@ -116,7 +116,7 @@ Prebuilt native archives include `bsf` (`bsf.exe`), `LICENSE`, `NOTICE`, and `TH
 ```sh
 (
   set -eu
-  ver="0.2.1"
+  ver="0.3.0"
   case "$(uname -s)-$(uname -m)" in
     Linux-x86_64)                target="linux-x64" ;;
     Linux-aarch64|Linux-arm64)   target="linux-arm64" ;;
@@ -175,9 +175,10 @@ bsf apex run --file check.apex --rollback --log-filter smart --target-org my-san
 
 | Category | Commands | Notes |
 | --- | --- | --- |
-| **Context, Auth & Onboarding** | `bsf ctx`, `bsf doctor [--probe]`, `bsf init [--mcp cursor\|claude]`, `bsf auth login\|logout`, `bsf org list\|display\|limits`, `bsf intents` | `<5 ms` offline `doctor`, `bloodforce.toml` + MCP setup, org identity/tier/edition, API quota |
-| **Schema & SOQL (Read)** | `bsf schema objects\|fields\|field\|rels\|path`, `bsf q [--shape tuples]`, `bsf data get` | 15-min warm SQLite cache, `--cursor` paging, `--select-defaults`, `--preset`, `--refresh` |
-| **Record CRUD & Batches (Write)** | `bsf data create`, `bsf data update`, `bsf data upsert`, `bsf data delete` | Single JSON object or up to `200`-row JSON array / JSONL via `--file` or `--stdin` (atomic Composite by default; `--allow-partial` opts out) |
+| **Context, Auth & Cartographer** | `bsf ctx`, `bsf org map`, `bsf doctor [--probe]`, `bsf init [--mcp cursor\|claude]`, `bsf auth login\|logout`, `bsf org list\|display\|limits`, `bsf intents` | `<5 ms` offline `doctor`, working-set `org map` DAG + glossary, `bloodforce.toml` + MCP setup, org identity/tier/edition, API quota |
+| **Schema, Find & SOQL (Read)** | `bsf schema objects\|fields\|field\|rels\|path\|contract\|rules`, `bsf find <query>`, `bsf q [--shape tuples \| --all --out <file>]`, `bsf data get` | 15-min warm SQLite `schema_v2` cache, universal create/update contracts, SOSL+fuzzy entity triangulation, `SELECT COUNT()` & `GROUP BY`, atomic `--all --out` streaming |
+| **Native Analytics Reports** | `bsf report list\|types\|columns\|describe\|plan\|run`, `bsf report clone\|create` | `>=10x` `factMap` compaction (`TABULAR`/`SUMMARY`/`MATRIX`), SOQL->report column mapping, transient preview filters, and write-gated `00O` Lightning URLs |
+| **Record CRUD & Atomic Plans (Write)** | `bsf data create`, `bsf data update`, `bsf data upsert`, `bsf data delete`, `bsf record plan\|apply\|reconcile` | Single JSON / `200`-row batches, plus multi-record `record plan` -> `WriteTicket`-bound `allOrNone` Composite `record apply` (with XHTML `ContentNote`s) & `reconcile` |
 | **Apex & Trigger Code (Write)** | `bsf code check <path...>`, `bsf code push <path...>`, `bsf code status <job_id>` | Batched Tooling compile-check (`IsCheckOnly`), deploy, and `--wait` async continuation |
 | **Apex Execution & Tests (Write)** | `bsf apex run [--rollback]`, `bsf apex test [--job <id>]`, `bsf apex logs\|log` | Savepoint rollback + `960`B (`<300`-token) smart `ApexLog` slice; `--tests`, `--async` or `--job` |
 | **SFDX XML Metadata (Handoff)** | Automatic `HANDOFF_TO_SF` (exit `10`) on XML/decomposed paths | Emits a shell-safe `sf project deploy start` command in `error.next[0]` |
@@ -215,7 +216,7 @@ bsf data create Account --stdin --target-org my-de <<< '{"Name":"Acme"}'
 
 ## Plug Into Cursor, Claude Code & Any MCP Agent
 
-`bsf mcp` runs a persistent native stdio server advertising 7 compact tools (`bsf_ctx`, `bsf_limits`, `bsf_schema`, `bsf_query`, `bsf_data`, `bsf_code`, `bsf_apex`) in **`638` discovery tokens**. Credentials and target org are bound by the host environment — MCP tool calls cannot override `--target-org`, `--config`, or token files.
+`bsf mcp` runs a persistent native stdio server advertising 7 effect-pure tools (`bsf_ctx`, `bsf_schema`, `bsf_query`, `bsf_report` read-only; `bsf_data`, `bsf_code`, `bsf_apex` mutating, with zero read commands inside destructive tools) in **`664` discovery tokens**. Credentials and target org are bound by the host environment — MCP tool calls cannot override `--target-org`, `--config`, or token files.
 
 ### `.cursor/mcp.json` or `.mcp.json`
 
