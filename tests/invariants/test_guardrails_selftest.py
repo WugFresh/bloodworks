@@ -296,3 +296,13 @@ def test_affected_apps(repo):
     assert release_plan(repo, "other", []) == [apps["other"]]
     with pytest.raises(ValueError):
         release_plan(repo, "absent", [])
+
+
+def test_tag_selects_exactly_one_registered_version(repo):
+    app = registry(repo)["bsf"]
+    assert release_plan(repo, "", ["workspace.blood"], tag="bsf-v0.1.0") == [app]
+    for tag in ("", "bsf", "absent-v0.1.0", "bsf-v0.2.0", "bsf-v0.1.0-rc", "x/bsf-v0.1.0"):
+        with pytest.raises(ValueError, match="registered"):
+            release_plan(repo, "", [], tag=tag)
+    with pytest.raises(ValueError, match="registered"):
+        release_plan(repo, "other", [], tag="bsf-v0.1.0")

@@ -216,6 +216,23 @@ suite](ops/bench/README.md). It compares the official CLI with and without
 Its separate personal Developer Edition seed generator is for functional
 verification only, never benchmarking.
 
+### Release checks
+
+Pushes to `main` build affected apps without publishing. A new `<app>-v<version>`
+tag at the `main` tip selects exactly one registered app and version. Alternatively,
+dispatch **Build & Release Native EXEs** on `main` with `app=bsf` to create a
+new tag after the checks pass. Use only one path per version. Keep `main`
+unchanged until publication; never move a release tag.
+
+Each native runner starts the packaged executable 21 times per command
+(`--version`, `--help`, and for Bloodforce `doctor --json` with an isolated
+`BSF_HOME`). Unix requires each raw median to be **below 5 ms**. Windows
+interleaves 21 launches of `%SystemRoot%\System32\cmd.exe /d /c exit 0` and
+requires `max(0, median_ms - windows_spawn_baseline_ms)` to be **below 8 ms**.
+This control estimates host launch overhead, not application startup time.
+The latency receipts retain the raw medians, the Windows control median and
+each Windows `net_median_ms`. `SHA256SUMS.txt` covers all archives and receipts.
+
 ### Historical bootstrap startup snapshot
 
 Linux x64 VM, thin-LTO release, 5,081,784 bytes. For each command, 31 new

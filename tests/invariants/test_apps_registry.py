@@ -69,9 +69,16 @@ def registry(root: Path) -> dict:
     return apps
 
 
-def release_plan(root: Path, requested: str, changed: list[str]) -> list[dict]:
-    """A shared package rebuilds only its transitive consumers."""
+def release_plan(
+    root: Path, requested: str, changed: list[str], *, tag: str | None = None
+) -> list[dict]:
+    """Publish one registered version, or rebuild affected consumers on main."""
     apps = registry(root)
+    if tag is not None:
+        name, separator, version = tag.partition("-v")
+        if requested or not separator or name not in apps or version != apps[name]["version"]:
+            raise ValueError("Tag must match a registered <app>-v<version>")
+        return [apps[name]]
     graph = dependency_graph(root)
     if requested:
         if requested not in apps:
