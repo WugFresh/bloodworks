@@ -36,6 +36,23 @@ test "schema cache only accepts local absolute roots and ignores project paths" 
     }
 }
 
+test "Windows cache and lock paths stay drive absolute even on a POSIX test host" {
+    provide { CacheHarness } {
+        let local = r#"C:\Users\Test User\AppData\Local"#
+        std.sys.Env.Test.set("LOCALAPPDATA", local)
+        let db = cache_location(.Windows) ?? ""
+        let state = std.path.parent_in(.Windows, db)?
+        assert state == r#"C:\Users\Test User\AppData\Local\Bloodforce"#
+        let locks = std.path.join_in(.Windows, state, "locks")
+        assert locks == r#"C:\Users\Test User\AppData\Local\Bloodforce\locks"#
+        assert std.path.is_abs_in(.Windows, locks)
+        assert !std.path.is_abs_in(.Posix, locks)
+        assert !std.path.is_abs_in(.Windows, r#"C:Users\Test User\locks"#)
+        std.sys.Env.Test.set("LOCALAPPDATA", r#"C:Users\Test User\AppData\Local"#)
+        assert cache_location(.Windows).is_none()
+    }
+}
+
 test "empty cache reads are lazy and invalid scopes never create state" {
     provide { CacheHarness } {
         cache_test_root()
@@ -65,7 +82,7 @@ test "SQLite cache reopens, refreshes, expires and rejects future rows" {
         let scope = cache_test_scope()
         let desc = sample_opportunity()
         let path = schema_cache_path() ?? "unexpected"
-        let directory = std.path.parent(path)?
+        let directory = std.path.parent_in(std.path.host_flavor(), path)?
         assert cache_get(scope, "Opportunity", 100, 10)?.is_none()
         assert !std.sys.Fs.exists(directory)?
         cache_put(scope, desc, 100)?

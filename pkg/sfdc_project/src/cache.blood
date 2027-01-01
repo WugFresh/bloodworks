@@ -102,7 +102,7 @@ pub fn cache_put(scope: CacheScope, desc: Describe, now_s: i64)
     params.push(.Int(now_s))
     params.push(.Text(std.json.encode(desc)))
     let .Some(path) = schema_cache_path() else { fail .Usage }
-    let parent = std.path.parent(path) catch { std.NotFound {} => fail .Usage }
+    let parent = std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound {} => fail .Usage }
     std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => fail .Connection }
     provide { sql.sqlite.Open(path, busy_ms: 5000) } {
         init_schema_cache()?

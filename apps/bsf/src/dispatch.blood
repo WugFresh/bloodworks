@@ -22,7 +22,7 @@ fn project_root() -> Option<str> needs { std.sys.Fs } {
 
 fn state_dir() -> str needs { std.sys.Env } {
     let cache = sfdc_project.schema_cache_path() ?? return ""
-    std.path.parent(cache) ?? ""
+    std.path.parent_in(std.path.host_flavor(), cache) ?? ""
 }
 
 fn tier_name(tier: sfdc_core.Tier) -> str {

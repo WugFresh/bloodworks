@@ -121,7 +121,7 @@ priv fn save(target: str, mut s: Session) needs { Keyring } {
 priv fn locked_session(target: str, lock_dir: str, rejected: i64) -> CacheEntry
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } fails { VaultError }
 {
-    if !std.path.is_abs(lock_dir) { fail .LockUnavailable }
+    if !std.path.is_abs_in(std.path.host_flavor(), lock_dir) { fail .LockUnavailable }
     std.sys.Fs.make_dir_all(lock_dir) catch { _ => fail .LockUnavailable }
     let name = if target.contains("@") { "auth-user" } else { "auth-$target" }
     let path = std.path.join(lock_dir, name)
