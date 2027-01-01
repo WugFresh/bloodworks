@@ -13,7 +13,7 @@ import adapter
 import startup
 from fixtures import BASE, ROWS, SIGNALS, SOQL, describe, log_template, serve, tokens
 from run import ARMS, MIX, summarize
-from workloads import EXPECTED, answer, setup
+from workloads import EXPECTED, ORG, answer, setup
 
 
 def test_disposable_adapter_only_changes_temporary_copy(tmp_path, monkeypatch):
@@ -78,6 +78,28 @@ def test_real_loopback_paging_and_oracle_rejects_lost_children():
     assert value() != EXPECTED["query"]
 
 
+@pytest.mark.parametrize("arm", ["cli", "mcp"])
+def test_native_oracle_checks_every_projected_child(arm):
+    rows = [[r["Name"], [{"Id": c["Id"]} for c in r["Contacts"]["records"]], r["Id"]] for r in ROWS]
+    doc = dict(v="bsf/1", ok=True, org=dict(id=ORG),
+               meta=dict(truncated=False, truncatedSubqueries=False),
+               data=dict(cols=["Name", "Contacts", "Id"], rows=rows))
+
+    def value():
+        return answer("query", arm, [json.dumps(doc)])
+
+    assert value() == EXPECTED["query"]
+    doc["meta"]["truncatedSubqueries"] = True
+    with pytest.raises(ValueError, match="Missing child"):
+        value()
+    doc["meta"]["truncatedSubqueries"] = False
+    rows[147][1] = []
+    assert value() != EXPECTED["query"]
+    rows[147][1] = ROWS[147]["Contacts"]
+    with pytest.raises(ValueError, match="projected child"):
+        value()
+
+
 def test_environment_and_socket_fence(tmp_path, monkeypatch):
     for key in ("SF_TARGET_ORG", "SF_ACCESS_TOKEN", "BSF_PROD_WRITES", "NODE_OPTIONS", "HTTPS_PROXY"):
         monkeypatch.setenv(key, "do-not-inherit")
@@ -98,10 +120,11 @@ def test_session_charges_cold_and_discovery_once():
         for task in [*MIX, "first", "miss"]:
             ms = {"first": 11, "miss": 5}.get(task, 1)
             samples[arm + "." + task] = [dict(ms=ms, output=10, filter=int(arm == "jq"),
-                                                requests=1, connections=0)]
+                                                requests=1, connections=int(task == "first"))]
     peaks = {k: [0, 42, 39] for k in samples}
     result = summarize(samples, peaks, 123)["session"]
-    assert [result[arm]["p50"] for arm in ARMS] == [50, 50, 54, 64]
+    assert [result[arm]["p50"] for arm in ARMS] == [50, 50, 64, 64]
+    assert [result[arm]["connections"] for arm in ARMS] == [0, 0, 1, 1]
     assert [result[arm]["tokens"] for arm in ARMS] == [500, 550, 500, 623]
     peaks["cli.ctx"] = [0, 0, 0]
     with pytest.raises(ValueError, match="No RSS observation"):

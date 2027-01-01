@@ -139,6 +139,10 @@ class Bench:
         self.client = None
 
     def invoke(self, task, arm, cold=False):
+        if cold and arm == "cli" and task == "ctx":
+            # Charge one cold identity check in every modeled CLI session.
+            for path in (self.root / "cache/bloodforce/verified").glob("state.db*"):
+                path.unlink()
         if cold and task == "schema":
             cache = self.root / "cache/bloodforce"
             for path in cache.glob("cache.db*"):
@@ -158,8 +162,13 @@ class Bench:
                 self.schema = self.client.initialize()
             outputs = [self.client.call(task)]
         elapsed = (time.perf_counter_ns() - started) / 1e6
-        if not events or any(method == "error" for method, _ in events):
+        warm_schema = task == "schema" and arm in ("cli", "mcp") and not cold
+        if (not events and not warm_schema) or any(method == "error" for method, _ in events):
             raise ValueError(f"{task}/{arm}: missing or invalid fixture request: {events}")
+        if warm_schema and events:
+            raise ValueError(f"{arm}: warm schema unexpectedly contacted the fixture")
+        if arm in ("cli", "mcp") and task == "ctx" and cold != (("GET", "identity") in events):
+            raise ValueError(f"{arm}: unexpected identity cache behavior")
         if task == "schema" and arm in ("cli", "mcp"):
             if cold != any(path.endswith("/describe") for _, path in events):
                 raise ValueError("Unexpected schema cache behavior")
@@ -176,10 +185,10 @@ class Bench:
         for arm in arms:
             tasks = list(COMMANDS)
             rng.shuffle(tasks)
-            if arm == "mcp":
-                tasks.insert(0, "first")
             if arm in ("mcp", "cli"):
-                tasks.insert(tasks.index("schema"), "miss")
+                # First orientation + first describe charge identity and
+                # principal discovery once; shuffle the remaining warm work.
+                tasks[:0] = ["first", "miss"]
             try:
                 for label in tasks:
                     task = {"first": "ctx", "miss": "schema"}.get(label, label)
@@ -213,11 +222,9 @@ def summarize(samples, peaks, schema):
             continue
         counts = MIX.copy()
         if arm in ("cli", "mcp"):
-            counts.update(miss=1, schema=3)
-        if arm == "mcp":
-            counts.update(first=1, ctx=0)
+            counts.update(first=1, ctx=0, miss=1, schema=3)
         model[arm] = {key: sum(rows[f"{arm}.{task}"][key] * count for task, count in counts.items())
-                      for key in ("p50", "output", "filter", "requests")}
+                      for key in ("p50", "output", "filter", "requests", "connections")}
         model[arm]["tokens"] = model[arm]["output"] + model[arm]["filter"] + (schema if arm == "mcp" else 0)
     return dict(rows=rows, session=model, schema=schema, samples=samples, peak_bytes=peaks)
 

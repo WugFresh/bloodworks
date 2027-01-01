@@ -50,14 +50,18 @@ native code still needs independent security review.
   official CLI gets its own temporary home, synthetic opaque target and
   `SF_ORG_INSTANCE_URL` set to the fixture. `loopback.cjs` guards Node TCP
   connects, allowing only that numeric address and port. It supplies no
-  replies. Both clients use HTTP, API 63.0 and fake inputs only.
+  replies. Both clients use HTTP, API 63.0 and fake inputs only. The native
+  arms use a private synthetic token file and never invoke the `sf` bridge.
 - First discard a full parity sweep; then capture three separate RSS profiles
-  and 50 paired sweeps, shuffling arm and workflow order with seed 42. Every
+  and 50 paired sweeps, shuffling arms and warm tasks with seed 42. Every
   result is checked against fixture truth **outside** the timed interval.
   A failed command, partial answer or unexpected schema-cache hit/miss aborts.
   Wall time covers spawn through captured stdout and exit, including real
   concurrent `jq -ce` where applicable. For MCP it covers stdio round trips;
-  `first` also includes spawn, initialize, discovery and the first `ctx`.
+  each native arm starts with `first` (cold identity `ctx`) then `miss`
+  (first schema lookup). CLI resets its private identity DB; MCP `first`
+  includes spawn, initialize and discovery. The extra warm `ctx` is measured
+  but not charged in the model. Warm schema must issue zero HTTP requests.
   One process per MCP sweep, with actual TCP connection counts recorded.
   `rss` is the largest sampled sum of descendant RSS in bytes (0.5 ms sleep
   between polls, Python parent/server excluded); short peaks may be missed,
@@ -65,8 +69,9 @@ native code still needs independent security review.
 - `workloads.py` defines the exact commands, filters and answer projections.
   `ctx` checks ID, sandbox flag and daily remainder using two stock commands;
   schema selects ten name/type pairs from 500 fields (100 deprecated) with a
-  project lens; `miss` removes the private SQLite cache first. Queries check
-  all 200 ordered IDs, names and nested child IDs across two pages. Data is a
+  project lens; `miss` removes the schema database first. Queries check
+  all 200 ordered IDs, names and nested child IDs across two pages, comparing
+  native child arrays to the original REST records. Data is a
   single record read. Code is **check only**: an `sf` Metadata SOAP dry run
   versus the Tooling container/member/check/poll/cleanup path for the same
   existing class. Apex uses a savepoint and `finally` rollback in both arms;
