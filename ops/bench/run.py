@@ -188,7 +188,8 @@ class Bench:
                         samples = []
                         with rss(samples):
                             self.invoke(task, arm, cold)
-                        record[f"{arm}.{label}"].append(max(samples))
+                        # A short-lived client can exit before the first poll.
+                        record[f"{arm}.{label}"].append(max(samples, default=0))
                     else:
                         record[f"{arm}.{label}"].append(self.invoke(task, arm, cold))
             finally:
@@ -201,6 +202,8 @@ def summarize(samples, peaks, schema):
     rows = {}
     for name, values in samples.items():
         times = sorted(x["ms"] for x in values)
+        if not max(peaks[name], default=0):
+            raise ValueError(f"No RSS observation for {name}; repeat profiling")
         rows[name] = dict(p50=statistics.median(times), p95=times[math.ceil(len(times) * .95) - 1],
                           rss=max(peaks[name]), **{key: statistics.median(x[key] for x in values)
                                                   for key in ("output", "filter", "requests", "connections")})

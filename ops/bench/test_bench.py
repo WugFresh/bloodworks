@@ -99,9 +99,13 @@ def test_session_charges_cold_and_discovery_once():
             ms = {"first": 11, "miss": 5}.get(task, 1)
             samples[arm + "." + task] = [dict(ms=ms, output=10, filter=int(arm == "jq"),
                                                 requests=1, connections=0)]
-    result = summarize(samples, {k: [42] for k in samples}, 123)["session"]
+    peaks = {k: [0, 42, 39] for k in samples}
+    result = summarize(samples, peaks, 123)["session"]
     assert [result[arm]["p50"] for arm in ARMS] == [50, 50, 54, 64]
     assert [result[arm]["tokens"] for arm in ARMS] == [500, 550, 500, 623]
+    peaks["cli.ctx"] = [0, 0, 0]
+    with pytest.raises(ValueError, match="No RSS observation"):
+        summarize(samples, peaks, 123)
 
 
 def test_startup_rejects_failed_runs_and_uses_nearest_rank():
