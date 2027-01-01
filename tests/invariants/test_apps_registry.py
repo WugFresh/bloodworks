@@ -58,7 +58,28 @@ def registry(root: Path) -> dict:
             f"apps/{name}/main.blood",
             f"apps/{name}/src/main.blood",
         }
-        assert (root / entry["entrypoint"]).is_file(), f"{name}: missing entrypoint"
+        entry_path = root / entry["entrypoint"]
+        assert entry_path.is_file(), f"{name}: missing entrypoint"
+        entry_source = entry_path.read_text(encoding="utf-8")
+        banner_versions = re.findall(
+            rf'\b{re.escape(name)}\s+(\d+\.\d+\.\d+)\\n', entry_source
+        )
+        if root == REPO_ROOT and name == "bsf":
+            assert banner_versions, f"{name}: missing --version literal in {entry['entrypoint']}"
+        for found in banner_versions:
+            assert found == version, (
+                f"{name}: {entry['entrypoint']} embeds {found}, expected {version}"
+            )
+        mcp_path = folder / "src/mcp.blood"
+        if mcp_path.is_file():
+            mcp_source = mcp_path.read_text(encoding="utf-8")
+            mcp_versions = re.findall(
+                rf'Session\.Config\.new\(\s*"{re.escape(name)}"\s*,\s*"([^"]+)"\s*\)',
+                mcp_source,
+            )
+            assert mcp_versions == [version], (
+                f"{name}: src/mcp.blood MCP version {mcp_versions} disagrees with {version}"
+            )
         assert entry["description"].strip()
         targets = entry["targets"]
         assert (

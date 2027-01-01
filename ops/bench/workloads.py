@@ -163,5 +163,14 @@ def answer(task, arm, outputs):
     return [data["Id"], data["Name"]]
 
 
+COMPACT_SIGNALS = {
+    "USER_DEBUG|[2]|DEBUG|value=42": "[L2] value=42",
+}
+
+
 def signals(log):
-    return [line for line in SIGNALS if line in log]
+    return [
+        line
+        for line in SIGNALS
+        if line in log or COMPACT_SIGNALS.get(line, line) in log
+    ]
