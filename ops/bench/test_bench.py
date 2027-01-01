@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import shutil
+import socket
 
 import pytest
 
@@ -47,7 +48,12 @@ def test_fixture_sizes_and_log_budget():
 
 
 def test_real_loopback_paging_and_oracle_rejects_lost_children():
-    with serve() as (_, port):
+    with serve() as (host, port):
+        for probe in (b"HEAD / HTTP/1.1\r\n\r\n", b"\x16\x03\n"):
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as client:
+                client.sendall(probe)
+                assert not client.recv(1)
+        assert not host.events and host.connections == 0
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
         try:
             conn.request("GET", BASE + "/query?q=" + SOQL.replace(" ", "+"))
@@ -56,6 +62,7 @@ def test_real_loopback_paging_and_oracle_rejects_lost_children():
             conn.request("GET", first["nextRecordsUrl"])
             second = json.load(conn.getresponse())
             assert second["done"] and first["records"] + second["records"] == ROWS
+            assert len(host.events) == 2 and host.connections == 1
             conn.request("GET", "/unknown")
             assert conn.getresponse().status == 400
         finally:

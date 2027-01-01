@@ -168,10 +168,17 @@ class Fixture:
             raise ValueError("Rollback or source missing")
 
     async def handle(self, reader, writer):
-        self.connections += 1
+        counted = False
         try:
             while line := await reader.readline():
+                # Some VM hosts probe listening ports with HEAD / and TLS.
+                # Neither is fixture traffic. Count only actual client sockets.
+                if line.startswith((b"HEAD / HTTP/", b"\x16\x03")):
+                    return
                 method, target, _ = line.decode().split()
+                if not counted:
+                    self.connections += 1
+                    counted = True
                 headers = {}
                 while (line := await reader.readline()) != b"\r\n":
                     key, value = line.decode().split(":", 1)
