@@ -1,10 +1,10 @@
 namespace sfdc_api
 
-priv fn rest_invalid(code: str) -> sfdc_core.Response {
+fn rest_invalid(code: str) -> sfdc_core.Response {
     sfdc_core.Response { status: 0, exit: 2, code: code.clone() }
 }
 
-priv fn rest_send(req: sfdc_core.Request) -> sfdc_core.Response needs { sfdc_core.Transport } {
+fn rest_send(req: sfdc_core.Request) -> sfdc_core.Response needs { sfdc_core.Transport } {
     let reply = sfdc_core.Transport.request(req)
     // A policy refusal or unknown outcome takes precedence over HTTP status.
     if reply.exit != 0 || (reply.status >= 200 && reply.status < 300) {
@@ -30,7 +30,7 @@ priv fn rest_send(req: sfdc_core.Request) -> sfdc_core.Response needs { sfdc_cor
     classified
 }
 
-priv fn rest_name(name: str) -> bool {
+fn rest_name(name: str) -> bool {
     if name.is_empty() || !std.text.is_ascii_alpha(name.byte(0)) { return false }
     for i in 1..name.len() {
         let b = name.byte(i)
@@ -39,7 +39,7 @@ priv fn rest_name(name: str) -> bool {
     true
 }
 
-priv fn rest_id(id: str) -> bool {
+fn rest_id(id: str) -> bool {
     if id.len() != 15 && id.len() != 18 { return false }
     for i in 0..id.len() {
         if !std.text.is_ascii_alnum(id.byte(i)) { return false }

@@ -58,6 +58,8 @@ fn command(ctx: Context, call: wug_cli.Invocation, resolved_target: ResolvedTarg
 {
     let name = call.spec.name
     if name == "doctor" { return doctor_probe(ctx, resolved_target) }
+    if name == "org map" { return org_map_command(ctx, call) }
+    if name == "find" { return find_command(ctx, call) }
     if name.starts_with("schema ") { return schema_command(ctx, call) }
     if name == "q" { return query_command(ctx, call) }
     if name.starts_with("data ") { return data_command(ctx, call) }
@@ -160,7 +162,9 @@ fn execute(mut cache: Identities, session: wug_vault.Session, call: wug_cli.Invo
         }
     }
     provide { sfdc_core.Bound(session, target) } {
-        if user.is_empty() && (call.spec.name == "q" || (call.spec.name.starts_with("schema ") && call.spec.name != "schema objects")
+        if user.is_empty() && (call.spec.name == "q" || call.spec.name == "org map" || call.spec.name == "find"
+            || call.spec.name.starts_with("record ") || call.spec.name.starts_with("report ")
+            || (call.spec.name.starts_with("schema ") && call.spec.name != "schema objects")
             || call.spec.name == "apex run") {
             ctx.scope.user_id = principal_id(org.id)
         }

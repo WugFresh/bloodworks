@@ -109,3 +109,92 @@ test "schema command byte caps retain the first omitted matching field" {
         assert sfdc_core.Recorder.calls() == 2
     }
 }
+
+test "org map, find triangulation, schema contract, and schema rules work offline with stubs" {
+    let global_body = r#"{"sobjects":[
+        {"name":"Account","label":"Hospital Account","labelPlural":"Hospital Accounts","custom":false,"queryable":true,"layoutable":true},
+        {"name":"Renewal_Tracker__c","label":"Renewal Tracker","labelPlural":"Renewal Trackers","custom":true,"queryable":true,"layoutable":false},
+        {"name":"AccountShare","label":"Account Share","custom":false,"queryable":true,"layoutable":false}
+    ]}"#
+    let recent_body = r#"{"totalSize":2,"done":true,"records":[
+        {"attributes":{"type":"AggregateResult"},"Type":"Renewal_Tracker__c","cnt":9},
+        {"attributes":{"type":"AggregateResult"},"Type":"Account","cnt":4}
+    ]}"#
+    let tabs_body = r#"[{"sobjectName":"Account","label":"Hospital Accounts","custom":false}]"#
+    let apps_body = r#"{"appMenuItems":[{"name":"Sales","label":"MedTech Sales"}]}"#
+    let custom_desc = r#"{"name":"Renewal_Tracker__c","label":"Renewal Tracker","custom":true,"queryable":true,"layoutable":false,"fields":[
+        {"name":"Id","type":"id","nillable":false,"createable":false,"defaultedOnCreate":true},
+        {"name":"Name","type":"string","nillable":false,"createable":true,"defaultedOnCreate":false},
+        {"name":"Account__c","type":"reference","nillable":false,"createable":true,"updateable":false,"relationshipName":"Account__r","referenceTo":["Account"]},
+        {"name":"Risk_Tier__c","label":"Risk Tier","type":"picklist","nillable":true,"createable":true,"restrictedPicklist":true,
+         "picklistValues":[{"value":"Low","active":true},{"value":"High","active":true}]}
+    ]}"#
+    let acc_desc = r#"{"name":"Account","label":"Hospital Account","queryable":true,"layoutable":true,"fields":[
+        {"name":"Id","type":"id","nillable":false,"createable":false,"defaultedOnCreate":true},
+        {"name":"Name","type":"string","nillable":false,"createable":true,"defaultedOnCreate":false},
+        {"name":"BillingCity","type":"string","nillable":true,"createable":true},
+        {"name":"BillingState","type":"string","nillable":true,"createable":true},
+        {"name":"Legacy_Secret__c","type":"string","nillable":true,"createable":true}
+    ]}"#
+    let layout_404 = sfdc_core.Response { status: 404, exit: 5, code: "E_SCHEMA" }
+    let sosl_miss = r#"{"searchRecords":[
+        {"attributes":{"type":"Account"},"Id":"001NY0000000001AAA","Name":"Acme Health","BillingCity":"New York","BillingState":"NY"}
+    ]}"#
+    let soql_hit = r#"{"totalSize":1,"done":true,"records":[
+        {"attributes":{"type":"Account"},"Id":"001TX0000000002AAA","Name":"Acme Health South","BillingCity":"Austin","BillingState":"Texas"}
+    ]}"#
+    let adv_sosl = r#"{"searchRecords":[{"attributes":{"type":"Account"},"Id":"001AB0000000003AAA","Name":"AB Corp","BillingCity":"Dallas","BillingState":"TX"}]}"#
+    let vr_body = r#"{"totalSize":1,"done":true,"records":[{"Id":"03d000000000001AAA","ValidationName":"Require_Close_Reason","Active":true,"ErrorDisplayField":"StageName","ErrorMessage":"Close reason required."}]}"#
+    let fl_body = r#"{"totalSize":1,"done":true,"records":[{"ApiName":"Opp_Before_Save","Label":"Opp Before Save","ProcessType":"AutoLaunchedFlow","TriggerType":"RecordBeforeSave"}]}"#
+    let tr_body = r#"{"totalSize":1,"done":true,"records":[{"Name":"OppTrigger","UsageBeforeInsert":true,"UsageBeforeUpdate":true}]}"#
+
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: global_body }, .{ body: recent_body }, .{ body: tabs_body }, .{ body: apps_body },
+        .{ body: acc_desc }, .{ body: custom_desc },
+        layout_404,
+        // find "Acme" --objects Account --city Austin --state TX -> SOSL miss + filtered SOQL hit!
+        .{ body: sosl_miss }, .{ body: soql_hit },
+        // adversarial find "A&B|C!{D}[E](F)^G~H" --objects Account
+        .{ body: adv_sosl },
+        // schema rules Opportunity.StageName
+        .{ body: vr_body }, .{ body: fl_body }, .{ body: tr_body },
+    ]
+    provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
+        let ctx = slice_context()
+        use_slice_cache(mut ctx)
+        ctx.lens.objects = [sfdc_project.ObjectLens {
+            name: "Account", hidden_fields: ["Legacy_*"], required_on_create: ["BillingCity"],
+        }]
+        let map_call = parse_cli(["org", "map"]) ?? return
+        let map_res = org_map_command(ctx, map_call)
+        assert map_res.exit_code() == 0
+        assert map_res.compact().contains("Renewal_Tracker__c") && !map_res.compact().contains("AccountShare")
+        assert map_res.compact().contains("master-detail") && map_res.compact().contains("Hospital Account")
+
+        let c_custom = run_schema(ctx, ["schema", "contract", "Renewal_Tracker__c"])
+        assert c_custom.exit_code() == 0
+        assert c_custom.compact().contains(r#""requiredFields":["Name","Account__c"]"#)
+        assert c_custom.compact().contains(r#""guarantee":"enforced""#)
+
+        let c_acc = run_schema(ctx, ["schema", "contract", "Account"])
+        assert c_acc.exit_code() == 0 && !c_acc.compact().contains("Legacy_Secret__c")
+        assert c_acc.compact().contains("BillingCity") && c_acc.compact().contains(r#""guarantee":"curated""#)
+
+        let find_call = parse_cli(["find", "Acme", "--objects", "Account", "--city", "Austin", "--state", "TX"]) ?? return
+        let find_res = find_command(ctx, find_call)
+        assert find_res.exit_code() == 0
+        assert find_res.compact().contains(r#""strategy":"filtered""#)
+        assert find_res.compact().contains("001TX0000000002AAA")
+
+        let adv_call = parse_cli(["find", "A&B|C!{D}[E](F)^G~H", "--objects", "Account"]) ?? return
+        let adv_res = find_command(ctx, adv_call)
+        assert adv_res.exit_code() == 0 && adv_res.compact().contains("001AB0000000003AAA")
+        assert sfdc_core.Recorder.last().body.contains(r#""q":"ABCDEFGH""#)
+
+        let rules_res = run_schema(ctx, ["schema", "rules", "Opportunity.StageName"])
+        assert rules_res.exit_code() == 0
+        assert rules_res.compact().contains("Require_Close_Reason")
+        assert rules_res.compact().contains("Opp_Before_Save")
+        assert rules_res.compact().contains("OppTrigger")
+    }
+}

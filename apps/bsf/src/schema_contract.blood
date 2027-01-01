@@ -1,0 +1,334 @@
+namespace bsf
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ContractField {
+    name: str,
+    @std.Json(rename: "type")
+    kind: str,
+    required: bool,
+    source: str,
+    guarantee: str,
+    restricted_picklist: bool = false,
+    @std.Json(omit_empty)
+    picklist_values: Vec<str> = [],
+    @std.Json(omit_empty)
+    controller_name: Option<str> = .None,
+    @std.Json(omit_empty)
+    controlling_values: Map<str, Vec<str>> = Map.new(),
+    @std.Json(omit_empty)
+    reference_to: Vec<str> = [],
+    length: u64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct ObjectContract {
+    object: str,
+    op: str,
+    @std.Json(omit_empty)
+    record_type_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    record_type_name: Option<str> = .None,
+    @std.Json(omit_empty)
+    quick_action: Option<str> = .None,
+    sources: Vec<str>,
+    required_fields: Vec<str>,
+    fields: Vec<ContractField>,
+    @std.Json(omit_empty)
+    constraints: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SchemaRulesOutput {
+    object: str,
+    @std.Json(omit_empty)
+    field: Option<str> = .None,
+    validation_rules: Vec<sfdc_api.ValidationRuleItem>,
+    active_flows: Vec<sfdc_api.FlowRuleItem>,
+    active_triggers: Vec<sfdc_api.TriggerRuleItem>,
+    @std.Json(omit_empty)
+    warnings: Vec<str> = [],
+}
+
+fn fetch_or_cached_describe(ctx: Context, object: str, refresh: bool) -> Result<sfdc_project.Describe, Reply>
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if !schema_name(object) { return .Err(problem(ctx, 2, "INVALID_SCHEMA_NAME")) }
+    if !refresh {
+        if cached_schema(ctx, object) is .Some(hit) { return .Ok(hit) }
+    }
+    let reply = sfdc_api.describe(object)
+    if reply.exit != 0 {
+        forget_schema(ctx, object, reply)
+        return .Err(failed(ctx, reply))
+    }
+    let .Some(desc) = sfdc_project.parse_describe(object, reply.body) else {
+        return .Err(problem(ctx, 7, "INVALID_SCHEMA"))
+    }
+    if !ctx.scope.user_id.is_empty() {
+        sfdc_project.cache_put(ctx.scope, desc, std.sys.Clock.wall().ns / 1_000_000_000) ?? ()
+    }
+    .Ok(desc)
+}
+
+priv fn select_record_type(
+    desc: sfdc_project.Describe,
+    requested: str,
+) -> Result<Option<sfdc_project.RecordTypeInfo>, Vec<str>> {
+    if !requested.is_empty() {
+        let avail = Vec.new<str>()
+        for rt in desc.record_type_infos {
+            if !rt.active { continue }
+            let dev = if rt.developer_name is .Some(d) { d.clone() } else { "" }
+            if std.text.eq_ignore_ascii_case(rt.record_type_id, requested)
+                || (!dev.is_empty() && std.text.eq_ignore_ascii_case(dev, requested))
+                || std.text.eq_ignore_ascii_case(rt.name, requested) {
+                return .Ok(.Some(rt.clone()))
+            }
+            if !dev.is_empty() { avail.push(dev) } else { avail.push(rt.name.clone()) }
+        }
+        return .Err(avail)
+    }
+    for rt in desc.record_type_infos {
+        if rt.active && rt.available && rt.default_mapping && !rt.master {
+            return .Ok(.Some(rt.clone()))
+        }
+    }
+    .Ok(.None)
+}
+
+fn resolve_object_contract(
+    ctx: Context,
+    object: str,
+    op: str,
+    rt_arg: str,
+    qa_arg: str,
+    refresh: bool,
+    include_hidden: bool,
+) -> Result<ObjectContract, Reply>
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if op != "create" && op != "update" {
+        return .Err(problem(ctx, 2, "INVALID_CONTRACT_OP"))
+    }
+    if !qa_arg.is_empty() && !schema_name(qa_arg) {
+        return .Err(problem(ctx, 2, "INVALID_SCHEMA_NAME"))
+    }
+    let desc = match fetch_or_cached_describe(ctx, object, refresh) {
+        .Ok(d) => d,
+        .Err(e) => return .Err(e),
+    }
+    let chosen_rt = match select_record_type(desc, rt_arg) {
+        .Ok(rt) => rt,
+        .Err(suggestions) => return .Err(custom_failure(
+            .Schema, .Some(org_view(ctx)), .Some(ctx.org.clone()),
+            "INVALID_RECORD_TYPE",
+            "Record type not found on ${desc.name}.",
+            .None, .None, suggestions.slice(0, std.num.min(suggestions.len(), 5u64)),
+        )),
+    }
+    let rt_id = if chosen_rt is .Some(r) { r.record_type_id.clone() } else { "" }
+    let rt_name: Option<str> = if chosen_rt is .Some(r) { .Some(r.developer_name ?? r.name.clone()) } else { .None }
+
+    let sources = Vec.new<str>()
+    sources.push("schema")
+
+    let layout_req = Map.new<str, (bool, str)>()
+    if !qa_arg.is_empty() {
+        if sfdc_api.fetch_quick_action_required(desc.name, qa_arg) is .Some(rules) {
+            sources.push("quickAction")
+            for rule in rules {
+                let req = if op == "create" { rule.required_create } else { rule.required_update }
+                if req { layout_req.insert(std.text.ascii_lower_str(rule.name), (true, "quickAction")) }
+            }
+        }
+    } else if desc.layoutable {
+        if sfdc_api.fetch_layout_required(desc.name, rt_id) is .Some(rules) {
+            sources.push("layout")
+            for rule in rules {
+                let req = if op == "create" { rule.required_create } else { rule.required_update }
+                if req { layout_req.insert(std.text.ascii_lower_str(rule.name), (true, "layout")) }
+            }
+        }
+    }
+
+    let ui_picks = Map.new<str, sfdc_api.RtPicklistField>()
+    if !rt_id.is_empty() {
+        if sfdc_api.fetch_ui_api_picklists(desc.name, rt_id) is .Some(rt_fields) {
+            sources.push("ui_api")
+            for rtf in rt_fields {
+                ui_picks.insert(std.text.ascii_lower_str(rtf.field_name), rtf.clone())
+            }
+        }
+    }
+
+    let obj_lens = ctx.lens.object_for(desc.name)
+    let lens_req = Set.new<str>()
+    let curated_list = if op == "create" { obj_lens.required_on_create } else { obj_lens.required_on_update }
+    if !curated_list.is_empty() {
+        sources.push("lens")
+        for cf in curated_list { lens_req.insert(std.text.ascii_lower_str(cf)) }
+    }
+
+    // Index controller field active picklist values for `validFor` bitmask decoding.
+    let ctrl_values_by_field = Map.new<str, Vec<str>>()
+    for f in desc.fields {
+        if !f.picklist_values.is_empty() {
+            let vals = Vec.new<str>()
+            for pv in f.picklist_values {
+                if pv.active { vals.push(pv.value.clone()) }
+            }
+            ctrl_values_by_field.insert(std.text.ascii_lower_str(f.name), move vals)
+        }
+    }
+
+    let contract_fields = Vec.new<ContractField>()
+    let required_names = Vec.new<str>()
+
+    if op == "update" {
+        required_names.push("Id")
+        contract_fields.push(ContractField {
+            name: "Id", kind: "id", required: true, source: "schema", guarantee: "enforced",
+        })
+    }
+
+    for f in desc.fields {
+        let writable = if op == "create" { f.createable } else { f.updateable }
+        if !writable || f.calculated { continue }
+        let low = std.text.ascii_lower_str(f.name)
+        let schema_req = op == "create" && !f.nillable && !f.defaulted_on_create
+        let lay_entry = layout_req.lookup(low)
+        let is_lens_req = lens_req.contains(low)
+        let is_req = schema_req || lay_entry.is_some() || is_lens_req
+        if !is_req && !include_hidden && obj_lens.hidden(f.name) { continue }
+
+        let (src, guar) = if schema_req {
+            ("schema", "enforced")
+        } else if lay_entry is .Some((_, lsrc)) {
+            (lsrc, "ui_only")
+        } else if is_lens_req {
+            ("lens", "curated")
+        } else {
+            ("schema", "optional")
+        }
+
+        let picks = Vec.new<str>()
+        let ctrl_map = Map.new<str, Vec<str>>()
+        if ui_picks.lookup(low) is .Some(ui_p) {
+            picks = ui_p.values.clone()
+            ctrl_map = ui_p.controlling_map.clone()
+        } else if !f.picklist_values.is_empty() {
+            for pv in f.picklist_values {
+                if pv.active && picks.len() < 128 { picks.push(pv.value.clone()) }
+            }
+            if f.controller_name is .Some(ctrl_f) {
+                if ctrl_values_by_field.lookup(std.text.ascii_lower_str(ctrl_f)) is .Some(cvals) {
+                    ctrl_map = sfdc_api.decode_valid_for_map(cvals, f.picklist_values)
+                }
+            }
+        }
+
+        // Only include required fields, picklists, references, or lens default_fields in compact contract output
+        // so 500-column objects stay compact (< 400 tokens).
+        let is_interesting = is_req || !picks.is_empty() || !f.reference_to.is_empty()
+            || obj_lens.default_fields.any({ d => std.text.eq_ignore_ascii_case(d, f.name) })
+        if !is_interesting { continue }
+
+        if is_req { required_names.push(f.name.clone()) }
+        contract_fields.push(ContractField {
+            name: f.name.clone(),
+            kind: f.kind.clone(),
+            required: is_req,
+            source: src,
+            guarantee: guar,
+            restricted_picklist: f.restricted_picklist,
+            picklist_values: picks.slice(0, std.num.min(picks.len(), 64u64)),
+            controller_name: f.controller_name.clone(),
+            controlling_values: ctrl_map,
+            reference_to: f.reference_to.clone(),
+            length: f.length,
+        })
+    }
+
+    let constraints = Vec.new<str>()
+    let obj_low = std.text.ascii_lower_str(desc.name)
+    if obj_low == "task" || obj_low == "event" {
+        constraints.push("WhoId referencing a Lead (00Q) cannot be combined with a non-null WhatId.")
+    }
+
+    .Ok(ObjectContract {
+        object: desc.name,
+        op: op.clone(),
+        record_type_id: if rt_id.is_empty() { .None } else { .Some(rt_id) },
+        record_type_name: rt_name,
+        quick_action: if qa_arg.is_empty() { .None } else { .Some(qa_arg.clone()) },
+        sources,
+        required_fields: required_names,
+        fields: contract_fields,
+        constraints,
+    })
+}
+
+fn schema_contract_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if call.operands.len() != 1 { return problem(ctx, 2, "INVALID_SCHEMA_ARGUMENTS") }
+    let object = call.operands[0]
+    let op = call.options.lookup("--op") ?? "create"
+    let rt = call.options.lookup("--record-type") ?? ""
+    let qa = call.options.lookup("--quick-action") ?? ""
+    let refresh = call.switches.contains("--refresh")
+    let include_hidden = call.switches.contains("--include-hidden")
+    let contract = match resolve_object_contract(ctx, object, op, rt, qa, refresh, include_hidden) {
+        .Ok(c) => c,
+        .Err(err) => return err,
+    }
+    let count = contract.fields.len()
+    let val = std.json.Value.parse(std.json.encode(contract)) ?? return problem(ctx, 7, "INVALID_SCHEMA")
+    ok(ctx, move val, .{ rows: count })
+}
+
+fn schema_rules_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport }
+{
+    if call.operands.len() != 1 { return problem(ctx, 2, "INVALID_SCHEMA_ARGUMENTS") }
+    let target = call.operands[0]
+    let parts = target.split(".")
+    if parts.is_empty() || parts.len() > 2 || !schema_name(parts[0]) {
+        return problem(ctx, 2, "INVALID_SCHEMA_NAME")
+    }
+    let object = parts[0].clone()
+    let field_opt: Option<str> = if parts.len() == 2 {
+        if !schema_name(parts[1]) { return problem(ctx, 2, "INVALID_SCHEMA_NAME") }
+        .Some(parts[1].clone())
+    } else {
+        .None
+    }
+    let f_filter = field_opt ?? ""
+
+    let warnings = Vec.new<str>()
+    let (vr_rep, vrules) = sfdc_api.fetch_validation_rules(object, f_filter)
+    let (fl_rep, flows) = sfdc_api.fetch_active_flows(object)
+    let (tr_rep, triggers) = sfdc_api.fetch_active_triggers(object)
+
+    if vr_rep.exit != 0 && fl_rep.exit != 0 && tr_rep.exit != 0 {
+        return failed(ctx, vr_rep)
+    }
+    if vr_rep.exit != 0 { warnings.push("ValidationRule query unavailable (${vr_rep.code}).") }
+    if fl_rep.exit != 0 { warnings.push("FlowDefinitionView query unavailable (${fl_rep.code}).") }
+    if tr_rep.exit != 0 { warnings.push("ApexTrigger query unavailable (${tr_rep.code}).") }
+
+    let total = vrules.len() + flows.len() + triggers.len()
+    let out = SchemaRulesOutput {
+        object,
+        field: field_opt,
+        validation_rules: vrules,
+        active_flows: flows,
+        active_triggers: triggers,
+        warnings,
+    }
+    let val = std.json.Value.parse(std.json.encode(out)) ?? return problem(ctx, 7, "INVALID_SCHEMA")
+    ok(ctx, move val, .{ rows: total })
+}

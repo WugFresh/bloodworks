@@ -1,0 +1,230 @@
+namespace sfdc_api
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SearchObjectSpec {
+    pub name: str,
+    pub fields: Vec<str>,
+    pub limit: u64 = 15,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FindCandidate {
+    pub sobject: str,
+    pub id: str,
+    pub name: str,
+    pub score: i64,
+    pub matched: Vec<str> = [],
+    pub differentiators: Map<str, str> = Map.new(),
+}
+
+priv fn state_pairs() -> Vec<(str, str)> {
+    [
+        ("al", "alabama"), ("ak", "alaska"), ("az", "arizona"), ("ar", "arkansas"),
+        ("ca", "california"), ("co", "colorado"), ("ct", "connecticut"), ("de", "delaware"),
+        ("dc", "district of columbia"), ("fl", "florida"), ("ga", "georgia"), ("hi", "hawaii"),
+        ("id", "idaho"), ("il", "illinois"), ("in", "indiana"), ("ia", "iowa"),
+        ("ks", "kansas"), ("ky", "kentucky"), ("la", "louisiana"), ("me", "maine"),
+        ("md", "maryland"), ("ma", "massachusetts"), ("mi", "michigan"), ("mn", "minnesota"),
+        ("ms", "mississippi"), ("mo", "missouri"), ("mt", "montana"), ("ne", "nebraska"),
+        ("nv", "nevada"), ("nh", "new hampshire"), ("nj", "new jersey"), ("nm", "new mexico"),
+        ("ny", "new york"), ("nc", "north carolina"), ("nd", "north dakota"), ("oh", "ohio"),
+        ("ok", "oklahoma"), ("or", "oregon"), ("pa", "pennsylvania"), ("pr", "puerto rico"),
+        ("ri", "rhode island"), ("sc", "south carolina"), ("sd", "south dakota"), ("tn", "tennessee"),
+        ("tx", "texas"), ("ut", "utah"), ("vt", "vermont"), ("va", "virginia"),
+        ("wa", "washington"), ("wv", "west virginia"), ("wi", "wisconsin"), ("wy", "wyoming"),
+        ("ab", "alberta"), ("bc", "british columbia"), ("mb", "manitoba"), ("nb", "new brunswick"),
+        ("nl", "newfoundland and labrador"), ("ns", "nova scotia"), ("nt", "northwest territories"),
+        ("nu", "nunavut"), ("on", "ontario"), ("pe", "prince edward island"), ("qc", "quebec"),
+        ("sk", "saskatchewan"), ("yt", "yukon"),
+    ]
+}
+
+/// Return both short code and full name (`["tx", "texas"]`) for US/CA state matching.
+pub fn state_variants(input: str) -> Vec<str> {
+    let norm = std.text.ascii_lower_str(input.trim())
+    if norm.is_empty() { return [] }
+    for (abbr, full) in state_pairs() {
+        if norm == abbr || norm == full {
+            return [abbr.clone(), full.clone()]
+        }
+    }
+    [norm]
+}
+
+pub fn state_matches(actual: str, expected: str) -> bool {
+    let act = std.text.ascii_lower_str(actual.trim())
+    if act.is_empty() { return false }
+    for v in state_variants(expected) {
+        if act == v { return true }
+    }
+    false
+}
+
+priv fn is_sosl_operator(b: u8) -> bool {
+    let ops = "?&|!{}[]()^~*:\\\"'+-"
+    for i in 0..ops.len() {
+        if b == ops.byte(i) { return true }
+    }
+    false
+}
+
+/// Sanitize arbitrary caller text into a bounded (`<= 80` bytes) SOSL query string
+/// without inflating length via backslash escapes or leaving `< 2`-char operator fragments.
+pub fn sanitize_sosl_query(raw: str) -> Option<str> {
+    let spaced = std.bytes.Bytes.new()
+    let compact_alnum = std.bytes.Bytes.new()
+    let prev_space = true
+    let alnum_count = 0u64
+    let cur_word_len = 0u64
+    let max_word_len = 0u64
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 32 || is_sosl_operator(b) || std.text.is_ascii_space(b) {
+            if cur_word_len > max_word_len { max_word_len = cur_word_len }
+            cur_word_len = 0
+            if !prev_space && spaced.len() < 79 {
+                spaced.push_byte(' ')
+                prev_space = true
+            }
+            continue
+        }
+        if std.text.is_ascii_alnum(b) || b >= 128 {
+            alnum_count += 1
+            cur_word_len += 1
+            if compact_alnum.len() < 80 { compact_alnum.push_byte(b) }
+        }
+        if spaced.len() < 80 {
+            spaced.push_byte(b)
+            prev_space = false
+        }
+    }
+    if cur_word_len > max_word_len { max_word_len = cur_word_len }
+    if alnum_count < 2 { return .None }
+    // When operators split every token into 1-char fragments (`A&B|C!{D}...`),
+    // SOSL rejects 1-char terms with MALFORMED_SEARCH; join the alphanumeric core (`>= 2` chars).
+    if max_word_len < 2 {
+        let joined_opt: Option<str> = try compact_alnum.to_str()
+        let .Some(jraw) = joined_opt else { return .None }
+        let joined = jraw.trim().clone()
+        if joined.len() >= 2 { return .Some(joined) }
+        return .None
+    }
+    let spaced_opt: Option<str> = try spaced.to_str()
+    let .Some(sraw) = spaced_opt else { return .None }
+    let raw_spaced = sraw.trim().clone()
+    let kept = Vec.new<str>()
+    for tok in raw_spaced.split(" ") {
+        if tok.len() >= 2 { kept.push(tok.clone()) }
+    }
+    if kept.is_empty() {
+        let joined_opt: Option<str> = try compact_alnum.to_str()
+        let .Some(jraw) = joined_opt else { return .None }
+        let joined = jraw.trim().clone()
+        return if joined.len() >= 2 { .Some(joined) } else { .None }
+    }
+    .Some(std.text.join(kept, " "))
+}
+
+pub fn infer_search_scope(raw: str) -> str {
+    if raw.contains("@") && raw.contains(".") { return "EMAIL" }
+    let digits = 0u64
+    let letters = 0u64
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if std.text.is_ascii_digit(b) { digits += 1 }
+        if std.text.is_ascii_alpha(b) { letters += 1 }
+    }
+    if digits >= 7 && letters == 0 { return "PHONE" }
+    "NAME"
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ParameterizedSearchRequest {
+    q: str,
+    r#in: str,
+    sobjects: Vec<SearchObjectSpec>,
+    overall_limit: u64 = 40,
+}
+
+pub fn parameterized_search(raw_query: str, specs: [SearchObjectSpec]) -> (sfdc_core.Response, Vec<(str, std.json.Value)>)
+    needs { sfdc_core.Transport }
+{
+    let .Some(clean_q) = sanitize_sosl_query(raw_query) else {
+        return (rest_invalid("E_SEARCH_TOO_SHORT"), [])
+    }
+    if specs.is_empty() {
+        return (rest_invalid("INVALID_FIND_OBJECTS"), [])
+    }
+    for spec in specs {
+        if !rest_name(spec.name) || spec.fields.is_empty() {
+            return (rest_invalid("INVALID_FIND_OBJECTS"), [])
+        }
+    }
+    let req_body = std.json.encode(ParameterizedSearchRequest {
+        q: clean_q,
+        r#in: infer_search_scope(raw_query),
+        sobjects: specs.to_vec(),
+    })
+    let rep = rest_send(.{ method: .Post, path: "parameterizedSearch", body: req_body })
+    if rep.exit != 0 { return (rep, []) }
+    let .Ok(root) = try std.json.Value.parse(rep.body) else {
+        return (sfdc_core.Response { status: rep.status, exit: 7, code: "E_RESPONSE" }, [])
+    }
+    let .Some(sr_val) = root.get_view("searchRecords") else {
+        return (sfdc_core.Response { status: rep.status, exit: 7, code: "E_RESPONSE" }, [])
+    }
+    let .List { items } = sr_val else {
+        return (sfdc_core.Response { status: rep.status, exit: 7, code: "E_RESPONSE" }, [])
+    }
+    let out = Vec.new<(str, std.json.Value)>()
+    for i in 0..items.len() {
+        let rec = items.get(i)
+        let sobj = if rec.get_view("attributes") is .Some(attr) {
+            if attr.get_view("type") is .Some(tv) {
+                if tv is .Str(ts) { ts.clone() } else { "" }
+            } else { "" }
+        } else { "" }
+        if !rest_name(sobj) { continue }
+        out.push((sobj, rec.clone()))
+    }
+    (rep, out)
+}
+
+pub fn escape_soql_like(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        if out.len() >= 64 { break }
+        let b = raw.byte(i)
+        if b < 32 { continue }
+        if b == '\'' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '%' || b == '_' {
+            // Strip SQL LIKE wildcards from untrusted user search input so `%` cannot match whole tables.
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (out.to_str() ?? "").trim().clone()
+}
+
+pub fn score_candidate_name(query: str, candidate_name: str) -> i64 {
+    if candidate_name.is_empty() { return 0 }
+    let q_low = std.text.ascii_lower_str(query.trim())
+    let c_low = std.text.ascii_lower_str(candidate_name.trim())
+    if q_low == c_low { return 1000 }
+    let m = fuzzy.Matcher.new(.Smart)
+    let fz = m.score_only(query.trim(), candidate_name.trim()) ?? 0i64
+    let bonus = if c_low.starts_with(q_low) {
+        250i64
+    } else if c_low.contains(q_low) {
+        150i64
+    } else {
+        0i64
+    }
+    fz + bonus
+}
