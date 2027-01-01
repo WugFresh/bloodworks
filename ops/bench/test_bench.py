@@ -2,14 +2,32 @@
 
 import http.client
 import json
+from pathlib import Path
 import subprocess
 import shutil
 
 import pytest
 
+import adapter
 from fixtures import BASE, ROWS, SIGNALS, SOQL, describe, log_template, serve, tokens
 from run import ARMS, MIX, summarize
 from workloads import EXPECTED, answer, setup
+
+
+def test_disposable_adapter_only_changes_temporary_copy(tmp_path, monkeypatch):
+    transport = Path("pkg/sfdc_core/src/transport.blood")
+    original = Path(adapter.__file__).resolve().parents[2] / transport
+    before = original.read_bytes()
+    calls = []
+    monkeypatch.setattr(subprocess, "run", lambda args, **kwargs: calls.append(kwargs["cwd"]))
+    adapter.build(tmp_path, 54321)
+    assert calls == [tmp_path / "build"]
+    changed = (calls[0] / transport).read_text()
+    assert changed.count("http://127.0.0.1:54321/services/") == 3
+    assert "${session.instance_url}/" not in changed and "${claims.aud}/" not in changed
+    assert original.read_bytes() == before
+    assert "allow_private_ips: true" in (calls[0] / "apps/bsf/src/main.blood").read_text()
+    assert "allow_private_ips: true" not in (original.parents[3] / "apps/bsf/src/main.blood").read_text()
 
 
 def test_fixture_sizes_and_log_budget():

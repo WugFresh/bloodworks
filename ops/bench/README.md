@@ -42,9 +42,10 @@ native code still needs independent security review.
   with `POSIX_FADV_DONTNEED` and refuses nonzero `mincore` residency before
   each run. No global cache flush. JS files and shared libraries stay warm.
 - `run.py` builds a **disposable** thin-LTO client from the current sources.
-  The release rejects loopback origins. `adapter.py` substitutes literal
-  loopback URLs only at final URL construction in a temporary copy; no release
-  bypass, environment switch or source-tree edit. The synthetic Salesforce
+  The release rejects loopback origins. In a temporary copy, `adapter.py`
+  pins final URLs to the numeric fixture address and configures the same
+  HTTP reactor to accept private HTTP. There is no release bypass,
+  environment switch or source-tree edit. The synthetic Salesforce
   hostname is an identity/cache key and CLI project metadata only. The
   official CLI gets its own temporary home, synthetic opaque target and
   `SF_ORG_INSTANCE_URL` set to the fixture. `loopback.cjs` guards Node TCP
