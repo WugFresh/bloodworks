@@ -1,6 +1,5 @@
 """Exercise the installed executable, not a test-only bypass of the firewall."""
 
-import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -12,8 +11,8 @@ import sys
 import pytest
 
 from bsf_fixture import LOG, ORG, ORIGIN, RECORD
+from bsf_process import BSF, invoke
 
-BSF = Path(os.environ.get("BSF_BIN", "./bsf")).resolve()
 LENS = """schema_version = 1
 [context]
 domain_notes = "Example project"
@@ -42,18 +41,6 @@ def host(tmp_path):
         XDG_CACHE_HOME=str(tmp_path / "cache"), BSF_TRANSPORT="curl", BSF_TARGET_ORG="dev",
         BSF_ACCESS_TOKEN_FILE=str(tmp_path / "session"), BSF_INSTANCE_URL=ORIGIN,
     )
-
-
-def invoke(host, *args, stdin="", status=0):
-    cwd, env = host
-    run = subprocess.run([BSF, *args], cwd=cwd, env=env, input=stdin, text=True,
-                         capture_output=True, timeout=45)
-    assert "synthetic-" not in run.stdout + run.stderr
-    assert not run.stderr and run.returncode == status, (args, run.returncode, run.stdout, run.stderr)
-    assert len(run.stdout.splitlines()) == 1 or "--json" in args
-    obj = json.loads(run.stdout)
-    assert obj["ok"] == (status == 0) and obj["v"] == "bsf/1"
-    return obj
 
 
 def mcp(host, calls):
@@ -246,45 +233,15 @@ def test_concurrent_refresh_and_cold_schema(host):
     del env["BSF_ACCESS_TOKEN_FILE"]
     env.update(BSF_SESSION_CACHE="keyring", XDG_RUNTIME_DIR=str(root / "runtime"),
                XDG_DATA_HOME=str(root / "data"), XDG_CONFIG_HOME=str(root / "config"),
-               PYTHONPATH=os.getenv("PYTHONPATH", ""))
+               BSF_BIN=str(BSF))
     (root / "runtime").mkdir(mode=0o700)
-    # Use an isolated Secret Service and HOME, never the user's desktop bus.
-    subprocess.run(["dbus-run-session", "--", sys.executable, str(Path(__file__).resolve()), str(BSF)],
+    # HOME hides user-site packages on CI. Enforce a stdlib-only probe everywhere.
+    probe = Path(__file__).resolve().with_name("bsf_process.py")
+    subprocess.run(["dbus-run-session", "--", sys.executable, "-S", str(probe)],
                    cwd=root, env=env, timeout=120, check=True)
     assert not (root / ".sf").exists() and not (root / ".sfdx").exists()
-    with sqlite3.connect(root / "cache/bloodforce/cache.db") as db:
+    cache = root / "cache/bloodforce/cache.db"
+    with sqlite3.connect(f"{cache.as_uri()}?mode=ro", uri=True) as db:
+        assert db.execute("pragma journal_mode").fetchone() == ("wal",)
         assert db.execute("pragma integrity_check").fetchone() == ("ok",)
         assert db.execute("select count(*) from schema_v1").fetchone() == (1,)
-
-
-if __name__ == "__main__":
-    BSF = Path(sys.argv[1])
-    home = Path.cwd()
-    local = (home, os.environ.copy())
-    subprocess.run(["gnome-keyring-daemon", "--unlock", "--components=secrets"],
-                   input=b"temporary", check=True, stdout=subprocess.DEVNULL)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
-        futures = [pool.submit(invoke, local, "schema", "fields", "Account") for _ in range(32)]
-        results = [f.result() for f in futures]
-        assert all(result == results[0] for result in results)
-        assert (home / "requests").read_text().splitlines().count("sf") == 1
-        # All initial sessions now receive 401. Exactly one process may
-        # refresh, even if others have already read the rejected generation.
-        local[1]["FIXTURE"] = "renew"
-        futures = [pool.submit(invoke, local, "ctx") for _ in range(32)]
-        assert all(f.result()["org"]["id"] == ORG for f in futures)
-        del local[1]["FIXTURE"]
-    events = (home / "requests").read_text().splitlines()
-    assert "expired" in events and events.count("sf") == 2
-    subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-out", "key.pem"],
-                   stderr=subprocess.DEVNULL, check=True)
-    subprocess.run(["openssl", "pkcs8", "-topk8", "-nocrypt", "-in", "key.pem",
-                    "-outform", "DER", "-out", "key.der"], check=True)
-    login = ["org", "login", "jwt", "--username", "demo@example.test", "--client-id", "example",
-             "--instance-url", "https://test.salesforce.com", "--alias", "jwt", "--jwt-key-file", "key.der"]
-    (home / "key.der").chmod(0o644)
-    assert invoke(local, *login, status=3)["error"]["code"] == "E_JWT_KEY"
-    (home / "key.der").chmod(0o600)
-    invoke(local, *login)
-    invoke(local, "ctx", "--target-org", "jwt")
-    assert (home / "requests").read_text().splitlines().count("sf") == 2
