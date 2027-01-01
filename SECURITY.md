@@ -44,5 +44,8 @@ before execution. `sf` handoffs are never executed by Bloodforce and are
 outside its firewall. Rollback cannot undo external effects. Reconcile
 ambiguous sends with the org rather than retrying them automatically.
 
-Report suspected security defects privately to the maintainers. Include a
-synthetic reproducer, platform and version; omit credentials and org data.
+## Private vulnerability reporting
+
+[Report a vulnerability privately](https://github.com/WugFresh/bloodworks/security/advisories/new)
+through GitHub. Never use public issues for suspected security defects.
+Include a synthetic reproducer, platform and version; omit credentials and org data.

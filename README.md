@@ -1,7 +1,13 @@
-# Wug Fresh native tools
+# bloodworks
 
-Independent executables built with [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30).
-Each app ships its own binary, without a Node runtime or plugin loader.
+Independent native developer tools by Wug Fresh, built with
+[Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30).
+The first is **Bloodforce (`bsf`)** for Salesforce. Each app ships its own
+binary, without a Node runtime or plugin loader.
+
+[Releases](https://github.com/WugFresh/bloodworks/releases) ·
+[Issues](https://github.com/WugFresh/bloodworks/issues) ·
+[Report a security issue privately](SECURITY.md)
 
 ## Bloodforce (`bsf`)
 
@@ -155,6 +161,11 @@ MCP cannot set a target, config or token source. Code paths are project-relative
 The text result is the CLI's compact envelope; `isError` indicates failure.
 
 ## Build
+
+```sh
+git clone https://github.com/WugFresh/bloodworks.git
+cd bloodworks
+```
 
 Linux x64/arm64: install Python 3, curl, Git, Clang and LLD (18+ recommended,
 Clang 18+ required on arm64). On macOS 15+ Apple Silicon use Xcode Command

@@ -1,5 +1,5 @@
 {
-  "name": "Native suite · Blood 0.0.30",
+  "name": "bloodworks · Blood 0.0.30",
   "baseInstall": "sudo apt-get update && sudo apt-get install -y ca-certificates curl git python3 clang-18 lld-18",
   "install": "bin=$(ops/toolchain/install-blood.sh) && sudo ln -sfn \"$bin/blood\" /usr/local/bin/blood && blood --version && blood pkg fetch"
 }
