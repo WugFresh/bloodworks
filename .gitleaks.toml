@@ -1,0 +1,29 @@
+title = "Blood suite secret scanning"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "salesforce-session-id"
+description = "Salesforce session ID or OAuth access token"
+regex = '''\b00D[a-zA-Z0-9]{12,15}![a-zA-Z0-9._~+/=-]{16,}'''
+
+[[rules]]
+id = "salesforce-oauth-refresh"
+description = "Salesforce or labeled OAuth refresh token"
+regex = '''(?i)(?:\b5Aep[a-z0-9._~+/!=-]{24,}|\brefresh[_-]?token["']?\s*[:=]\s*["']?[a-z0-9._~+/!=-]{16,})'''
+
+[[rules]]
+id = "salesforce-sfdx-auth-url"
+description = "SFDX auth URL with embedded credentials"
+regex = '''(?i)force://[^\s"'<>@]+@[a-z0-9.-]+'''
+
+[[rules]]
+id = "salesforce-connected-app-secret"
+description = "Connected app consumer or OAuth client secret"
+regex = '''(?i)\b(?:consumer|client|connected[_-]?app)[_-]?secret["']?\s*[:=]\s*["']?[a-z0-9._~+/!=-]{12,}'''
+
+[[rules]]
+id = "pem-private-key-header"
+description = "Private key (including truncated PEM files)"
+regex = '''-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----'''

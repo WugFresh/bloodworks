@@ -1,0 +1,18 @@
+{
+  "apps": [
+    {
+      "name": "bsf",
+      "version": "0.1.0",
+      "package_dir": "apps/bsf",
+      "entrypoint": "apps/bsf/src/main.blood",
+      "description": "Bloodforce (bsf) - Native agent-first CLI for Salesforce orgs",
+      "targets": [
+        "windows-x64",
+        "linux-x64",
+        "linux-x64-baseline",
+        "linux-arm64",
+        "macos-arm64"
+      ]
+    }
+  ]
+}

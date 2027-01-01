@@ -1,0 +1,108 @@
+"""Validate release inputs before turning them into matrix jobs or tags."""
+
+import json
+import re
+from pathlib import Path
+
+from . import REPO_ROOT, blood_text
+from .test_architecture_boundaries import dependency_graph
+
+RUNNERS = {
+    "windows-x64": "windows-2025",
+    "linux-x64": "ubuntu-24.04",
+    "linux-x64-baseline": "ubuntu-24.04",
+    "linux-arm64": "ubuntu-24.04",
+    "macos-arm64": "macos-15",
+}
+
+
+def check_license(root: Path) -> None:
+    for name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):
+        path = root / name
+        assert path.is_file() and path.stat().st_size, f"Missing or empty {name}"
+    license_text = " ".join((root / "LICENSE").read_text(encoding="utf-8").split())
+    assert "Apache License Version 2.0, January 2004" in license_text
+    assert "END OF TERMS AND CONDITIONS" in license_text
+    notice = " ".join((root / "NOTICE").read_text(encoding="utf-8").lower().split())
+    assert "salesforce" in notice and "trademark" in notice, "Missing trademark notice"
+    assert re.search(r"\b(?:not|no|non[- ])\b.{0,60}affiliat", notice), (
+        "NOTICE must disclaim Salesforce affiliation"
+    )
+
+
+def registry(root: Path) -> dict:
+    entries = json.loads((root / "ops/release/apps.json").read_text(encoding="utf-8"))[
+        "apps"
+    ]
+    apps = {entry["name"]: entry for entry in entries}
+    assert len(apps) == len(entries) and apps, "Empty or duplicate app registration"
+    folders = {d.name for d in (root / "apps").iterdir() if d.is_dir()}
+    assert apps.keys() == folders, f"App registry mismatch: {apps.keys() ^ folders}"
+    for name, entry in apps.items():
+        assert re.fullmatch(r"[a-z][a-z0-9_]*", name), f"Invalid app name: {name}"
+        version = entry["version"]
+        assert re.fullmatch(r"(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}", version, re.ASCII)
+        folder = root / "apps" / name
+        assert (folder / "VERSION").read_text(encoding="utf-8").strip() == version, (
+            f"{name}: VERSION disagrees with registry"
+        )
+        manifest = blood_text(folder / "package.blood", manifest=True)
+        assert re.search(rf'\bversion\s*:\s*"{re.escape(version)}"', manifest), (
+            f"{name}: package.blood version disagrees with registry"
+        )
+        assert re.search(rf'\bentry\s*:\s*"{name}\.main"', manifest), (
+            f"Missing {name}.main"
+        )
+        assert entry["package_dir"] == f"apps/{name}"
+        assert entry["entrypoint"] in {
+            f"apps/{name}/main.blood",
+            f"apps/{name}/src/main.blood",
+        }
+        assert (root / entry["entrypoint"]).is_file(), f"{name}: missing entrypoint"
+        assert entry["description"].strip()
+        targets = entry["targets"]
+        assert (
+            targets
+            and len(set(targets)) == len(targets)
+            and set(targets) <= RUNNERS.keys()
+        )
+    return apps
+
+
+def release_plan(root: Path, requested: str, changed: list[str]) -> list[dict]:
+    """A shared package rebuilds only its transitive consumers."""
+    apps = registry(root)
+    graph = dependency_graph(root)
+    if requested:
+        if requested not in apps:
+            raise ValueError("Unknown app")
+        selected = {requested}
+    else:
+        selected = set()
+        for path in changed:
+            if path.startswith(("apps/", "pkg/")):
+                selected.add(path.split("/")[1])
+            elif path.startswith(
+                ("ops/release/", "ops/toolchain/", ".github/workflows/")
+            ) or path in {
+                "workspace.blood",
+                "package.lock",
+                "LICENSE",
+                "NOTICE",
+                "THIRD_PARTY_NOTICES.md",
+            }:
+                selected.update(apps)
+        while (
+            added := {name for name, deps in graph.items() if deps & selected}
+            - selected
+        ):
+            selected.update(added)
+    return [entry for name, entry in apps.items() if name in selected]
+
+
+def test_apps_registry():
+    registry(REPO_ROOT)
+
+
+def test_apache_license_and_notice():
+    check_license(REPO_ROOT)

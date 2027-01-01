@@ -1,0 +1,236 @@
+name: Build & Release Native EXEs
+
+# Main continuously builds affected apps. Publishing is an explicit dispatch
+# from main, so merging a shared package cannot accidentally release every CLI.
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/**
+      - pkg/**
+      - ops/release/**
+      - ops/toolchain/**
+      - .github/workflows/**
+      - workspace.blood
+      - package.lock
+      - LICENSE
+      - NOTICE
+      - THIRD_PARTY_NOTICES.md
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Registered app to release
+        required: true
+        default: bsf
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    uses: ./.github/workflows/tests.yml
+
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      builds: ${{ steps.plan.outputs.builds }}
+      apps: ${{ steps.plan.outputs.apps }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: |
+          python -m pip install pytest==9.2.0
+          python -m pytest tests/invariants
+      - id: plan
+        name: Resolve dispatch or transitive consumers from apps.json
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tests
+          APP: ${{ inputs.app }}
+          BEFORE: ${{ github.event.before }}
+        shell: python
+        run: |
+          import json, os, subprocess
+          from pathlib import Path
+          from invariants.test_apps_registry import RUNNERS, release_plan
+
+          before = os.environ["BEFORE"]
+          if os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch" and not os.environ["APP"]:
+              raise SystemExit("Dispatch requires a registered app")
+          changed = ["workspace.blood"]  # New branch: build every app.
+          if before and before != "0" * 40:
+              diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", before, "HEAD"])
+              changed = os.fsdecode(diff).split("\0")
+          apps = release_plan(Path.cwd(), os.environ["APP"], changed)
+          builds = []
+          for app in apps:
+              for target in app["targets"]:
+                  runner = RUNNERS[target]
+                  native = "ubuntu-24.04-arm" if target == "linux-arm64" else runner
+                  builds.append(dict(app=app["name"], version=app["version"], target=target,
+                                     runner=runner, native=native))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("builds=" + json.dumps(builds), file=output)
+              print("apps=" + json.dumps(apps), file=output)
+
+  build:
+    needs: [tests, plan]
+    if: needs.plan.outputs.builds != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      APP: ${{ matrix.app }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Linux linker and ARM64 cross toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y clang lld
+          if [[ $TARGET == linux-arm64 ]]; then
+            sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          fi
+      - if: runner.os != 'Windows'
+        run: bash ops/toolchain/install-blood.sh
+      - if: runner.os != 'Windows'
+        run: bash ops/release/build-unix.sh "$APP" "$TARGET"
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./ops/toolchain/install-blood.ps1
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+      - name: Build, verify PE32+ x64 and enforce Zero-MinGW-DLL gate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./ops/release/build-windows.ps1 -App $env:APP
+      - name: Verify packaged notices against this checkout
+        shell: python
+        run: |
+          import tarfile, zipfile
+          from pathlib import Path
+
+          archive, = Path("dist").iterdir()
+          notices = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"]
+          if archive.suffix == ".zip":
+              with zipfile.ZipFile(archive) as package:
+                  for name in notices:
+                      assert package.read(name) == Path(name).read_bytes(), name
+          else:
+              with tarfile.open(archive, "r:gz") as package:
+                  for name in notices:
+                      assert package.extractfile(name).read() == Path(name).read_bytes(), name
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.app }}-${{ matrix.target }}-binary
+          path: dist/*
+          if-no-files-found: error
+
+  latency:
+    needs: [plan, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
+    # QEMU verifies functionality only. Measure the exact archive on native CPU.
+    runs-on: ${{ matrix.native }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.app }}-${{ matrix.target }}-binary
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Gate fresh-process median under 5 ms per command
+        shell: python
+        env:
+          APP: ${{ matrix.app }}
+          VERSION: ${{ matrix.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          import json, os, platform, statistics, subprocess, tarfile, tempfile, time, zipfile
+          from pathlib import Path
+
+          app = os.environ["APP"]
+          target = os.environ["TARGET"]
+          stem = f"{app}-{os.environ['VERSION']}-{target}"
+          exe = Path.cwd() / (app + ".exe" if os.name == "nt" else app)
+          if os.name == "nt":
+              with zipfile.ZipFile(stem + ".zip") as archive:
+                  exe.write_bytes(archive.read(exe.name))
+          else:
+              with tarfile.open(stem + ".tar.gz") as archive:
+                  exe.write_bytes(archive.extractfile(exe.name).read())
+              exe.chmod(0o755)
+          commands = [["--version"], ["--help"]]
+          if app == "bsf":
+              commands.append(["doctor", "--json"])
+          receipt = dict(target=target, cpu=platform.machine(), bytes=exe.stat().st_size,
+                         commit=os.environ["GITHUB_SHA"], samples=21, commands={})
+          os.environ["BSF_HOME"] = tempfile.mkdtemp()
+          for args in commands:
+              samples = []
+              for _ in range(receipt["samples"]):
+                  start = time.perf_counter_ns()
+                  subprocess.run([exe, *args], stdout=subprocess.DEVNULL, check=True)
+                  samples.append((time.perf_counter_ns() - start) / 1_000_000)
+              receipt["commands"][" ".join(args)] = dict(first_ms=samples[0],
+                  median_ms=statistics.median(samples), p95_ms=sorted(samples)[-2])
+          report = json.dumps(receipt, indent=2)
+          print(report)
+          Path(stem + ".latency.json").write_text(report + "\n")
+          if any(r["median_ms"] >= 5 for r in receipt["commands"].values()):
+              raise SystemExit("Fresh-process median must be <5 ms")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: ${{ matrix.app }}-${{ matrix.target }}-receipt
+          path: "*.latency.json"
+          if-no-files-found: error
+
+  publish:
+    needs: [tests, plan, build, latency]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: release-${{ inputs.app }}
+    steps:
+      # Only this job has write authority. No checkout or execution of artifacts.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ inputs.app }}-*
+          merge-multiple: true
+          path: dist
+      - name: Publish checksums, latency receipts and native archives
+        working-directory: dist
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          APP: ${{ inputs.app }}
+          VERSION: ${{ fromJSON(needs.plan.outputs.apps)[0].version }}
+          TARGETS: ${{ toJSON(fromJSON(needs.plan.outputs.apps)[0].targets) }}
+        run: |
+          assets=()
+          for target in $(jq -r '.[]' <<< "$TARGETS"); do
+            extension=tar.gz
+            if [[ $target == windows-x64 ]]; then extension=zip; fi
+            stem="$APP-$VERSION-$target"
+            assets+=("$stem.$extension" "$stem.latency.json")
+          done
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          tag="$APP-v$VERSION"
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$tag")
+          if jq -e --arg ref "refs/tags/$tag" 'any(.[]; .ref == $ref)' <<< "$refs"; then
+            echo "::error::Tag $tag already exists; bump the app version"
+            exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" \
+            --generate-notes SHA256SUMS.txt "${assets[@]}"
