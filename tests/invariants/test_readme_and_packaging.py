@@ -37,7 +37,7 @@ def test_brand_svg_assets_self_contained_and_compact():
         path = REPO_ROOT / rel
         assert path.is_file(), f"Missing SVG asset: {rel}"
         raw = path.read_bytes()
-        assert 0 < len(raw) < 8192, f"{rel}: {len(raw)} bytes exceeds 8 KB budget"
+        assert 0 < len(raw) < 7000, f"{rel}: {len(raw)} bytes exceeds 7 KB budget"
         text = raw.decode("utf-8")
         root = ET.fromstring(text)
         assert root.tag == "{http://www.w3.org/2000/svg}svg", rel
@@ -51,6 +51,8 @@ def test_brand_svg_assets_self_contained_and_compact():
             assert local not in {"script", "foreignObject", "image"}, (
                 f"{rel}: forbidden SVG element <{local}>"
             )
+        if "hero" in rel:
+            assert "by WugFresh" in text and "a bloodworks initiative" in text, rel
         if rel.endswith("mark.svg"):
             assert "salesforce" not in lower, f"{rel}: mark must be pure own-brand"
 
@@ -101,6 +103,7 @@ def test_readme_and_security_posture_and_benchmarks():
         "--target-org` / `-o` (CLI) > `BSF_TARGET_ORG` > `SF_TARGET_ORG` > project `.sf/config.json`",
         "ops/build.sh",
         r".\ops\build.ps1",
+        "by WugFresh · a `bloodworks` initiative",
         "not affiliated with, endorsed by, or sponsored by Salesforce",
     ):
         assert required in readme, f"README.md missing required content: {required}"
