@@ -1,0 +1,414 @@
+namespace wug_vault
+
+priv const DPAPI_MAGIC: str = "BSF1"
+priv const DPAPI_FILE_CAP: u64 = 32_768
+
+priv const PS_ACL_SCRIPT: str = r#"$ErrorActionPreference='Stop';$p=[Console]::In.ReadLine();$me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value;$acl=Get-Acl -LiteralPath $p;Write-Output ('ME='+$me);foreach($a in $acl.Access){$s=try{$a.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value}catch{$a.IdentityReference.Value};Write-Output ('ACE='+$a.AccessControlType+'|'+$s)}"#
+
+priv const PS_PROTECT_SCRIPT: str = r#"$ErrorActionPreference='Stop';Add-Type -AssemblyName System.Security;$k=[Console]::In.ReadLine();$b=[Console]::In.ReadLine();$plain=[Convert]::FromBase64String($b);try{$ent=[Text.Encoding]::UTF8.GetBytes('bsf/1 session:'+$k);$enc=[Security.Cryptography.ProtectedData]::Protect($plain,$ent,[Security.Cryptography.DataProtectionScope]::CurrentUser);[Console]::Out.Write([Convert]::ToBase64String($enc))}finally{[Array]::Clear($plain,0,$plain.Length)}"#
+
+priv const PS_UNPROTECT_SCRIPT: str = r#"$ErrorActionPreference='Stop';Add-Type -AssemblyName System.Security;$k=[Console]::In.ReadLine();$b=[Console]::In.ReadLine();$enc=[Convert]::FromBase64String($b);$ent=[Text.Encoding]::UTF8.GetBytes('bsf/1 session:'+$k);$plain=[Security.Cryptography.ProtectedData]::Unprotect($enc,$ent,[Security.Cryptography.DataProtectionScope]::CurrentUser);try{[Console]::Out.Write([Convert]::ToBase64String($plain))}finally{[Array]::Clear($plain,0,$plain.Length)}"#
+
+priv struct WinIdentity {
+    name: str,
+    sid: str
+}
+
+priv fn win_clean_qualified(path: str) -> bool {
+    if path.is_empty() || path.contains("\0") || !std.path.is_fully_qualified_win(path) { return false }
+    let bytes = std.bytes.of_str(path)
+    let prefix = std.path.parse_win_prefix(bytes)
+    if std.path.win_has_parent_segment(bytes, prefix) { return false }
+    let tail = path[prefix.root_end..path.len()].clone()
+    for part in tail.split_views("\\") {
+        let piece = part.to_owned()
+        for seg in piece.split_views("/") {
+            if seg == "." || seg == ".." { return false }
+        }
+    }
+    true
+}
+
+priv fn win_system_root() -> Option<str> needs { std.sys.Env } {
+    let raw = std.sys.Env.var_non_empty("SystemRoot")
+        ?? (std.sys.Env.var_non_empty("WINDIR") ?? "C:\\Windows")
+    if !win_clean_qualified(raw) { return .None }
+    .Some(raw)
+}
+
+priv fn win_system32_exe(leaf: str) -> Option<str> needs { std.sys.Env } {
+    let root = win_system_root()?
+    let sys32 = std.path.join_in(.Windows, root, "System32")
+    .Some(std.path.join_in(.Windows, sys32, leaf))
+}
+
+priv fn win_powershell_exe() -> Option<str> needs { std.sys.Env } {
+    let root = win_system_root()?
+    let sub = std.path.join_in(.Windows, root, "System32\\WindowsPowerShell\\v1.0")
+    .Some(std.path.join_in(.Windows, sub, "powershell.exe"))
+}
+
+priv fn valid_win_sid(sid: str) -> bool {
+    if !sid.starts_with("S-1-") || sid.len() < 6 || sid.len() > 128 { return false }
+    for i in 4..sid.len() {
+        let b = sid.byte(i)
+        if !std.text.is_ascii_digit(b) && b != 45 { return false }
+    }
+    true
+}
+
+/// Parse `"DOMAIN\\user","S-1-5-21-..."` from `whoami.exe /user /fo csv /nh`.
+priv fn win_parse_whoami_csv(csv: str) -> Option<WinIdentity> {
+    for raw_line in csv.split_views("\n") {
+        let line = std.text.trim(raw_line)
+        if line.is_empty() { continue }
+        if !line.starts_with("\"") || !line.ends_with("\"") { return .None }
+        let sep = line.find("\",\"") ?? return .None
+        if sep <= 1 || sep + 3 >= line.len() - 1 { return .None }
+        let name = line[1..sep].clone()
+        let sid = line[sep + 3 .. line.len() - 1].clone()
+        if name.is_empty() || !valid_win_sid(sid) { return .None }
+        return .Some(WinIdentity { name, sid })
+    }
+    .None
+}
+
+priv fn win_allowed_sid(sid: str, user_sid: str) -> bool {
+    let clean = if sid.starts_with("*") { sid[1..sid.len()].clone() } else { sid.clone() }
+    clean.eq_ignore_ascii_case(user_sid)
+        || clean == "S-1-5-18"
+        || clean == "S-1-5-32-544"
+        || clean == "S-1-3-4"
+}
+
+priv fn win_forbidden_principal(principal: str) -> bool {
+    let clean = if principal.starts_with("*") { principal[1..principal.len()].clone() } else { principal.clone() }
+    for world in [
+        "everyone", "s-1-1-0",
+        "builtin\\users", "users", "s-1-5-32-545",
+        "nt authority\\authenticated users", "authenticated users", "s-1-5-11",
+        "builtin\\guests", "guests", "s-1-5-32-546",
+        "nt authority\\interactive", "interactive", "s-1-5-4",
+        "nt authority\\anonymous logon", "anonymous logon", "s-1-5-7",
+        "world"
+    ] {
+        if clean.eq_ignore_ascii_case(world) { return true }
+    }
+    false
+}
+
+/// Classify `icacls.exe <path>` output:
+/// - `.Some(true)`: every ACE belongs exclusively to `{user, SYSTEM, Administrators, OWNER RIGHTS}`
+/// - `.Some(false)`: empty/malformed ACL, or non-owner principal (`Everyone`, `Users`, etc.)
+/// - `.None`: unrecognized non-SID principal string (e.g. localized Windows group name) needing SID lookup
+priv fn win_dacl_allows_only_owner(path: str, icacls_out: str, owner: WinIdentity) -> Option<bool> {
+    if path.is_empty() || owner.sid.is_empty() || !valid_win_sid(owner.sid) { return .Some(false) }
+    let allow_count: u64 = 0
+    let first = true
+    for raw_line in icacls_out.split_views("\n") {
+        let trimmed_end = std.text.trim_end(raw_line)
+        if trimmed_end.is_empty() { break }
+        let entry = ""
+        if first {
+            first = false
+            if trimmed_end.len() <= path.len() { return .Some(false) }
+            if !trimmed_end[0..path.len()].eq_ignore_ascii_case(path) { return .Some(false) }
+            entry = std.text.trim(trimmed_end[path.len()..trimmed_end.len()])
+        } else {
+            if !trimmed_end.starts_with(" ") && !trimmed_end.starts_with("\t") { break }
+            entry = std.text.trim(trimmed_end)
+        }
+        if entry.is_empty() { continue }
+        let colon = entry.find(":(") ?? (entry.find(":") ?? return .Some(false))
+        if colon == 0 { return .Some(false) }
+        let principal = std.text.trim(entry[0..colon])
+        let perms = entry[colon + 1 .. entry.len()].clone()
+        if perms.contains("(DENY)") || perms.contains("(N)") { continue }
+        if win_forbidden_principal(principal) { return .Some(false) }
+        if win_allowed_sid(principal, owner.sid) {
+            allow_count += 1
+            continue
+        }
+        if principal.starts_with("S-1-") || principal.starts_with("*S-1-") {
+            return .Some(false)
+        }
+        if (!owner.name.is_empty() && principal.eq_ignore_ascii_case(owner.name))
+            || principal.eq_ignore_ascii_case("NT AUTHORITY\\SYSTEM")
+            || principal.eq_ignore_ascii_case("BUILTIN\\Administrators")
+            || principal.eq_ignore_ascii_case("OWNER RIGHTS") {
+            allow_count += 1
+            continue
+        }
+        return .None
+    }
+    .Some(allow_count > 0)
+}
+
+/// Evaluate SID-translated `Get-Acl` output (`ME=<sid>` followed by `ACE=<type>|<sid>`).
+priv fn win_sid_acl_allows_only_owner(acl_out: str, expected_sid: str) -> bool {
+    let me = ""
+    let allow_count: u64 = 0
+    for raw_line in acl_out.split_views("\n") {
+        let line = std.text.trim(raw_line)
+        if line.is_empty() { continue }
+        if line.starts_with("ME=") {
+            me = line[3..line.len()].clone()
+            if !valid_win_sid(me) { return false }
+            if !expected_sid.is_empty() && !me.eq_ignore_ascii_case(expected_sid) { return false }
+        } else if line.starts_with("ACE=") {
+            let rest = line[4..line.len()]
+            let bar = rest.find("|") ?? return false
+            let kind = rest[0..bar]
+            let sid = rest[bar + 1 .. rest.len()].clone()
+            if kind.eq_ignore_ascii_case("Allow") {
+                if !expected_sid.is_empty() {
+                    if !win_allowed_sid(sid, expected_sid) { return false }
+                } else {
+                    if me.is_empty() || !win_allowed_sid(sid, me) { return false }
+                }
+                allow_count += 1
+            } else if !kind.eq_ignore_ascii_case("Deny") {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    !me.is_empty() && allow_count > 0
+}
+
+priv fn win_current_identity() -> Option<WinIdentity> needs { std.sys.Env, std.sys.Process } {
+    let whoami = win_system32_exe("whoami.exe")?
+    let cmd = std.sys.command(whoami)
+    for a in ["/user", "/fo", "csv", "/nh"] { std.sys.arg(mut cmd, a) }
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let out = std.sys.Process.run_status(cmd) ?? return .None
+    out.stderr.zeroize()
+    if out.timed_out || !(out.status is .Code { code: 0 }) {
+        out.stdout.zeroize()
+        return .None
+    }
+    let parsed = win_parse_whoami_csv(out.stdout)
+    out.stdout.zeroize()
+    parsed
+}
+
+priv fn win_powershell_pipe(script: str, stdin_bytes: [u8]) -> Option<str>
+    needs { std.sys.Env, std.sys.Process }
+{
+    let ps = win_powershell_exe()?
+    let cmd = std.sys.command(ps)
+    for a in ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 15_000_000_000)
+    let child = std.sys.spawn_stdin(cmd) ?? return .None
+    if (try child.write_all(stdin_bytes)).is_err() {
+        child.abort()
+        return .None
+    }
+    let out = child.close() ?? return .None
+    out.stderr.zeroize()
+    if out.timed_out || !(out.status is .Code { code: 0 }) || out.stdout.len() > DPAPI_FILE_CAP * 2 {
+        out.stdout.zeroize()
+        return .None
+    }
+    .Some(move out.stdout)
+}
+
+priv fn win_verify_dacl_path(path: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if path.is_empty() || path.contains("\0") || path.contains("\n") || path.contains("\r") {
+        return false
+    }
+    let owner = win_current_identity() ?? return false
+    if win_system32_exe("icacls.exe") is .Some(icacls) {
+        let cmd = std.sys.command(icacls)
+        std.sys.arg(mut cmd, path)
+        cmd.stderr = .Null
+        std.sys.timeout(mut cmd, 5_000_000_000)
+        if (try std.sys.Process.run_status(cmd)) is .Ok(out) {
+            out.stderr.zeroize()
+            if !out.timed_out && (out.status is .Code { code: 0 }) {
+                let verdict = win_dacl_allows_only_owner(path, out.stdout, owner)
+                out.stdout.zeroize()
+                if verdict is .Some(allowed) { return allowed }
+            } else {
+                out.stdout.zeroize()
+            }
+        }
+    }
+    let input = "$path\n"
+    let acl_out = win_powershell_pipe(PS_ACL_SCRIPT, std.bytes.of_str(input)) ?? return false
+    let ok = win_sid_acl_allows_only_owner(acl_out, owner.sid)
+    acl_out.zeroize()
+    ok
+}
+
+priv fn win_verify_open_file(path: str, st: std.sys.Stat) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    if !(st.kind is .File) { return false }
+    let resolved = std.sys.Fs.resolve(path) ?? return false
+    let before = std.sys.Fs.lstat(resolved) ?? return false
+    if !(before.kind is .File) || before.file_id() != st.file_id() { return false }
+    if !win_verify_dacl_path(resolved) { return false }
+    let after = std.sys.Fs.lstat(resolved) ?? return false
+    (after.kind is .File) && after.file_id() == st.file_id()
+}
+
+priv fn win_sessions_dir() -> Option<str> needs { std.sys.Env } {
+    let base = match std.sys.Env.var_non_empty("LOCALAPPDATA") {
+        .Some(dir) => dir,
+        .None => {
+            let home = std.sys.home_dir()?
+            std.path.join_in(.Windows, home, "AppData\\Local")
+        }
+    }
+    if !win_clean_qualified(base) { return .None }
+    .Some(std.path.join_in(.Windows, base, "Bloodforce\\sessions"))
+}
+
+priv fn win_ensure_sessions_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = win_sessions_dir()?
+    let existed = std.sys.Fs.exists(dir) ?? false
+    if !existed {
+        std.sys.Fs.make_dir_all(dir) ?? return .None
+        let owner = win_current_identity()?
+        let icacls = win_system32_exe("icacls.exe")?
+        let cmd = std.sys.command(icacls)
+        for a in [dir.clone(), "/inheritance:r", "/grant:r",
+            "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*${owner.sid}:(OI)(CI)F"] {
+            std.sys.arg(mut cmd, a)
+        }
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        std.sys.timeout(mut cmd, 5_000_000_000)
+        let out = std.sys.Process.run_status(cmd) ?? return .None
+        out.stdout.zeroize()
+        out.stderr.zeroize()
+        if out.timed_out || !(out.status is .Code { code: 0 }) { return .None }
+    }
+    let st = std.sys.Fs.lstat(dir) ?? return .None
+    if !(st.kind is .Dir) || !win_verify_dacl_path(dir) { return .None }
+    .Some(dir)
+}
+
+priv fn encode_dpapi_envelope(expires_at: i64, cipher: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(12 + cipher.len())
+    for i in 0..4 { out.push(DPAPI_MAGIC.byte(i)) }
+    let bits = expires_at.to_u64()
+    for shift in 0..8 {
+        out.push(((bits >> (shift * 8)) & 255).to_u8())
+    }
+    for b in cipher { out.push(b) }
+    out
+}
+
+priv fn decode_dpapi_header(raw: [u8]) -> Option<i64> {
+    if raw.len() <= 12 || raw.len() > DPAPI_FILE_CAP { return .None }
+    for i in 0..4 {
+        if raw[i] != DPAPI_MAGIC.byte(i) { return .None }
+    }
+    let bits: u64 = 0
+    for shift in 0..8 {
+        bits |= raw[4 + shift].to_u64() << (shift * 8)
+    }
+    let expiry = bits.to_i64()
+    if expiry <= 0 { return .None }
+    .Some(expiry)
+}
+
+priv fn win_dpapi_load(key: str) -> Option<KeyringEntry>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    if !std.sys.allows_native_spawn() { return .None }
+    let dir = win_sessions_dir()?
+    let path = std.path.join_in(.Windows, dir, "$key.dpapi")
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let dir_st = std.sys.Fs.lstat(dir) ?? return .None
+    if !(dir_st.kind is .Dir) || !win_verify_dacl_path(dir) { return .None }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return .None
+    if st.len <= 12 || st.len > DPAPI_FILE_CAP || !win_verify_open_file(path, st) { return .None }
+    let buf = std.bytes.Bytes.with_capacity(DPAPI_FILE_CAP + 1)
+    loop {
+        let rem = DPAPI_FILE_CAP + 1 - buf.len()
+        if rem == 0 { break }
+        let n = std.sys.Fs.read_some_max(fd, mut buf, rem) catch {
+            std.sys.IoError { .. } => { buf.zeroize(); return .None }
+        }
+        if n == 0 { break }
+    }
+    let raw = buf.into_vec()
+    defer raw.zeroize()
+    let header_expiry = decode_dpapi_header(raw) ?? return .None
+    let cipher_b64 = std.enc.base64_str(raw[12..raw.len()], .Standard)
+    let msg = std.bytes.Bytes.with_capacity(key.len() + cipher_b64.len() + 2)
+    msg.push_str(key)
+    msg.push_byte(10)
+    msg.push_str(cipher_b64)
+    msg.push_byte(10)
+    cipher_b64.zeroize()
+    let plain_b64_opt = win_powershell_pipe(PS_UNPROTECT_SCRIPT, msg)
+    msg.zeroize()
+    let plain_b64 = plain_b64_opt ?? return .None
+    let trimmed = std.text.trim(plain_b64)
+    plain_b64.zeroize()
+    let decoded_res = try std.enc.base64_decode_vec(std.bytes.of_str(trimmed), .Standard)
+    trimmed.zeroize()
+    let .Ok(plain_bytes) = move decoded_res else { return .None }
+    defer plain_bytes.zeroize()
+    if plain_bytes.len() > RECORD_LIMIT { return .None }
+    let text = std.bytes.to_str_ascii(plain_bytes) ?? return .None
+    defer text.zeroize()
+    let entry = decode_record(key, text) ?? return .None
+    if entry.expires_at != header_expiry {
+        wipe_header(move entry.access_token)
+        return .None
+    }
+    .Some(move entry)
+}
+
+priv fn win_dpapi_store(key: str, entry: KeyringEntry)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    if !std.sys.allows_native_spawn() { return }
+    let .Some(dir) = win_ensure_sessions_dir() else { return }
+    let payload = ring_payload(entry)
+    let plain_b64 = std.enc.base64_str(payload, .Standard)
+    payload.zeroize()
+    let msg = std.bytes.Bytes.with_capacity(key.len() + plain_b64.len() + 2)
+    msg.push_str(key)
+    msg.push_byte(10)
+    msg.push_str(plain_b64)
+    msg.push_byte(10)
+    plain_b64.zeroize()
+    let cipher_b64_opt = win_powershell_pipe(PS_PROTECT_SCRIPT, msg)
+    msg.zeroize()
+    let .Some(cipher_b64) = cipher_b64_opt else { return }
+    let trimmed = std.text.trim(cipher_b64)
+    cipher_b64.zeroize()
+    let decoded_res = try std.enc.base64_decode_vec(std.bytes.of_str(trimmed), .Standard)
+    trimmed.zeroize()
+    let .Ok(cipher_bytes) = move decoded_res else { return }
+    defer cipher_bytes.zeroize()
+    if cipher_bytes.is_empty() || cipher_bytes.len() + 12 > DPAPI_FILE_CAP { return }
+    let blob = encode_dpapi_envelope(entry.expires_at, cipher_bytes)
+    defer blob.zeroize()
+    let path = std.path.join_in(.Windows, dir, "$key.dpapi")
+    let af = std.sys.AtomicFile.create(path, 0o600) ?? return
+    if (try af.write_all(blob)).is_err() {
+        af.abort()
+        return
+    }
+    af.commit_durable(.Ordered) ?? return
+}
+
+priv fn win_dpapi_remove(key: str) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = win_sessions_dir() else { return }
+    let path = std.path.join_in(.Windows, dir, "$key.dpapi")
+    std.sys.Fs.remove(path) ?? return
+}

@@ -1,0 +1,93 @@
+namespace wug_vault
+
+priv const MAX_CONFIG_BYTES: u64 = 65_536
+
+/// Derive the OS session-cache key for a validated target org.
+/// Alias targets use the literal alias; `@` username targets use `user-<sha256_prefix(username)>`
+/// over the ASCII-lowercased username so emails never appear in keyring labels or filenames.
+pub fn session_cache_key(target: str) -> Option<str> {
+    if !valid_target(target) { return .None }
+    if !target.contains("@") { return .Some(target.clone()) }
+    let lower = target.ascii_lower_str()
+    let digest = std.crypto.sha256(std.bytes.of_str(lower))
+    .Some("user-${std.enc.hex_str(digest[0..16])}")
+}
+
+priv fn parse_target_org_json(raw: [u8]) -> Option<str> {
+    let body = std.bytes.to_str(raw) ?? return .None
+    defer body.zeroize()
+    let docs = std.json.Cursor.new(body)
+    let .Ok(opt_root) = try docs.next_doc() else { return .None }
+    let .Some(root) = opt_root else { return .None }
+    if !docs.at_end() { return .None }
+    let .Ok(unique) = try unambiguous(root, ["target-org"]) else { return .None }
+    if !unique { return .None }
+    let .Ok(opt_val) = try root.opt_str("target-org") else { return .None }
+    let .Some(value) = opt_val else { return .None }
+    if !valid_target(value) || contains_secret(value) { return .None }
+    .Some(value)
+}
+
+priv fn read_target_config_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() || path.contains("\0") { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_CONFIG_BYTES) ?? return .None
+    let result = parse_target_org_json(bytes)
+    bytes.zeroize()
+    result
+}
+
+priv fn discover_project_config_root(flavor: std.path.PathFlavor, start: str) -> str needs { std.sys.Fs } {
+    if !start.is_empty() && start != "." { return start.clone() }
+    let resolved = std.sys.Fs.resolve(".") ?? return start.clone()
+    if resolved.is_empty() { return start.clone() }
+    let current = resolved.clone()
+    loop (depth: u64 = 0) {
+        if depth >= 32 { break }
+        for marker in [".sf", "sfdx-project.json", ".sfdx", ".git"] {
+            let candidate = std.path.join_in(flavor, current, marker)
+            if (std.sys.Fs.exists(candidate) ?? false) {
+                return current
+            }
+        }
+        let parent = std.path.parent_in(flavor, current) ?? break
+        if parent.is_empty() || parent == current { break }
+        current = parent
+        continue(depth + 1)
+    }
+    resolved
+}
+
+/// Read-only lookup of the default Salesforce CLI `target-org` in precedence order:
+/// 1. `<project_dir>/.sf/config.json`
+/// 2. `~/.sf/config.json`
+/// 3. `<project_dir>/.sfdx/sfdx-config.json`
+/// Only `"target-org"` is inspected; `~/.sfdx/*.json` auth files are never read.
+pub fn resolve_default_target_org_for(flavor: std.path.PathFlavor, project_dir: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let root = discover_project_config_root(flavor, project_dir)
+    if !root.is_empty() {
+        let sf_dir = std.path.join_in(flavor, root, ".sf")
+        let sf_cfg = std.path.join_in(flavor, sf_dir, "config.json")
+        if read_target_config_file(sf_cfg) is .Some(target) { return .Some(target) }
+    }
+    if std.sys.home_dir() is .Some(home) {
+        if !home.is_empty() {
+            let global_dir = std.path.join_in(flavor, home, ".sf")
+            let global_cfg = std.path.join_in(flavor, global_dir, "config.json")
+            if read_target_config_file(global_cfg) is .Some(target) { return .Some(target) }
+        }
+    }
+    if !root.is_empty() {
+        let sfdx_dir = std.path.join_in(flavor, root, ".sfdx")
+        let sfdx_cfg = std.path.join_in(flavor, sfdx_dir, "sfdx-config.json")
+        if read_target_config_file(sfdx_cfg) is .Some(target) { return .Some(target) }
+    }
+    .None
+}
+
+pub fn resolve_default_target_org(project_dir: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    resolve_default_target_org_for(std.path.host_flavor(), project_dir)
+}

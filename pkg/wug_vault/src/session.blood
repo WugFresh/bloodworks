@@ -4,7 +4,8 @@ namespace wug_vault
 @derive(Copy, Eq, Show)
 pub enum VaultError {
     SecretInArgv, InvalidTarget, InvalidSession, InvalidInput, UnsafeFile,
-    LockUnavailable, BridgeUnavailable, Unauthorized
+    LockUnavailable, BridgeUnavailable, SfNotFound, SfAuthRequired, SfTimeout,
+    Unauthorized
 }
 
 pub fn VaultError.code(e: VaultError) -> str {
@@ -16,7 +17,26 @@ pub fn VaultError.code(e: VaultError) -> str {
         .UnsafeFile => "E_TOKEN_FILE_PERMISSIONS",
         .LockUnavailable => "E_AUTH_LOCK",
         .BridgeUnavailable => "E_SF_BRIDGE",
+        .SfNotFound => "E_SF_NOT_FOUND",
+        .SfAuthRequired => "E_SF_AUTH_REQUIRED",
+        .SfTimeout => "E_SF_TIMEOUT",
         .Unauthorized => "E_SESSION_EXPIRED"
+    }
+}
+
+pub fn VaultError.message(e: VaultError) -> str {
+    match e {
+        .SecretInArgv => "Credentials must not be passed on argv; use --token-stdin or BSF_ACCESS_TOKEN_FILE.",
+        .InvalidTarget => "Target org must be a valid alias, username, or 00D organization Id.",
+        .InvalidSession => "Salesforce session response did not match the requested target org.",
+        .InvalidInput => "Explicit session input is invalid; check BSF_INSTANCE_URL and token bytes.",
+        .UnsafeFile => "Token file must be a regular file readable only by the current user.",
+        .LockUnavailable => "Session lock directory is unavailable; check BSF_HOME or cache permissions.",
+        .BridgeUnavailable => "Failed to invoke Salesforce CLI (sf) session bridge.",
+        .SfNotFound => "Salesforce CLI (sf) was not found on trusted PATH or BSF_SF_BIN.",
+        .SfAuthRequired => "Target org is not authenticated in sf; check sf org list or authenticate the alias.",
+        .SfTimeout => "Timed out waiting for sf session bridge; check connectivity or increase BSF_SF_TIMEOUT_MS.",
+        .Unauthorized => "Session expired or requires re-authentication for the target org."
     }
 }
 
@@ -29,6 +49,7 @@ pub struct Session {
     username: str,
     alias: str = "",
     generation: i64 = -1,
+    priv jwt_only: bool = false,
     priv token: std.Redacted<str>
 }
 

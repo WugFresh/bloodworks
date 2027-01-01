@@ -1,20 +1,165 @@
 namespace wug_vault
 
-// Never invoke a shell, pass a credential, read CLI state, or inherit streams.
-priv fn display_command(target: str) -> std.sys.Command fails { VaultError } {
-    if !target.is_empty() && !valid_target(target) { fail .InvalidTarget }
-    let cmd = std.sys.command("sf")
-    std.sys.arg(mut cmd, "org")
-    std.sys.arg(mut cmd, "display")
-    if !target.is_empty() {
-        std.sys.arg(mut cmd, "--target-org")
-        std.sys.arg(mut cmd, target)
+priv fn clean_posix_abs_dir(path: str) -> bool {
+    if path.is_empty() || path.contains("\0") || !std.path.is_abs_in(.Posix, path) { return false }
+    for seg in path.split_views("/") {
+        if seg == "." || seg == ".." { return false }
     }
-    std.sys.arg(mut cmd, "--verbose")
-    std.sys.arg(mut cmd, "--json")
+    true
+}
+
+priv fn clean_trusted_dir(flavor: std.path.PathFlavor, dir: str) -> bool {
+    if dir.is_empty() || dir == "." || dir == ".." { return false }
+    match flavor {
+        .Posix => clean_posix_abs_dir(dir),
+        .Windows => win_clean_qualified(dir)
+    }
+}
+
+priv fn win_cmd_safe_path(path: str) -> bool {
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 34 || b == 37 || b == 33 || b == 38
+            || b == 124 || b == 60 || b == 62 || b == 94 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn win_has_exec_ext(path: str) -> bool {
+    let lower = path.ascii_lower_str()
+    lower.ends_with(".exe") || lower.ends_with(".com")
+        || lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+priv fn win_is_batch_script(path: str) -> bool {
+    let lower = path.ascii_lower_str()
+    lower.ends_with(".cmd") || lower.ends_with(".bat")
+}
+
+priv fn is_sf_executable(flavor: std.path.PathFlavor, candidate: str) -> bool needs { std.sys.Fs } {
+    if candidate.is_empty() || candidate.contains("\0") { return false }
+    let st = std.sys.Fs.stat(candidate) ?? return false
+    if !(st.kind is .File) { return false }
+    match flavor {
+        .Posix => st.mode == 0 || (st.mode & 0o111) != 0,
+        .Windows => win_has_exec_ext(candidate) && (!win_is_batch_script(candidate) || win_cmd_safe_path(candidate))
+    }
+}
+
+/// Resolve the Salesforce CLI executable exclusively from an explicit absolute `BSF_SF_BIN`
+/// or clean fully-qualified `PATH` directories (explicitly skipping empty, `.`, `..`, and
+/// relative/CWD entries so untrusted repo binaries/scripts in CWD are never executed).
+pub fn resolve_sf_bin_for(flavor: std.path.PathFlavor) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    if std.sys.Env.var("BSF_SF_BIN") is .Some(explicit) {
+        if !clean_trusted_dir(flavor, explicit) || !is_sf_executable(flavor, explicit) {
+            return .None
+        }
+        return .Some(explicit)
+    }
+    let path_raw = match flavor {
+        .Windows => std.sys.Env.var("PATH") ?? (std.sys.Env.var("Path") ?? ""),
+        .Posix => std.sys.Env.var("PATH") ?? ""
+    }
+    if path_raw.is_empty() { return .None }
+    for dir in std.path.split_paths_in(flavor, path_raw) {
+        if !clean_trusted_dir(flavor, dir) { continue }
+        match flavor {
+            .Posix => {
+                let candidate = std.path.join_in(.Posix, dir, "sf")
+                if is_sf_executable(.Posix, candidate) { return .Some(candidate) }
+            },
+            .Windows => {
+                for leaf in ["sf.exe", "sf.com", "sf.cmd", "sf.bat"] {
+                    let candidate = std.path.join_in(.Windows, dir, leaf)
+                    if is_sf_executable(.Windows, candidate) { return .Some(candidate) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn resolve_sf_bin() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    resolve_sf_bin_for(std.path.host_flavor())
+}
+
+priv const DEFAULT_SF_TIMEOUT_MS: u64 = 30_000
+priv const MIN_SF_TIMEOUT_MS: u64 = 1_000
+priv const MAX_SF_TIMEOUT_MS: u64 = 300_000
+
+/// Bridge timeout in nanoseconds: defaults to 30,000 ms (covering 4-5.5s Windows Node cold boot
+/// plus OAuth refresh on slow Wi-Fi) and honors `BSF_SF_TIMEOUT_MS` clamped to [1_000, 300_000] ms.
+pub fn sf_timeout_ns() -> u64 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var_non_empty("BSF_SF_TIMEOUT_MS") else {
+        return DEFAULT_SF_TIMEOUT_MS * 1_000_000
+    }
+    let ms = std.num.parse_u64(std.text.trim(raw)) ?? DEFAULT_SF_TIMEOUT_MS
+    let clamped = if ms < MIN_SF_TIMEOUT_MS {
+        MIN_SF_TIMEOUT_MS
+    } else if ms > MAX_SF_TIMEOUT_MS {
+        MAX_SF_TIMEOUT_MS
+    } else {
+        ms
+    }
+    clamped * 1_000_000
+}
+
+priv fn win_batch_command_for(comspec: str, sf_bin: str, sf_args: [str], timeout_ns: u64) -> std.sys.Command
+    fails { VaultError }
+{
+    if !win_cmd_safe_path(sf_bin) { fail .SfNotFound }
+    let line = "\"$sf_bin\""
+    for arg in sf_args {
+        if !win_cmd_safe_path(arg) || arg.contains(" ") || arg.contains("\t") { fail .InvalidTarget }
+        line.push(" ")
+        line.push(arg)
+    }
+    let cmd = std.sys.Command.win_shell(comspec, line)
     cmd.stderr = .Null
-    std.sys.timeout(mut cmd, 30_000_000_000)
+    std.sys.timeout(mut cmd, timeout_ns)
     cmd
+}
+
+priv fn build_sf_command(sf_bin: str, sf_args: [str]) -> std.sys.Command
+    needs { std.sys.Env } fails { VaultError }
+{
+    let timeout_ns = sf_timeout_ns()
+    if std.os.windows() && win_is_batch_script(sf_bin) {
+        let comspec = win_system32_exe("cmd.exe") ?? fail .BridgeUnavailable
+        return win_batch_command_for(comspec, sf_bin, sf_args, timeout_ns)?
+    }
+    let cmd = std.sys.command(sf_bin)
+    for arg in sf_args { std.sys.arg(mut cmd, arg) }
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, timeout_ns)
+    cmd
+}
+
+// Never invoke an unpinned command, pass a credential, read auth files, or inherit streams.
+priv fn display_command_with(sf_bin: str, target: str) -> std.sys.Command
+    needs { std.sys.Env } fails { VaultError }
+{
+    if !target.is_empty() && !valid_target(target) { fail .InvalidTarget }
+    let args: Vec<str> = ["org", "display"]
+    if !target.is_empty() {
+        args.push("--target-org")
+        args.push(target.clone())
+    }
+    args.push("--verbose")
+    args.push("--json")
+    build_sf_command(sf_bin, args)?
+}
+
+priv fn display_command(target: str) -> std.sys.Command
+    needs { std.sys.Env, std.sys.Fs } fails { VaultError }
+{
+    if !target.is_empty() && !valid_target(target) { fail .InvalidTarget }
+    let sf_bin = resolve_sf_bin() ?? fail .SfNotFound
+    display_command_with(sf_bin, target)?
 }
 
 // Cursor traverses the original buffer. Never materialize the complete object:
@@ -42,8 +187,9 @@ priv struct Display {
 
 priv fn sf_result(mut docs: std.json.Cursor) -> std.json.Cursor from { docs } fails { VaultError, std.json.Bad } {
     let .Some(root) = docs.next_doc()? else { fail .InvalidSession }
-    if !docs.at_end() || !unambiguous(root, ["status", "result"])?
-        || root.field("status")?.as_u64()? != 0 { fail .InvalidSession }
+    if !docs.at_end() || !unambiguous(root, ["status", "result"])? { fail .InvalidSession }
+    let status = root.field("status")?.as_u64()?
+    if status != 0 { fail .SfAuthRequired }
     root.field("result")?
 }
 
@@ -67,9 +213,14 @@ priv fn parse_display(body: str) -> Display fails { VaultError, std.json.Bad } {
 
 priv fn checked_stdout(move output: std.sys.Output) -> str fails { VaultError } {
     output.stderr.zeroize()
-    if output.timed_out || !(output.status is .Code { code: 0 }) {
+    if output.timed_out {
         output.stdout.zeroize()
-        fail .BridgeUnavailable
+        fail .SfTimeout
+    }
+    if !(output.status is .Code { code: 0 }) {
+        output.stdout.zeroize()
+        if output.status is .Code { code: 127 } { fail .SfNotFound }
+        fail .SfAuthRequired
     }
     if output.stdout.len() > 1_048_576 {
         output.stdout.zeroize()
@@ -85,31 +236,45 @@ priv fn parse_access(body: str) -> std.Redacted<str> fails { VaultError, std.jso
     std.Redacted.new(result.field("accessToken")?.as_str()?)
 }
 
+priv fn map_spawn_error(err: std.sys.IoError) -> VaultError {
+    if err.kind is .NotFound | .Invalid { return .SfNotFound }
+    .BridgeUnavailable
+}
+
 // 2.162.7 always redacts display. Only the resolved username is stable
 // across the two calls, not a mutable alias or an implicit default.
-priv fn access_for(username: str) -> std.Redacted<str> needs { std.sys.Process } fails { VaultError } {
+priv fn access_for(sf_bin: str, username: str) -> std.Redacted<str>
+    needs { std.sys.Env, std.sys.Process } fails { VaultError }
+{
     if !valid_target(username) || !username.contains("@") { fail .InvalidSession }
-    let cmd = std.sys.command("sf")
-    for arg in ["org", "auth", "show-access-token", "--target-org", username.clone(), "--json"] {
-        std.sys.arg(mut cmd, arg)
-    }
-    cmd.stderr = .Null
-    std.sys.timeout(mut cmd, 30_000_000_000)
-    let result = std.sys.Process.run_status(cmd) catch { _ => fail .BridgeUnavailable }
+    let cmd = build_sf_command(sf_bin, [
+        "org", "auth", "show-access-token", "--target-org", username.clone(), "--json"
+    ])?
+    let result = std.sys.Process.run_status(cmd) catch { e => fail map_spawn_error(e) }
     let body = checked_stdout(move result)?
-    let parsed: Option<std.Redacted<str>> = try parse_access(body)
+    let parsed: Result<std.Redacted<str>, VaultError> = try {
+        parse_access(body) catch {
+            VaultError.SfAuthRequired => fail VaultError.SfAuthRequired,
+            _ => fail VaultError.InvalidSession
+        }
+    }
     body.zeroize()
-    let .Some(token) = move parsed else { fail .InvalidSession }
+    let token = parsed?
     token
 }
 
-priv fn consume_display(move output: std.sys.Output, target: str = "") -> Session
-    needs { std.sys.Process } fails { VaultError }
+priv fn consume_display(move output: std.sys.Output, target: str = "", sf_bin: str = "sf") -> Session
+    needs { std.sys.Env, std.sys.Process } fails { VaultError }
 {
     let body = checked_stdout(move output)?
-    let parsed: Option<Display> = try parse_display(body)
+    let parsed: Result<Display, VaultError> = try {
+        parse_display(body) catch {
+            VaultError.SfAuthRequired => fail VaultError.SfAuthRequired,
+            _ => fail VaultError.InvalidSession
+        }
+    }
     body.zeroize()
-    let .Some(display) = move parsed else { fail .InvalidSession }
+    let display = parsed?
     if (target.contains("@") && !target.eq_ignore_ascii_case(display.info.username))
         || (valid_org(target) && target[0..15] != display.info.org_id[0..15]) {
         wipe_header(move display.token)
@@ -117,15 +282,19 @@ priv fn consume_display(move output: std.sys.Output, target: str = "") -> Sessio
     }
     if !valid_token(display.token.expose(), display.info.org_id) {
         wipe_header(move display.token)
-        display.token = access_for(display.info.username)?
+        display.token = access_for(sf_bin, display.info.username)?
     }
     let s = session(display.info, move display.token)?
     if valid_target(display.alias) && !s.token.eq_str(display.alias) { s.alias = display.alias }
     s
 }
 
-priv fn bridge(target: str) -> Session needs { std.sys.Process } fails { VaultError } {
-    let cmd = display_command(target)?
-    let result = std.sys.Process.run_status(cmd) catch { _ => fail .BridgeUnavailable }
-    consume_display(move result, target)?
+priv fn bridge(target: str) -> Session
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { VaultError }
+{
+    if !target.is_empty() && !valid_target(target) { fail .InvalidTarget }
+    let sf_bin = resolve_sf_bin() ?? fail .SfNotFound
+    let cmd = display_command_with(sf_bin, target)?
+    let result = std.sys.Process.run_status(cmd) catch { e => fail map_spawn_error(e) }
+    consume_display(move result, target, sf_bin)?
 }

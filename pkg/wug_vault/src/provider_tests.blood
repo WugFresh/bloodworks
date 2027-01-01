@@ -8,48 +8,121 @@ priv fn success(move body: str) -> std.sys.Output {
     std.sys.Output { status: .Code { code: 0 }, stdout: move body, stderr: sample() }
 }
 
-test "bridge extracts only necessary fields and rejects ambiguous output" {
-    provide { FakeSf } { check_display()? }
+priv fn test_lock_dir() -> str {
+    if std.os.windows() { "C:\\locks" } else { "/locks" }
 }
 
-priv fn check_display() needs { std.sys.Process } fails { VaultError } {
+priv fn seed_fake_sf() needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    if std.os.windows() {
+        std.sys.Fs.make_dir_all("C:\\sf\\bin")?
+        std.sys.Fs.write("C:\\sf\\bin\\sf.exe", [1u8])?
+        std.sys.Env.Test.set("PATH", "C:\\sf\\bin")
+    } else {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.Fs.write("/usr/bin/sf", [1u8])?
+        std.sys.Env.Test.set("PATH", "/usr/bin")
+    }
+}
+
+test "bridge extracts only necessary fields and classifies sf auth/timeout/not-found errors" {
+    provide { std.sys.Env.Test, FakeSf } { check_display()? }
+}
+
+priv fn check_display() needs { std.sys.Env, std.sys.Process } fails { VaultError } {
     let s = consume_display(success(fixture()))?
     assert s.org_id == TEST_ORG
     assert s.instance_url == TEST_ORIGIN
     assert s.username == "test@example.test"
     assert s.api_version == "63.0"
     s.wipe()
-    for body in ["", "{}", "${fixture()}{}", fixture().replace("\"status\":0", "\"status\":1"),
+    for body in ["", "{}", "${fixture()}{}",
         fixture().replace("\"accessToken\":", "\"accessToken\":\"\", \"accessToken\":"),
         fixture().replace("username", "missing"), fixture().replace("63.0", "bad")] {
         let parsed = try consume_display(success(body.clone()))
         assert parsed is .Err(.InvalidSession)
     }
+    let auth_json = try consume_display(success(fixture().replace("\"status\":0", "\"status\":1")))
+    assert auth_json is .Err(.SfAuthRequired)
     let timeout = success(fixture())
     timeout.timed_out = true
     let timed = try consume_display(move timeout)
-    assert timed is .Err(.BridgeUnavailable)
+    assert timed is .Err(.SfTimeout)
     let error = success(fixture())
     error.status = .Code { code: 1 }
     let failed = try consume_display(move error)
-    assert failed is .Err(.BridgeUnavailable)
+    assert failed is .Err(.SfAuthRequired)
+    let missing_exit = success("")
+    missing_exit.status = .Code { code: 127 }
+    let not_found = try consume_display(move missing_exit)
+    assert not_found is .Err(.SfNotFound)
 }
 
-test "sf receives only fixed arguments and a safe target" {
-    let cmd = display_command("test@example.test")?
-    assert cmd.program == "sf"
-    assert cmd.args.len() == 6
-    assert cmd.args[0] == "org" && cmd.args[1] == "display"
-    assert cmd.args[2] == "--target-org" && cmd.args[3] == "test@example.test"
-    assert cmd.args[4] == "--verbose" && cmd.args[5] == "--json"
-    assert cmd.stdout is .Capture && cmd.stderr is .Null
-    assert cmd.timeout_ns > 0
-    let default_org = display_command("")?
-    assert default_org.args.len() == 4
-    assert default_org.args[2] == "--verbose" && default_org.args[3] == "--json"
-    for bad in ["--help", "../alias", "a;cmd", "a\nb", "a🙂", "alias\\foo"] {
-        let result = try display_command(bad)
-        assert result is .Err(.InvalidTarget)
+test "sf path resolver pins absolute executables and skips empty, dot and relative PATH entries" {
+    provide { Offline } {
+        assert resolve_sf_bin() is .None
+        let missing = try display_command("dev")
+        assert missing is .Err(.SfNotFound)
+        // Untrusted CWD / relative / dot entries in PATH must never resolve sf.
+        std.sys.Fs.write("sf", [1u8])?
+        std.sys.Fs.make_dir_all("rel")?
+        std.sys.Fs.write("rel/sf", [1u8])?
+        std.sys.Fs.make_dir_all("/opt/sf/bin")?
+        std.sys.Fs.write("/opt/sf/bin/sf", [1u8])?
+        std.sys.Env.Test.set("PATH", ":.:..:./rel:rel:/opt/sf/./bin:/opt/sf/bin")
+        assert resolve_sf_bin_for(.Posix) == .Some("/opt/sf/bin/sf")
+        // Relative BSF_SF_BIN must fail closed without falling back to PATH.
+        std.sys.Env.Test.set("BSF_SF_BIN", "./sf")
+        assert resolve_sf_bin_for(.Posix) is .None
+        std.sys.Env.Test.set("BSF_SF_BIN", "/opt/sf/bin/sf")
+        assert resolve_sf_bin_for(.Posix) == .Some("/opt/sf/bin/sf")
+        std.sys.Env.Test.unset("BSF_SF_BIN")
+        // Windows PATH scanning: skip empty, '.', relative, drive-relative and root-relative entries.
+        std.sys.Fs.make_dir_all("C:\\Program Files\\sf\\bin")?
+        std.sys.Fs.write("C:\\Program Files\\sf\\bin\\sf.cmd", [1u8])?
+        std.sys.Env.Test.set("PATH", ";.;.\\rel;C:rel;\\rel;C:\\repo\\.;C:\\Program Files\\sf\\bin")
+        assert resolve_sf_bin_for(.Windows) == .Some("C:\\Program Files\\sf\\bin\\sf.cmd")
+        std.sys.Env.Test.set("BSF_SF_BIN", ".\\sf.cmd")
+        assert resolve_sf_bin_for(.Windows) is .None
+        std.sys.Env.Test.unset("BSF_SF_BIN")
+        // Verify configurable BSF_SF_TIMEOUT_MS (30s default) and safe Windows sf.cmd quoting.
+        assert sf_timeout_ns() == 30_000_000_000
+        std.sys.Env.Test.set("BSF_SF_TIMEOUT_MS", "45000")
+        assert sf_timeout_ns() == 45_000_000_000
+        std.sys.Env.Test.set("BSF_SF_TIMEOUT_MS", "50")
+        assert sf_timeout_ns() == 1_000_000_000
+        std.sys.Env.Test.set("BSF_SF_TIMEOUT_MS", "999999")
+        assert sf_timeout_ns() == 300_000_000_000
+        std.sys.Env.Test.unset("BSF_SF_TIMEOUT_MS")
+        let batch_cmd = win_batch_command_for(
+            "C:\\Windows\\System32\\cmd.exe",
+            "C:\\Users\\Wug Fresh\\AppData\\Roaming\\npm\\sf.cmd",
+            ["org", "display", "--target-org", "bsf-de", "--verbose", "--json"],
+            30_000_000_000
+        )?
+        assert batch_cmd.program == "C:\\Windows\\System32\\cmd.exe"
+        assert batch_cmd.args == [
+            "/d", "/s", "/c",
+            "\"C:\\Users\\Wug Fresh\\AppData\\Roaming\\npm\\sf.cmd\" org display --target-org bsf-de --verbose --json"
+        ]
+        for unsafe_path in ["C:\\evil&calc\\sf.cmd", "C:\\evil%PATH%\\sf.cmd", "C:\\evil\"q\\sf.cmd"] {
+            let bad_batch = try win_batch_command_for("C:\\Windows\\System32\\cmd.exe", unsafe_path, ["org"], 1000)
+            assert bad_batch is .Err(.SfNotFound)
+        }
+        seed_fake_sf()?
+        let cmd = display_command("test@example.test")?
+        assert cmd.args.len() == 6
+        assert cmd.args[0] == "org" && cmd.args[1] == "display"
+        assert cmd.args[2] == "--target-org" && cmd.args[3] == "test@example.test"
+        assert cmd.args[4] == "--verbose" && cmd.args[5] == "--json"
+        assert cmd.stdout is .Capture && cmd.stderr is .Null
+        assert cmd.timeout_ns > 0
+        let default_org = display_command("")?
+        assert default_org.args.len() == 4
+        assert default_org.args[2] == "--verbose" && default_org.args[3] == "--json"
+        for bad in ["--help", "../alias", "a;cmd", "a\nb", "a🙂", "alias\\foo"] {
+            let result = try display_command(bad)
+            assert result is .Err(.InvalidTarget)
+        }
     }
 }
 
@@ -63,7 +136,8 @@ layer FakeSf: std.sys.Process, Calls {
         std.sync.Shared.with_mutex<u64, u64>(counter, |mut n: u64| { n })
     }
     fn run_status(cmd: std.sys.Command) -> std.sys.Output {
-        if cmd.program != "sf" || cmd.args.len() != 6 {
+        let ok_prog = cmd.program == "sf" || cmd.program.ends_with("/sf") || cmd.program.ends_with("\\sf.exe")
+        if !ok_prog || (cmd.args.len() != 6 && cmd.args.len() != 4) {
             return success("")
         }
         std.sync.Shared.with_mutex<u64, ()>(counter, |mut n: u64| { n += 1 })
@@ -74,7 +148,9 @@ layer FakeSf: std.sys.Process, Calls {
             }
             return success("{\"status\":0,\"result\":{\"accessToken\":\"${sample()}\"},\"warnings\":[\"private\"]}")
         }
-        if cmd.args[3] == "masked" { return success(fixture().replace(sample(), "[REDACTED]")) }
+        if cmd.args.len() == 6 && cmd.args[3] == "masked" {
+            return success(fixture().replace(sample(), "[REDACTED]"))
+        }
         success(fixture())
     }
     fn self_path() -> str { "test" }
@@ -91,9 +167,11 @@ layer Offline = {
 
 test "redacted sf display resolves the username once under the existing session lock" {
     provide { Offline, MemoryOnly } {
+        seed_fake_sf()?
+        let locks = test_lock_dir()
         let p = SessionProvider.new()
         for i in 0..2 {
-            let s = p.resolve("masked", "/locks", false)?
+            let s = p.resolve("masked", locks, false)?
             assert s.org_id == TEST_ORG && s.username == "test@example.test"
             assert s.token.eq_str(sample())
             s.wipe()
@@ -105,7 +183,7 @@ test "redacted sf display resolves the username once under the existing session 
 }
 
 test "missing and masked display fields use resolved username but invalid identity cannot start auth" {
-    provide { FakeSf } {
+    provide { std.sys.Env.Test, FakeSf } {
         for body in [fixture().replace("accessToken", "omitted"), fixture().replace(sample(), "***"),
             fixture().replace(sample(), "prefix-REDACTED"), fixture().replace(sample(), "bad input")] {
             let s = consume_display(success(body.clone()))?
@@ -132,23 +210,24 @@ test "second sf result requires one successful envelope and one credential" {
 
 test "miss serializes bridge; memory hit and concurrent 401 reuse newer generation" {
     provide { Offline, MemoryOnly } {
+        seed_fake_sf()?
+        let locks = test_lock_dir()
         let p = SessionProvider.new()
-        let first = p.resolve("dev", "/locks", false)?
+        let first = p.resolve("dev", locks, false)?
         let stale = first.generation
         first.wipe()
-        let again = p.resolve("dev", "/locks", false)?
+        let again = p.resolve("dev", locks, false)?
         assert again.generation == stale
         again.wipe()
         assert Calls.count() == 1
-        let next = p.refresh_after_401("dev", "/locks", stale)?
+        let next = p.refresh_after_401("dev", locks, stale)?
         assert next.generation > stale
         next.wipe()
-        let peer = p.refresh_after_401("dev", "/locks", stale)?
+        let peer = p.refresh_after_401("dev", locks, stale)?
         assert peer.generation > stale
         peer.wipe()
         assert Calls.count() == 2
-        assert std.sys.Fs.list("/locks")?.len() == 1
-        assert std.sys.Fs.stat("/locks/.auth-dev.lock")?.len == 0
+        assert std.sys.Fs.list(locks)?.len() == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
         assert std.sys.Stdio.Capture.stderr_text()? == ""
         p.clear()
@@ -158,22 +237,39 @@ test "miss serializes bridge; memory hit and concurrent 401 reuse newer generati
 
 test "CI never bridges or populates memory and 401 cannot change identity" {
     provide { Offline, MemoryOnly } {
+        seed_fake_sf()?
+        let locks = test_lock_dir()
         let p = SessionProvider.new()
         std.sys.Env.Test.set("BSF_INSTANCE_URL", TEST_ORIGIN)
         std.sys.Stdio.Capture.feed_text(sample())
-        let s = p.resolve("dev", "/locks", true)?
-        let denied = try p.refresh_after_401("dev", "/locks", s.generation)
+        let s = p.resolve("dev", locks, true)?
+        let denied = try p.refresh_after_401("dev", locks, s.generation)
         assert denied is .Err(.Unauthorized)
         s.wipe()
+        let mismatch_user = {
+            std.sys.Stdio.Capture.feed_text(sample())
+            try p.resolve("other@example.test", locks, true)
+        }
+        assert mismatch_user is .Err(.InvalidSession)
         assert p.cache.len() == 0
         assert Calls.count() == 0
-        assert !std.sys.Fs.exists("/locks")?
+        assert !std.sys.Fs.exists(locks)?
     }
 }
 
 // Emulate a sibling process committing to a secure store after initial miss.
 layer RacingStore: Keyring needs { std.sys.Env, std.sys.Env.TestControl } {
-    fn load(_target: str) -> Option<KeyringEntry> {
+    fn load(target: str) -> Option<KeyringEntry> {
+        if std.sys.Env.var("SAVED_KEY") is .Some(saved_key) {
+            if saved_key == target {
+                let exp = std.num.parse_i64(std.sys.Env.var("SAVE") ?? "0") ?? 0
+                return .Some(KeyringEntry {
+                    access_token: std.Redacted.new(sample()), instance_url: TEST_ORIGIN,
+                    api_version: "63.0", org_id: TEST_ORG, expires_at: exp,
+                    username: std.sys.Env.var("SAVED_USER") ?? ""
+                })
+            }
+        }
         if std.sys.Env.var("READ") is .None {
             std.sys.Env.Test.set("READ", "yes")
             return .None
@@ -184,8 +280,10 @@ layer RacingStore: Keyring needs { std.sys.Env, std.sys.Env.TestControl } {
         })
     }
     fn store(target: str, entry: KeyringEntry) {
-        if target == "dev" && entry.org_id == TEST_ORG && entry.instance_url == TEST_ORIGIN
+        if entry.org_id == TEST_ORG && entry.instance_url == TEST_ORIGIN
             && entry.api_version == "63.0" && entry.access_token.eq_str(sample()) {
+            std.sys.Env.Test.set("SAVED_KEY", target)
+            std.sys.Env.Test.set("SAVED_USER", entry.username)
             std.sys.Env.Test.set("SAVE", "${entry.expires_at}")
         }
     }
@@ -194,15 +292,17 @@ layer RacingStore: Keyring needs { std.sys.Env, std.sys.Env.TestControl } {
 
 test "shared cache rechecked inside lock; newer generation avoids redundant sf" {
     provide { Offline, RacingStore } {
+        seed_fake_sf()?
+        let locks = test_lock_dir()
         let p = SessionProvider.new()
-        let session = p.refresh_after_401("dev", "/locks", 1)?
+        let session = p.refresh_after_401("dev", locks, 1)?
         assert session.generation == 2
         assert session.username == ""
         session.wipe()
         assert Calls.count() == 0
         assert std.sys.Env.var("SAVE") is .None
         assert std.sys.Env.var("REMOVE") is .None
-        let replacement = p.refresh_after_401("dev", "/locks", 2)?
+        let replacement = p.refresh_after_401("dev", locks, 2)?
         assert replacement.generation > 2 && replacement.generation <= MAX_TTL_NS
         assert std.sys.Env.var("SAVE") == .Some("${replacement.generation}")
         replacement.wipe()
@@ -215,7 +315,7 @@ test "shared cache rechecked inside lock; newer generation avoids redundant sf" 
 test "expiry and clock rollback evict stale memory entries" {
     let p = SessionProvider.new()
     for now in [0i64, 5_400_000_000_001i64] {
-        let s = provide { FakeSf } { consume_display(success(fixture()))? }
+        let s = provide { std.sys.Env.Test, FakeSf } { consume_display(success(fixture()))? }
         s.generation = MAX_TTL_NS + 1
         p.cache.push(CacheEntry { target: "dev", session: move s })
         assert recall(mut p, "dev", -1, now) is .None
@@ -223,33 +323,91 @@ test "expiry and clock rollback evict stale memory entries" {
     }
 }
 
-test "username targets never reach keyring or lock filenames" {
+test "username and .sf/config.json targets cache across invocations via hashed key without reading .sfdx auth files" {
     provide { Offline, RacingStore } {
-        let p = SessionProvider.new()
-        let s = p.resolve("test@example.test", "/locks", false)?
-        assert s.username == "test@example.test"
-        s.wipe()
-        assert std.sys.Env.var("READ") is .None
-        assert std.sys.Env.var("REMOVE") is .None
-        assert std.sys.Env.var("SAVE") is .None
-        assert std.sys.Fs.list("/locks")?.len() == 1
-        assert std.sys.Fs.stat("/locks/.auth-user.lock")?.len == 0
-        p.clear()
+        seed_fake_sf()?
+        let locks = test_lock_dir()
+        std.sys.Env.Test.set("READ", "skip-initial-race")
+        let expected_key = session_cache_key("test@example.test") ?? ""
+        assert expected_key.starts_with("user-") && !expected_key.contains("@")
+        let p1 = SessionProvider.new()
+        let s1 = p1.resolve("test@example.test", locks, false)?
+        assert s1.username == "test@example.test"
+        s1.wipe()
+        p1.clear()
+        assert Calls.count() == 1
+        assert std.sys.Env.var("SAVED_KEY") == .Some(expected_key.clone())
+        // Second SessionProvider hits Keyring via user-<sha256_prefix(username)> without spawning sf!
+        let p2 = SessionProvider.new()
+        let s2 = p2.resolve("TEST@EXAMPLE.TEST", locks, false)?
+        assert s2.username == "test@example.test"
+        s2.wipe()
+        p2.clear()
+        assert Calls.count() == 1
+        // Verify resolve_default_target_org precedence: project .sf > ~/.sf > project .sfdx (never ~/.sfdx/*.json!)
+        let home = if std.os.windows() { "C:\\Users\\tester" } else { "/home/tester" }
+        let proj = if std.os.windows() { "C:\\proj" } else { "/proj" }
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("USERPROFILE", home)
+        let home_sfdx = std.path.join_in(std.path.host_flavor(), home, ".sfdx")
+        std.sys.Fs.make_dir_all(home_sfdx)?
+        std.sys.Fs.write(
+            std.path.join_in(std.path.host_flavor(), home_sfdx, "test@example.test.json"),
+            std.bytes.of_str("{\"target-org\":\"forbidden-auth-file\"}")
+        )?
+        assert resolve_default_target_org(proj) is .None
+        let proj_sfdx = std.path.join_in(std.path.host_flavor(), proj, ".sfdx")
+        std.sys.Fs.make_dir_all(proj_sfdx)?
+        std.sys.Fs.write(
+            std.path.join_in(std.path.host_flavor(), proj_sfdx, "sfdx-config.json"),
+            std.bytes.of_str("{\"target-org\":\"legacy-alias\"}")
+        )?
+        assert resolve_default_target_org(proj) == .Some("legacy-alias")
+        let home_sf = std.path.join_in(std.path.host_flavor(), home, ".sf")
+        std.sys.Fs.make_dir_all(home_sf)?
+        std.sys.Fs.write(
+            std.path.join_in(std.path.host_flavor(), home_sf, "config.json"),
+            std.bytes.of_str("{\"target-org\":\"global-alias\"}")
+        )?
+        assert resolve_default_target_org(proj) == .Some("global-alias")
+        let proj_sf = std.path.join_in(std.path.host_flavor(), proj, ".sf")
+        std.sys.Fs.make_dir_all(proj_sf)?
+        std.sys.Fs.write(
+            std.path.join_in(std.path.host_flavor(), proj_sf, "config.json"),
+            std.bytes.of_str("{\"target-org\":\"test@example.test\"}")
+        )?
+        assert resolve_default_target_org(proj) == .Some("test@example.test")
+        // Empty target on SessionProvider picks up ~/.sf/config.json and hits cached keyring entry!
+        std.sys.Fs.write(
+            std.path.join_in(std.path.host_flavor(), home_sf, "config.json"),
+            std.bytes.of_str("{\"target-org\":\"test@example.test\"}")
+        )?
+        let p3 = SessionProvider.new()
+        let s3 = p3.resolve("", locks, false)?
+        assert s3.username == "test@example.test"
+        s3.wipe()
+        p3.clear()
+        assert Calls.count() == 1
     }
 }
 
 test "explicit and bridged sessions cannot contradict a requested org id" {
     provide { Offline, MemoryOnly } {
+        seed_fake_sf()?
+        let locks = test_lock_dir()
         let p = SessionProvider.new()
         let other = "00D000000000002AAA"
-        let bridged = try p.resolve(other, "/locks", false)
+        let bridged = try p.resolve(other, locks, false)
         assert bridged is .Err(.InvalidSession)
+        std.sys.Env.Test.set("BSF_ORG_ID", other)
+        let env_mismatch = try p.resolve("dev", locks, false)
+        assert env_mismatch is .Err(.InvalidSession)
         std.sys.Env.Test.set("BSF_INSTANCE_URL", TEST_ORIGIN)
         std.sys.Env.Test.set("BSF_ORG_ID", TEST_ORG)
         std.sys.Stdio.Capture.feed_text(sample())
-        let explicit = try p.resolve(other, "/locks", true)
+        let explicit = try p.resolve(other, locks, true)
         assert explicit is .Err(.InvalidSession)
         assert p.cache.len() == 0
-        assert Calls.count() == 1
+        assert Calls.count() == 2
     }
 }

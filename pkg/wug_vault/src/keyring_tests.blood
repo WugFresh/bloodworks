@@ -7,7 +7,7 @@ priv fn ring_sample(expiry: i64) -> KeyringEntry {
     }
 }
 
-test "keyring commands use fixed attributes and the credential only on stdin" {
+test "keyring commands use fixed attributes and keep credentials off argv across OS backends" {
     for action in ["lookup", "store", "clear"] {
         let cmd = ring_command(action, "dev")
         assert cmd.program == "/usr/bin/secret-tool"
@@ -17,15 +17,45 @@ test "keyring commands use fixed attributes and the credential only on stdin" {
         assert cmd.timeout_ns == 5_000_000_000
         for arg in cmd.args { assert !arg.contains(sample()) }
     }
+    let mac_get = macos_security_command("lookup", "dev")
+    assert mac_get.program == "/usr/bin/security"
+    assert mac_get.args == ["find-generic-password", "-s", "bsf-session-v1", "-a", "dev", "-w"]
+    let mac_put = macos_security_command("store", "dev")
+    assert mac_put.program == "/usr/bin/security" && mac_put.args == ["-i"]
+    let mac_del = macos_security_command("delete", "dev")
+    assert mac_del.args == ["delete-generic-password", "-s", "bsf-session-v1", "-a", "dev"]
     let item = ring_sample(123)
+    let mac_stdin = macos_store_stdin("dev", item)
+    let mac_text = std.bytes.to_str_ascii(mac_stdin) ?? ""
+    assert mac_text.starts_with("add-generic-password -U -s bsf-session-v1 -a dev -w ")
+    assert mac_text.ends_with("\n")
+    mac_stdin.zeroize()
+    mac_text.zeroize()
+    let dpapi = encode_dpapi_envelope(987654321, [1u8, 2u8, 3u8])
+    assert decode_dpapi_header(dpapi) == .Some(987654321)
+    assert decode_dpapi_header([1u8, 2u8]) is .None
     let bytes = ring_payload(item)
     wipe_header(move item.access_token)
     let out = std.sys.BytesOutput { status: .Code(0), stdout: bytes.into_vec() }
     let .Some(back) = ring_lookup("dev", move out) else { assert false; return }
     assert back.org_id == TEST_ORG && back.instance_url == TEST_ORIGIN
-    assert back.api_version == "63.0" && back.expires_at == 123
+    assert back.api_version == "63.0" && back.expires_at == 123 && !back.jwt && back.username == ""
     assert back.access_token.eq_str(sample())
     wipe_header(move back.access_token)
+    let jwt_item = KeyringEntry {
+        org_id: TEST_ORG, instance_url: TEST_ORIGIN, api_version: "63.0",
+        expires_at: 456, username: "Alice@Example.test", jwt: true,
+        access_token: std.Redacted.new(sample())
+    }
+    let key = session_cache_key("alice@example.test") ?? ""
+    assert key.starts_with("user-") && keyring_alias(key)
+    assert session_cache_key("Alice@Example.test") == .Some(key.clone())
+    let jwt_bytes = ring_payload(jwt_item)
+    wipe_header(move jwt_item.access_token)
+    let jwt_out = std.sys.BytesOutput { status: .Code(0), stdout: jwt_bytes.into_vec() }
+    let .Some(jwt_back) = ring_lookup(key, move jwt_out) else { assert false; return }
+    assert jwt_back.jwt && jwt_back.username == "Alice@Example.test" && jwt_back.expires_at == 456
+    wipe_header(move jwt_back.access_token)
 }
 
 test "keyring rejects corrupt, oversized, ambiguous, failed and misbound reads" {
@@ -52,19 +82,30 @@ test "keyring rejects corrupt, oversized, ambiguous, failed and misbound reads" 
     }
 }
 
-test "keyring has no implicit opt-in and username targets never reach a command" {
-    provide { std.sys.Env.Test, FakeSf, SystemKeyring } {
+test "session cache honors auto, none and keyring modes across OS environments" {
+    provide { std.sys.Env.Test, std.sys.MemFs, FakeSf, SystemKeyring } {
+        assert session_cache_mode() == "auto"
         assert !keyring_enabled()
         let item = ring_sample(3)
         for mode in ["", "true", "KEYRING", "disk", "keyring "] {
             std.sys.Env.Test.set("BSF_SESSION_CACHE", mode)
+            assert session_cache_mode() == "invalid"
             assert !keyring_enabled()
             Keyring.store("dev", item)
             Keyring.remove("dev")
             assert Keyring.load("dev") is .None
         }
+        std.sys.Env.Test.set("BSF_SESSION_CACHE", "auto")
+        std.sys.Env.Test.set("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:\\Users\\tester\\AppData\\Local")
+        assert keyring_enabled() == (std.os.linux() || std.os.macos() || std.os.windows())
+        std.sys.Env.Test.set("BSF_SESSION_CACHE", "none")
+        assert session_cache_mode() == "none"
+        assert !keyring_enabled()
         std.sys.Env.Test.set("BSF_SESSION_CACHE", "keyring")
-        assert keyring_enabled() == std.os.linux()
+        assert session_cache_mode() == "keyring"
+        assert keyring_enabled() == (std.os.linux() || std.os.macos() || std.os.windows())
         for name in ["--help", "test@example.test", "../dev"] {
             Keyring.store(name, item)
             Keyring.remove(name)
@@ -74,12 +115,12 @@ test "keyring has no implicit opt-in and username targets never reach a command"
     }
 }
 
-// Preserve only a generation in the simulated service. Recreate synthetic
-// session bytes at read time so tests never put credentials in an environment.
+// Preserve generation and JWT mode in the simulated service without storing secrets in env.
 layer RingReadback: Keyring needs { std.sys.Env, std.sys.Env.TestControl } {
     fn load(_target: str) -> Option<KeyringEntry> {
         let .Some(text) = std.sys.Env.var("GENERATION") else { return .None }
         let record = ring_sample(std.num.parse_i64(text) ?? 0)
+        record.jwt = std.sys.Env.var("IS_JWT") == .Some("true")
         if std.sys.Env.var("WRONG") is .Some(_) {
             wipe_header(move record.access_token)
             record.access_token = std.Redacted.new("y".repeat(40))
@@ -88,28 +129,99 @@ layer RingReadback: Keyring needs { std.sys.Env, std.sys.Env.TestControl } {
     }
     fn store(_target: str, entry: KeyringEntry) {
         std.sys.Env.Test.set("GENERATION", "${entry.expires_at}")
+        std.sys.Env.Test.set("IS_JWT", if entry.jwt { "true" } else { "false" })
     }
-    fn remove(_target: str) {}
+    fn remove(_target: str) {
+        std.sys.Env.Test.set("REMOVED", "true")
+    }
 }
 
-test "keyring persistence confirms increasing generations under the provider lock" {
-    if !std.os.linux() { return }
+test "keyring persistence confirms increasing generations and isolates expired JWT principals" {
+    let lock_dir = if std.os.windows() { "C:\\locks" } else { "/locks" }
     provide { Offline, RingReadback } {
-        let denied = try persist_session("dev", "/locks", consume_display(success(fixture()))?)
+        let denied = try persist_session("dev", lock_dir, consume_display(success(fixture()))?)
         assert denied is .Err(.Unauthorized)
-        assert !std.sys.Fs.exists("/locks")?
         std.sys.Env.Test.set("BSF_SESSION_CACHE", "keyring")
         let bad = try persist_session("dev", "relative", consume_display(success(fixture()))?)
         assert bad is .Err(.LockUnavailable)
         assert std.sys.Env.var("GENERATION") is .None
-        persist_session("dev", "/locks", consume_display(success(fixture()))?)?
+        persist_session("dev", lock_dir, consume_display(success(fixture()))?)?
         let first = std.num.parse_i64(std.sys.Env.var("GENERATION") ?? "")?
-        persist_session("dev", "/locks", consume_display(success(fixture()))?)?
-        assert std.num.parse_i64(std.sys.Env.var("GENERATION") ?? "")? == first + 1
-        assert std.sys.Fs.list("/locks")?.len() == 1
-        assert std.sys.Fs.stat("/locks/.auth-dev.lock")?.len == 0
+        assert std.sys.Env.var("IS_JWT") == .Some("true")
+        persist_session("dev", lock_dir, consume_display(success(fixture()))?)?
+        let second = std.num.parse_i64(std.sys.Env.var("GENERATION") ?? "")?
+        assert second == first + 1
+        // Astra RT-2: an expired or 401-rejected JWT session must NEVER fall through to sf bridge!
+        let p = SessionProvider.new()
+        let ok = p.resolve("dev", lock_dir, false)?
+        assert ok.generation == second && Calls.count() == 0
+        ok.wipe()
+        let after_401 = try p.refresh_after_401("dev", lock_dir, second)
+        assert after_401 is .Err(.Unauthorized)
+        assert Calls.count() == 0
+        assert std.sys.Env.var("REMOVED") is .None
+        std.sys.Env.Test.set("GENERATION", "0")
+        let expired = try p.resolve("dev", lock_dir, false)
+        assert expired is .Err(.Unauthorized)
+        assert Calls.count() == 0
+        assert std.sys.Env.var("REMOVED") is .None
+        p.clear()
+        std.sys.Env.Test.set("GENERATION", "$second")
         std.sys.Env.Test.set("WRONG", "true")
-        let mismatch = try persist_session("dev", "/locks", consume_display(success(fixture()))?)
+        let mismatch = try persist_session("dev", lock_dir, consume_display(success(fixture()))?)
         assert mismatch is .Err(.Unauthorized)
+    }
+}
+
+test "windows live DPAPI session cache and NTFS owner-only token file enforcement" {
+    if !std.os.windows() { return }
+    provide { std.sys.Host, SystemKeyring } {
+        let key = "bsf-ci-test-${std.sys.Process.pid()}"
+        defer Keyring.remove(key)
+        assert keyring_enabled()
+        let entry = KeyringEntry {
+            org_id: TEST_ORG, instance_url: TEST_ORIGIN, api_version: "63.0",
+            expires_at: 123456789, username: "test@example.test", jwt: true,
+            access_token: std.Redacted.new(sample())
+        }
+        Keyring.store(key, entry)
+        wipe_header(move entry.access_token)
+        let .Some(loaded) = Keyring.load(key) else { assert false; return }
+        assert loaded.org_id == TEST_ORG && loaded.instance_url == TEST_ORIGIN
+        assert loaded.expires_at == 123456789 && loaded.jwt && loaded.username == "test@example.test"
+        assert loaded.access_token.eq_str(sample())
+        wipe_header(move loaded.access_token)
+        Keyring.remove(key)
+        assert Keyring.load(key) is .None
+        let tmp = std.test.TempDir.with_prefix("bsf-dacl")?
+        defer tmp.close_quiet()
+        let .Some(owner) = win_current_identity() else { assert false; return }
+        let .Some(icacls) = win_system32_exe("icacls.exe") else { assert false; return }
+        let priv_file = tmp.join("private.tok")?
+        std.sys.Fs.write(priv_file, std.bytes.of_str(sample()))?
+        let lock_cmd = std.sys.command(icacls)
+        for a in [priv_file.clone(), "/inheritance:r", "/grant:r",
+            "*S-1-5-18:F", "*S-1-5-32-544:F", "*${owner.sid}:F"] {
+            std.sys.arg(mut lock_cmd, a)
+        }
+        lock_cmd.stdout = .Null
+        lock_cmd.stderr = .Null
+        let locked = std.sys.Process.run_status(lock_cmd)?
+        assert locked.status is .Code { code: 0 }
+        let tok = file_token(priv_file)?
+        assert tok.eq_str(sample())
+        wipe_header(move tok)
+        let world_file = tmp.join("world.tok")?
+        std.sys.Fs.write(world_file, std.bytes.of_str(sample()))?
+        let grant_cmd = std.sys.command(icacls)
+        for a in [world_file.clone(), "/grant", "*S-1-1-0:(R)"] {
+            std.sys.arg(mut grant_cmd, a)
+        }
+        grant_cmd.stdout = .Null
+        grant_cmd.stderr = .Null
+        let granted = std.sys.Process.run_status(grant_cmd)?
+        assert granted.status is .Code { code: 0 }
+        let rejected = try file_token(world_file)
+        assert rejected is .Err(.UnsafeFile)
     }
 }

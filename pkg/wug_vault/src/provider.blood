@@ -7,7 +7,9 @@ pub struct KeyringEntry {
     instance_url: str,
     api_version: str,
     org_id: str,
-    expires_at: i64
+    expires_at: i64,
+    username: str = "",
+    jwt: bool = false
 }
 
 /// The target is the lookup key, never part of the stored value. A host
@@ -65,18 +67,36 @@ priv fn remember(mut provider: SessionProvider, move item: CacheEntry) -> Sessio
     request
 }
 
-priv fn recall(mut provider: SessionProvider, target: str, rejected: i64, now: i64) -> Option<Session> {
+priv enum RecallOutcome {
+    Hit(Session),
+    Miss,
+    ExpiredJwt
+}
+
+priv fn recall_state(mut provider: SessionProvider, target: str, rejected: i64, now: i64) -> RecallOutcome {
+    let saw_expired_jwt = false
     loop (i: u64 = 0) {
         if i == provider.cache.len() { break }
         let item = provider.cache[i]
         if !fresh(item.session.generation, now) || (item.target == target && item.session.generation <= rejected) {
+            if item.target == target && item.session.jwt_only {
+                saw_expired_jwt = true
+            }
             forget(mut provider, i)
             continue(i)
         }
-        if item.target == target { return .Some(item.session.clone()) }
+        if item.target == target { return .Hit(item.session.clone()) }
         continue(i + 1)
     }
-    .None
+    if saw_expired_jwt { return .ExpiredJwt }
+    .Miss
+}
+
+priv fn recall(mut provider: SessionProvider, target: str, rejected: i64, now: i64) -> Option<Session> {
+    match recall_state(mut provider, target, rejected, now) {
+        .Hit(s) => .Some(s),
+        _ => .None
+    }
 }
 
 priv fn matches_target(target: str, s: Session) -> bool {
@@ -86,53 +106,89 @@ priv fn matches_target(target: str, s: Session) -> bool {
     !target.contains("@") || target.eq_ignore_ascii_case(s.username)
 }
 
-priv fn keyring_hit(target: str, rejected: i64, now: i64) -> Option<CacheEntry> needs { Keyring } {
-    // Usernames and project-dependent sf defaults are memory-only.
-    if target.is_empty() || target.contains("@") { return .None }
-    let .Some(item) = Keyring.load(target) else { return .None }
+priv enum KeyringLookup {
+    Hit(CacheEntry),
+    Miss,
+    ExpiredJwt
+}
+
+priv fn check_keyring(target: str, rejected: i64, now: i64) -> KeyringLookup needs { Keyring } {
+    let .Some(key) = session_cache_key(target) else { return .Miss }
+    let .Some(item) = Keyring.load(key) else { return .Miss }
+    let is_jwt = item.jwt
     if item.expires_at <= rejected || !fresh(item.expires_at, now) || !valid_org(item.org_id) {
         wipe_header(move item.access_token)
-        return .None
+        if is_jwt { return .ExpiredJwt }
+        return .Miss
     }
-    // Malformed keyring entries are misses; replace them only under the lock.
     let checked: Option<Session> = try session(.{
-        org_id: item.org_id, instance_url: item.instance_url, api_version: item.api_version
+        org_id: item.org_id, instance_url: item.instance_url,
+        api_version: item.api_version, username: item.username
     }, move item.access_token)
-    let .Some(s) = move checked else { return .None }
+    let .Some(s) = move checked else {
+        if is_jwt { return .ExpiredJwt }
+        return .Miss
+    }
     if !matches_target(target, s) {
         s.wipe()
-        return .None
+        return .Miss
     }
     s.generation = item.expires_at
-    .Some(CacheEntry { target: target.clone(), session: move s })
+    s.jwt_only = is_jwt
+    .Hit(CacheEntry { target: target.clone(), session: move s })
+}
+
+priv fn keyring_hit_entry(target: str, rejected: i64, now: i64) -> Option<CacheEntry> needs { Keyring } {
+    match check_keyring(target, rejected, now) {
+        .Hit(entry) => .Some(entry),
+        _ => .None
+    }
 }
 
 priv fn save(target: str, mut s: Session) needs { Keyring } {
-    if target.is_empty() || target.contains("@") { return }
+    let .Some(key) = session_cache_key(target) else { return }
     // Lend the existing credential to the hook, without cloning its bytes.
     let record = KeyringEntry {
         access_token: move s.token, instance_url: s.instance_url.clone(),
-        api_version: s.api_version.clone(), org_id: s.org_id.clone(), expires_at: s.generation
+        api_version: s.api_version.clone(), org_id: s.org_id.clone(),
+        expires_at: s.generation, username: s.username.clone(), jwt: s.jwt_only
     }
-    Keyring.store(target, record)
+    Keyring.store(key, record)
     s.token = move record.access_token
 }
 
+priv fn verify_env_org_pin(s: Session) needs { std.sys.Env } fails { VaultError } {
+    if std.sys.Env.var_non_empty("BSF_ORG_ID") is .Some(pinned) {
+        if !valid_org(pinned) || s.org_id.len() < 15 || pinned[0..15] != s.org_id[0..15] {
+            fail .InvalidSession
+        }
+    }
+}
+
 priv fn locked_session(target: str, lock_dir: str, rejected: i64) -> CacheEntry
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } fails { VaultError }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } fails { VaultError }
 {
     if !std.path.is_abs_in(std.path.host_flavor(), lock_dir) { fail .LockUnavailable }
     std.sys.Fs.make_dir_all(lock_dir) catch { _ => fail .LockUnavailable }
-    let name = if target.contains("@") { "auth-user" } else { "auth-$target" }
-    let path = std.path.join(lock_dir, name)
+    let key_opt = session_cache_key(target)
+    let name = match key_opt {
+        .Some(k) => "auth-$k",
+        .None => "auth-default"
+    }
+    let path = std.path.join_in(std.path.host_flavor(), lock_dir, name)
     let guard = std.sys.Fs.lock_path_within(path, std.time.seconds(35)) catch {
         _ => fail .LockUnavailable
     }
     defer guard.release()
     // A different process may have refreshed while this process waited.
     let now = std.sys.Clock.wall().ns
-    if keyring_hit(target, rejected, now) is .Some(hit) { return hit }
-    if !target.is_empty() && !target.contains("@") { Keyring.remove(target) }
+    match check_keyring(target, rejected, now) {
+        .Hit(hit) => return hit,
+        // Never erase an expired JWT session or silently fall through to sf for another org.
+        .ExpiredJwt => fail .Unauthorized,
+        .Miss => {}
+    }
+    if key_opt is .Some(k) { Keyring.remove(k) }
     if now < 0 || now > std.i64.MAX - MAX_TTL_NS || rejected >= now + MAX_TTL_NS {
         fail .Unauthorized
     }
@@ -141,22 +197,51 @@ priv fn locked_session(target: str, lock_dir: str, rejected: i64) -> CacheEntry
         s.wipe()
         fail .InvalidSession
     }
+    verify_env_org_pin(s) catch {
+        e => { s.wipe(); fail e }
+    }
     // Reserve a millisecond of headroom for same-clock-tick refreshes.
     s.generation = std.num.max(now + MAX_TTL_NS - 1_000_000, rejected + 1)
     save(target, mut s)
     CacheEntry { target: target.clone(), session: move s }
 }
 
+priv fn effective_target(target: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !target.is_empty() { return target.clone() }
+    resolve_default_target_org("") ?? ""
+}
+
 priv fn cached_session(mut provider: SessionProvider, target: str, lock_dir: str, rejected: i64) -> Session
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } fails { VaultError }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } fails { VaultError }
 {
     if !target.is_empty() && !valid_target(target) { fail .InvalidTarget }
+    let effective = effective_target(target)
+    if !effective.is_empty() && !valid_target(effective) { fail .InvalidTarget }
     let now = std.sys.Clock.wall().ns
-    if recall(mut provider, target, rejected, now) is .Some(hit) { return hit }
-    if keyring_hit(target, rejected, now) is .Some(item) {
-        return remember(mut provider, move item)
+    let memory_expired_jwt = false
+    match recall_state(mut provider, effective, rejected, now) {
+        .Hit(hit) => {
+            verify_env_org_pin(hit) catch {
+                e => { hit.wipe(); fail e }
+            }
+            return hit
+        },
+        .ExpiredJwt => { memory_expired_jwt = true },
+        .Miss => {}
     }
-    remember(mut provider, locked_session(target, lock_dir, rejected)?)
+    match check_keyring(effective, rejected, now) {
+        .Hit(item) => {
+            verify_env_org_pin(item.session) catch {
+                e => { item.session.wipe(); fail e }
+            }
+            return remember(mut provider, move item)
+        },
+        .ExpiredJwt => fail .Unauthorized,
+        .Miss => {
+            if memory_expired_jwt { fail .Unauthorized }
+        }
+    }
+    remember(mut provider, locked_session(effective, lock_dir, rejected)?)
 }
 
 /// Supply the host's local lock directory, not a repository-relative path.
@@ -170,7 +255,7 @@ pub fn SessionProvider.resolve(mut provider: SessionProvider, target: str, lock_
             s.wipe()
             fail .InvalidTarget
         }
-        if valid_org(target) && !matches_target(target, s) {
+        if (valid_org(target) || target.contains("@")) && !matches_target(target, s) {
             s.wipe()
             fail .InvalidSession
         }
@@ -179,12 +264,12 @@ pub fn SessionProvider.resolve(mut provider: SessionProvider, target: str, lock_
     cached_session(mut provider, target, lock_dir, -1)?
 }
 
-/// A 401 is never permission to silently switch from a CI identity to sf.
+/// A 401 is never permission to silently switch from a CI or JWT identity to sf.
 /// Pass the rejected session's generation; concurrent newer results are reused.
 pub fn SessionProvider.refresh_after_401(mut provider: SessionProvider, target: str,
     lock_dir: str, rejected: i64) -> Session
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } fails { VaultError }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } fails { VaultError }
 {
-    if rejected < 0 { fail .Unauthorized }
+    if rejected < 0 || std.sys.Env.var("BSF_ACCESS_TOKEN_FILE").is_some() { fail .Unauthorized }
     cached_session(mut provider, target, lock_dir, rejected)?
 }
