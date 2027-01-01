@@ -7,6 +7,7 @@ target=${2:-}
 if [[ -z $target ]]; then
     case "$(uname -sm)" in
         "Linux x86_64") target=linux-x64 ;;
+        "Linux aarch64"|"Linux arm64") target=linux-arm64 ;;
         "Darwin arm64") target=macos-arm64 ;;
         *) echo "Specify a supported release target" >&2; exit 2 ;;
     esac
@@ -21,26 +22,21 @@ build=$(mktemp -d)
 trap 'rm -rf "$build"' EXIT
 export BSF_HOME="$build/home" BLOOD_OBJ_CACHE=0
 exe="$build/$app"
-flags=(--release --lto=thin)
-run=("$exe")
+# Build on the target host: Blood's FFI checks reject cross-sysroot headers.
 case "$(uname -sm):$target" in
     "Linux x86_64:linux-x64") export BLOOD_CPU=x86-64-v3 ;;
     "Linux x86_64:linux-x64-baseline") export BLOOD_CPU=x86-64 ;;
-    "Linux x86_64:linux-arm64")
-        export BLOOD_CPU=generic BLOOD_DIRECT_LD=0
-        flags+=(--target aarch64-unknown-linux-gnu)
-        run=(qemu-aarch64 -L /usr/aarch64-linux-gnu "$exe")
-        ;;
+    "Linux aarch64:linux-arm64"|"Linux arm64:linux-arm64") export BLOOD_CPU=generic ;;
     "Darwin arm64:macos-arm64") export BLOOD_CPU=generic ;;
     *) echo "Unsupported host/target pair: $(uname -sm):$target" >&2; exit 2 ;;
 esac
 
-blood build "${flags[@]}" "$app.main" -o "$exe"
-"${run[@]}" --version | grep -F -- "$version"
-"${run[@]}" --help > "$build/help"
+blood build --release --lto=thin "$app.main" -o "$exe"
+"$exe" --version | grep -F -- "$version"
+"$exe" --help > "$build/help"
 test -s "$build/help"
 if [[ $app == bsf ]]; then
-    "${run[@]}" doctor --json | jq -e 'type == "object"' > /dev/null
+    "$exe" doctor --json | jq -e 'type == "object"' > /dev/null
 fi
 
 mkdir -p dist
