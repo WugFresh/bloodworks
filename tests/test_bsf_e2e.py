@@ -81,7 +81,7 @@ def lock_private_file(path: Path) -> None:
 def loosen_private_file(path: Path) -> None:
     if os.name == "nt":
         subprocess.run(
-            ["icacls.exe", str(path), "/inheritance:e"],
+            ["icacls.exe", str(path), "/grant", "*S-1-1-0:(R)"],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
     else:
@@ -298,6 +298,7 @@ def test_verified_cli_binding_and_private_state(host):
         assert "(I)" not in acl
     else:
         assert sealed_file.stat().st_mode & 0o7777 == 0o600
+        assert (state_root(root) / "cache.db").stat().st_mode & 0o7777 == 0o600
         assert verified_dir.stat().st_mode & 0o7777 == 0o700
         assert state_root(root).stat().st_mode & 0o7777 == 0o700
     assert all(b"synthetic-only" not in p.read_bytes() for p in verified_dir.iterdir() if p.is_file())

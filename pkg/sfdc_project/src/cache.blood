@@ -210,12 +210,13 @@ pub fn cache_get(scope: CacheScope, object: str, now_s: i64, ttl_s: i64) -> Opti
     params.push(.Int(now_s))
     let .Some(path) = schema_cache_path() else { return .None }
     if !std.sys.Fs.exists(path)? { return .None }
-    provide { sql.sqlite.Open(path, busy_ms: 5000) } {
+    let body_opt = provide { sql.sqlite.Open(path, busy_ms: 5000) } {
         init_schema_cache()?
-        let row = sql.scalar_opt<str>("SELECT projection FROM schema_v1 WHERE $SCOPE_MATCH AND sobject=? AND fetched_at > ? AND fetched_at <= ?", params)?
-        let .Some(body) = row else { return .None }
-        parse_describe(object, body)
+        sql.scalar_opt<str>("SELECT projection FROM schema_v1 WHERE $SCOPE_MATCH AND sobject=? AND fetched_at > ? AND fetched_at <= ?", params)?
     }
+    tighten_sqlite_sidecars(path)
+    let .Some(body) = body_opt else { return .None }
+    parse_describe(object, body)
 }
 
 @derive(sql.Row)
@@ -240,6 +241,7 @@ pub fn cache_edges(scope: CacheScope, now_s: i64, ttl_s: i64, hidden_by_object: 
         init_schema_cache()?
         sql.query_as<CachedObject>("SELECT sobject, projection FROM schema_v1 WHERE $SCOPE_MATCH AND fetched_at > ? AND fetched_at <= ? ORDER BY sobject", params)?
     }
+    tighten_sqlite_sidecars(path)
     let edges: Vec<Relationship> = []
     for row in rows {
         let .Some(desc) = parse_describe(row.sobject, row.projection) else { continue }
@@ -262,6 +264,7 @@ pub fn cache_invalidate(scope: CacheScope, object: str)
         init_schema_cache()?
         let _ = sql.exec("DELETE FROM schema_v1 WHERE $SCOPE_MATCH AND sobject=?", params)?
     }
+    tighten_sqlite_sidecars(path)
 }
 
 pub fn cache_on_error(scope: CacheScope, object: str, sf_code: str)

@@ -17,8 +17,9 @@ ORIGIN = "https://unit.sandbox.my.salesforce.com"
 
 
 def respond(body, status=200):
-    print(body if isinstance(body, str) else json.dumps(body))
-    print(status, end="")
+    payload = body if isinstance(body, str) else json.dumps(body)
+    sys.stdout.buffer.write(payload.encode("utf-8") + f"\n{status}".encode("ascii"))
+    sys.stdout.buffer.flush()
     sys.exit()
 
 
