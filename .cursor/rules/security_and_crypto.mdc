@@ -1,0 +1,23 @@
+---
+description: Deny unreviewed crypto, FFI and secret exposure
+alwaysApply: true
+---
+
+- Require `crypto.awslc` and `tls.awslc` at the networked application root;
+  use TLS 1.3 with verified hostnames and trusted roots. No fallback to the
+  pure-Blood `crypto.Unaudited` or `tls.Unaudited` outside isolated tests.
+  Never use `std.crypto` as the production provider. Do not add unused FFI
+  to offline programs. Fail closed if the required backend is unavailable.
+- [Upstream 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
+  calls even the Blood bindings unaudited and warns against production use.
+  AWS-LC does not confer an audit on the shims. Block production credentials
+  and deployment pending review. Do not claim FIPS compliance.
+- Minimize `caps`, `Grant`, `allow_ffi` and callback lists. Review native
+  dependencies and pinned archives before accepting changes. FFI has process
+  privileges. Never pipe a network response to a shell.
+- Use `std.Redacted<T>` across boundaries. Expose only at an authorized sink.
+  Never log, persist in plaintext, echo, return in errors or include in fixtures
+  any token, authorization header, private key, callback URL or auth URL.
+  Keep credentials out of SQLite. Redaction is not encryption or memory wiping.
+- For tests use synthetic data, memory services and stub HTTP responses. Never
+  mutate a real org or a user's CLI configuration to prove a change.

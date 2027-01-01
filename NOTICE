@@ -1,0 +1,24 @@
+Wug Fresh native application suite, including Bloodforce (bsf)
+Copyright 2027 Wug Fresh
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+Bloodforce is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Salesforce, Inc.
+Salesforce and its product names are trademarks of their respective owners.
+They are used nominatively to describe interoperability. No trademark rights
+are granted by the Apache License, Version 2.0, Section 6.
+
+Clean-room interoperability references (not bundled code):
+  Salesforce CLI (https://github.com/salesforcecli/cli) and Salesforce
+  open-source libraries including https://github.com/forcedotcom/sfdx-core
+  and https://github.com/forcedotcom/source-deploy-retrieve (Apache-2.0).
+
+Build tool and runtime:
+  Blood 0.0.30 (https://github.com/anomalyco/blood), MIT, Copyright (c)
+  2026 Anomaly. See THIRD_PARTY_NOTICES.md.
+
+Cryptography policy for future networked builds:
+  Require crypto.awslc and tls.awslc over pure-Blood *.Unaudited providers.
+  AWS-LC (https://github.com/aws/aws-lc) includes Apache-2.0 and ISC
+  components; its upstream license and additional notices apply when linked.
+  Blood 0.0.30's bindings are pre-audit. Upstream warns against production
+  use. The bootstrap does not link these AWS-LC providers.

@@ -1,0 +1,20 @@
+---
+description: Compiler-checked Blood 0.0.30 syntax and package pitfalls
+globs: "**/*.blood"
+alwaysApply: false
+---
+
+- Use `namespace bsf` in app sources, `entry: "bsf.main"` and `src: "src"` in
+  `Package { ... }`. The compiler looks for `pub fn main()`; return `u8` for
+  an exit status. `std.os.args()` excludes the program name; `Env.arg(0)`
+  is the first user argument. Both require `std.sys.Env`.
+- Explicitly declare `needs { ... }` then `fails { ... }`. Propagate with
+  `?`. Write `if value is .Some(x) { ... }`, not `if let`. Guard lengths
+  before indexing. Do not return a view of a local or rebind a live borrow.
+- `cli`, `std.json`, `std.sim` are in the standard store. Fetched packages
+  like `http.tls` and `sql.sqlite` need distinct `.Blood` dependencies.
+  Check `blood pkg search`, `blood show --sig` and `blood guide packages`.
+- Unit tests can `provide { std.sys.Env.Test, std.sys.Stdio.Capture }` and
+  assert exact stdout and stderr. `blood test --all-reaching` includes tests
+  otherwise skipped by change selection. No entryless root `blood build`.
+- Consult `.cursor/skills/blood/SKILL.md` for examples and verification.

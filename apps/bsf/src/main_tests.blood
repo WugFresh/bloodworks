@@ -1,0 +1,48 @@
+namespace bsf
+
+layer Harness = { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs }
+
+test "version does not initialize state" {
+    provide { Harness } {
+        std.sys.Env.Test.set("BSF_HOME", "scratch")
+        assert run(["--version"])? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "bsf 0.1.0\n"
+        assert !std.sys.Fs.exists("scratch")?
+    }
+}
+
+test "doctor emits only the bootstrap JSON line" {
+    provide { Harness } {
+        std.sys.Env.Test.push_arg("doctor")
+        std.sys.Env.Test.push_arg("--json")
+        assert main()? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"name\":\"bsf\",\"version\":\"0.1.0\",\"mode\":\"bootstrap\"}\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "unknown arguments fail without echoing input" {
+    provide { Harness } {
+        assert run(["--version", "unexpected"])? == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "bsf: invalid arguments; see bsf --help\n"
+    }
+}
+
+test "explicit home initializes WAL storage idempotently" {
+    provide { Harness } {
+        std.sys.Env.Test.set("BSF_HOME", "scratch")
+        assert run(["doctor", "--json"])? == 0
+        assert run(["doctor", "--json"])? == 0
+        assert std.sys.Fs.exists("scratch/state.db")?
+    }
+}
+
+test "empty home is rejected without writing to the working directory" {
+    provide { Harness } {
+        std.sys.Env.Test.set("BSF_HOME", "")
+        assert run(["doctor", "--json"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"error\":\"state_init_failed\"}\n"
+        assert !std.sys.Fs.exists("state.db")?
+    }
+}

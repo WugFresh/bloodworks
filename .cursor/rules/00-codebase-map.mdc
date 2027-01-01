@@ -1,0 +1,15 @@
+---
+description: Where native apps, shared packages and tooling live
+alwaysApply: true
+---
+
+- `workspace.blood` pins 0.0.30 and discovers `apps/*` and `pkg/*`. `package.lock`
+  records fetched dependency identities and authority; use `blood pkg lock`.
+- `apps/bsf` is Bloodforce, an independent Salesforce CLI bootstrap. Its binary is
+  `bsf` / `bsf.exe`. Each executable owns `VERSION`, `package.blood` and `src/`.
+- `pkg/` hosts shared libraries. `ops/toolchain/` installs the pinned compiler.
+  `python3 ops/scaffold/new_app.py hello` creates a member, not a release.
+- `AGENTS.md` indexes all rules. Update it with any rule change; keep `CLAUDE.md`
+  exactly `@AGENTS.md`. Update the README when a command or setup step changes.
+- Read the actual manifests, run `blood map` and inspect `blood show --sig` before
+  assuming a planned API is implemented.
