@@ -172,6 +172,12 @@ On Ubuntu, install `dbus-daemon gnome-keyring libsecret-tools`, `pytest` and
 The suite simulates `sf` and the curl wire boundary and starts a disposable
 Secret Service. No org, login or access to your desktop keyring is required.
 
+For reproducible Linux client measurements, see the [loopback benchmark
+suite](ops/bench/README.md). It compares the official CLI with and without
+`jq`, Bloodforce CLI and persistent MCP using only synthetic local fixtures.
+Its separate personal Developer Edition seed generator is for functional
+verification only, never benchmarking.
+
 ### Historical bootstrap startup snapshot
 
 Linux x64 VM, thin-LTO release, 5,081,784 bytes. For each command, 31 new

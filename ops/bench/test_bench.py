@@ -1,0 +1,78 @@
+"""Offline guardrails for the measurement contract. No org or installed CLI."""
+
+import http.client
+import json
+import subprocess
+import shutil
+
+import pytest
+
+from fixtures import BASE, ROWS, SIGNALS, SOQL, describe, log_template, serve, tokens
+from run import ARMS, MIX, summarize
+from workloads import EXPECTED, answer, setup
+
+
+def test_fixture_sizes_and_log_budget():
+    for obj in ("Account", "Bench__c"):
+        data = describe(obj)
+        names = {f["name"] for f in data["fields"]}
+        assert len(names) == 500
+        assert sum(n.startswith("Deprecated_") for n in names) == 100
+        assert any(f["picklistValues"] for f in data["fields"])
+        assert any(f["referenceTo"] for f in data["fields"]) and data["childRelationships"]
+    log = log_template()
+    for marker in ("", "bsf_" + "0123456789abcdef01234567", "bsf_" + "f" * 24):
+        output = log(marker)
+        assert tokens(output) == 15000
+        assert all(signal in output for signal in SIGNALS)
+        assert all(event in output for event in ("HEAP_ALLOCATE", "STATEMENT_EXECUTE", "CODE_UNIT_STARTED"))
+
+
+def test_real_loopback_paging_and_oracle_rejects_lost_children():
+    with serve() as (_, port):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            conn.request("GET", BASE + "/query?q=" + SOQL.replace(" ", "+"))
+            first = json.load(conn.getresponse())
+            assert not first["done"]
+            conn.request("GET", first["nextRecordsUrl"])
+            second = json.load(conn.getresponse())
+            assert second["done"] and first["records"] + second["records"] == ROWS
+            conn.request("GET", "/unknown")
+            assert conn.getresponse().status == 400
+        finally:
+            conn.close()
+    rows = first["records"] + second["records"]
+
+    def value():
+        return answer("query", "sf", [json.dumps(dict(status=0, result=dict(records=rows)))])
+
+    assert value() == EXPECTED["query"]
+    rows[147]["Contacts"]["records"].clear()
+    assert value() != EXPECTED["query"]
+
+
+def test_environment_and_socket_fence(tmp_path, monkeypatch):
+    for key in ("SF_TARGET_ORG", "SF_ACCESS_TOKEN", "BSF_PROD_WRITES", "NODE_OPTIONS", "HTTPS_PROXY"):
+        monkeypatch.setenv(key, "do-not-inherit")
+    sf, bsf = setup(tmp_path, 54321)
+    assert "do-not-inherit" not in [*sf.values(), *bsf.values()]
+    assert sf["SF_ORG_INSTANCE_URL"] == "http://127.0.0.1:54321"
+    if shutil.which("node"):
+        # Wrong loopback port only: even a broken guard can't contact a real org.
+        child = subprocess.run(["node", "-e", "require('net').connect(54320,'127.0.0.1')"],
+                               env=sf, capture_output=True)
+        assert child.returncode and b"Non-fixture connection blocked" in child.stderr
+
+
+def test_session_charges_cold_and_discovery_once():
+    assert sum(MIX.values()) == 50
+    samples = {}
+    for arm in ARMS:
+        for task in [*MIX, "first", "miss"]:
+            ms = {"first": 11, "miss": 5}.get(task, 1)
+            samples[arm + "." + task] = [dict(ms=ms, output=10, filter=int(arm == "jq"),
+                                                requests=1, connections=0)]
+    result = summarize(samples, {k: [42] for k in samples}, 123)["session"]
+    assert [result[arm]["p50"] for arm in ARMS] == [50, 50, 54, 64]
+    assert [result[arm]["tokens"] for arm in ARMS] == [500, 550, 500, 623]
