@@ -4,11 +4,13 @@ namespace bsf
 // lifetime of an older Organization response.
 const IDENTITY_TTL_S: i64 = 300
 
-@derive(sql.Row)
+@derive(std.Json)
 struct VerifiedIdentity {
     binding: str
     org_id: str
     tier: str
+    @std.Json(omit_empty)
+    edition: str = ""
     api_version: str
     user_id: str = ""
     checked_at: i64
@@ -16,7 +18,9 @@ struct VerifiedIdentity {
 }
 
 // MCP has one active target and keeps only the last verified session.
-// The one-shot CLI shares non-credential metadata across local processes.
+// The one-shot CLI shares non-credential metadata across local processes
+// via 0600 (POSIX) / owner-only DACL (Windows) atomic HMAC-sealed flat files
+// (`verified/<binding-32hex>.json`).
 struct Identities {
     persistent: bool = false
     current: Option<VerifiedIdentity> = .None
@@ -28,11 +32,20 @@ fn valid_principal(user: str) -> bool {
     true
 }
 
+priv fn valid_binding_hex(key: str) -> bool {
+    if key.len() != 64 { return false }
+    for i in 0..64 {
+        let b = key.byte(i)
+        if !std.text.is_ascii_digit(b) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
 fn identity_seal(session: wug_vault.Session, row: VerifiedIdentity) -> Option<str>
     needs { sfdc_core.Gateway }
 {
     sfdc_core.Gateway.identity_tag(session,
-        "row\n${row.org_id}\n${row.tier}\n${row.user_id}\n${row.api_version}\n${row.checked_at}")
+        "row\n${row.org_id}\n${row.tier}\n${row.edition}\n${row.user_id}\n${row.api_version}\n${row.checked_at}")
 }
 
 fn verified_org(session: wug_vault.Session, row: VerifiedIdentity, key: str, now: i64)
@@ -50,103 +63,190 @@ fn verified_org(session: wug_vault.Session, row: VerifiedIdentity, key: str, now
         _ => return .None
     }
     if row.seal != identity_seal(session, row)? { return .None }
-    .Some(.{ id: row.org_id.clone(), tier })
+    .Some(.{ id: row.org_id.clone(), tier, edition: row.edition.clone() })
 }
 
-// Keep state separate from optional BSF_HOME (which can be project-local)
-// and from schema eviction. Never repair permissions on an existing file.
-// If the host cannot attest POSIX mode bits, use live verification instead.
-fn identity_path(state: str, create: bool) -> Option<str> needs { std.sys.Fs } {
-    if !std.path.is_abs_in(std.path.host_flavor(), state) || std.os.target() is .Windows { return .None }
-    let dir = std.path.join_in(std.path.host_flavor(), state, "verified")
-    if create {
-        std.sys.Fs.make_dir_all(state) ?? return .None
-        if !(std.sys.Fs.exists(dir) ?? return .None) {
-            std.sys.Fs.create_dir_mode(dir, 0o700) ?? return .None
+priv fn win_system32_tool(leaf: str) -> Option<str> needs { std.sys.Env } {
+    let root = std.sys.Env.var_non_empty("SystemRoot")
+        ?? (std.sys.Env.var_non_empty("WINDIR") ?? "C:\\Windows")
+    if root.is_empty() || root.contains("\0") || !std.path.is_fully_qualified_win(root) { return .None }
+    if root.replace("\\", "/").split("/").contains("..") { return .None }
+    .Some(std.path.join_in(.Windows, std.path.join_in(.Windows, root, "System32"), leaf))
+}
+
+priv fn win_extract_sid(csv: str) -> Option<str> {
+    for raw_line in csv.split_views("\n") {
+        let line = std.text.trim(raw_line)
+        if line.is_empty() { continue }
+        if !line.starts_with("\"") || !line.ends_with("\"") { return .None }
+        let sep = line.find("\",\"") ?? return .None
+        if sep <= 1 || sep + 3 >= line.len() - 1 { return .None }
+        let sid = line[sep + 3 .. line.len() - 1].clone()
+        if !sid.starts_with("S-1-") || sid.len() < 6 || sid.len() > 128 { return .None }
+        for i in 4..sid.len() {
+            let b = sid.byte(i)
+            if !std.text.is_ascii_digit(b) && b != 45 { return .None }
         }
+        return .Some(sid)
     }
-    let base = std.sys.Fs.stat(state) ?? return .None
-    if !(base.kind is .Dir) || (base.mode & 0o022) != 0 { return .None }
-    let parent = std.sys.Fs.stat(dir) ?? return .None
-    if !(parent.kind is .Dir) || (parent.mode & 0o7777) != 0o700 { return .None }
-    let path = std.path.join_in(std.path.host_flavor(), dir, "state.db")
-    let how = if create { std.sys.OpenHow.ReadWriteCreateNoFollow } else { std.sys.OpenHow.ReadWriteNoFollow }
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o600) ?? return .None
-    defer std.sys.Fs.close_quiet(move fd)
-    let st = std.sys.Fs.stat_fd(fd) ?? return .None
-    if !(st.kind is .File) || (st.mode & 0o7777) != 0o600 || st.nlink != 1 { return .None }
-    for ext in ["-wal", "-shm", "-journal"] {
-        let side = "$path$ext"
-        if std.sys.Fs.exists(side) ?? return .None {
-            let info = std.sys.Fs.stat(side) ?? return .None
-            if !(info.kind is .File) || info.nlink != 1 { return .None }
+    .None
+}
+
+// On Windows, apply owner-only NTFS DACL (`icacls /inheritance:r`) once when
+// `verified\` is created so every child `*.json` inherits `(OI)(CI)F` and
+// subsequent warm reads/writes run in < 1 ms with zero subprocess spawns.
+priv fn win_lock_verified_dir(dir: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    if !std.sys.allows_native_spawn() { return true }
+    let .Some(whoami) = win_system32_tool("whoami.exe") else { return false }
+    let wcmd = std.sys.command(whoami)
+    for a in ["/user", "/fo", "csv", "/nh"] { std.sys.arg(mut wcmd, a) }
+    wcmd.stderr = .Null
+    std.sys.timeout(mut wcmd, 5_000_000_000)
+    let wout = std.sys.Process.run_status(wcmd) ?? return false
+    wout.stderr.zeroize()
+    if wout.timed_out || !(wout.status is .Code { code: 0 }) {
+        wout.stdout.zeroize()
+        return false
+    }
+    let sid_opt = win_extract_sid(wout.stdout)
+    wout.stdout.zeroize()
+    let .Some(sid) = sid_opt else { return false }
+    let .Some(icacls) = win_system32_tool("icacls.exe") else { return false }
+    let icmd = std.sys.command(icacls)
+    for a in [dir.clone(), "/inheritance:r", "/grant:r",
+        "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*$sid:(OI)(CI)F"] {
+        std.sys.arg(mut icmd, a)
+    }
+    icmd.stdout = .Null
+    icmd.stderr = .Null
+    std.sys.timeout(mut icmd, 5_000_000_000)
+    let iout = std.sys.Process.run_status(icmd) ?? return false
+    iout.stdout.zeroize()
+    iout.stderr.zeroize()
+    !iout.timed_out && (iout.status is .Code { code: 0 })
+}
+
+// Create `state_dir()` and `verified/` with 0700 mode on POSIX (tolerating
+// `umask 0002` on outer `~/.cache`) and owner-only NTFS DACL on Windows, and
+// never repair/overwrite an existing file whose POSIX mode bits or links changed.
+fn verified_file_path(state: str, key: str, create: bool) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let flavor = std.path.host_flavor()
+    if !valid_binding_hex(key) || !std.path.is_abs_in(flavor, state) { return .None }
+    let dir = std.path.join_in(flavor, state, "verified")
+    let acl_marker = std.path.join_in(flavor, dir, ".acl_v1")
+    if create {
+        if !sfdc_project.ensure_private_dir(state) || !sfdc_project.ensure_private_dir(dir) {
+            return .None
         }
+        if std.os.windows() && !(std.sys.Fs.exists(acl_marker) ?? false) {
+            if !win_lock_verified_dir(dir) {
+                return .None
+            }
+            let _ = sfdc_project.write_private_durable(acl_marker, std.bytes.of_str("1\n"))
+        }
+    } else {
+        if !(std.sys.Fs.exists(dir) ?? false) { return .None }
+        if std.os.windows() && !(std.sys.Fs.exists(acl_marker) ?? false) { return .None }
+    }
+    let base = std.sys.Fs.lstat(state) ?? return .None
+    if !(base.kind is .Dir) { return .None }
+    let parent = std.sys.Fs.lstat(dir) ?? return .None
+    if !(parent.kind is .Dir) { return .None }
+    if !(std.os.target() is .Windows) {
+        if base.mode != 0 && (base.mode & 0o002) != 0 { return .None }
+        if parent.mode != 0 && (parent.mode & 0o7777) != 0o700 { return .None }
+    }
+    let path = std.path.join_in(flavor, dir, "${key[0..32]}.json")
+    if std.sys.Fs.exists(path) ?? false {
+        let st = std.sys.Fs.lstat(path) ?? return .None
+        if !(st.kind is .File) { return .None }
+        if !(std.os.target() is .Windows) && st.mode != 0 {
+            if (st.mode & 0o7777) != 0o600 || st.nlink != 1 { return .None }
+        }
+    } else if !create {
+        return .None
     }
     .Some(path)
 }
 
-priv fn read_identity(path: str, key: str) -> Option<VerifiedIdentity>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error }
-{
-    provide { sql.sqlite.Open(path, busy_ms: 500) } {
-        sql.query_opt<VerifiedIdentity>(
-            "SELECT binding,org_id,tier,api_version,user_id,checked_at,seal FROM verified_v1 WHERE binding=?",
-            [sql.Val.Text(key.clone())])?
+priv fn read_verified_file(path: str, key: str) -> Option<VerifiedIdentity> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) ?? return .None
+    let text = bytes.to_str() ?? return .None
+    let row = std.json.decode<VerifiedIdentity>(text) ?? return .None
+    if row.binding != key { return .None }
+    .Some(row)
+}
+
+priv fn sweep_expired_verified(dir: str, now_s: i64) needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return }
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") || entry.name.len() != 37 { continue }
+        let file = std.path.join_in(std.path.host_flavor(), dir, entry.name)
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(file, 4096) else { continue }
+        let .Ok(text) = try bytes.to_str() else { continue }
+        if (try std.json.decode<VerifiedIdentity>(text)) is .Ok(existing) {
+            if now_s - existing.checked_at >= IDENTITY_TTL_S {
+                std.sys.Fs.remove(file) ?? ()
+            }
+        }
     }
 }
 
-priv fn write_identity(path: str, row: VerifiedIdentity)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error }
-{
-    provide { sql.sqlite.Open(path, busy_ms: 500) } {
-        sql.Db.exec_script(r#"CREATE TABLE IF NOT EXISTS verified_v1 (
-            binding TEXT PRIMARY KEY, org_id TEXT NOT NULL, tier TEXT NOT NULL,
-            api_version TEXT NOT NULL, user_id TEXT NOT NULL, checked_at INTEGER NOT NULL,
-            seal TEXT NOT NULL
-        );"#)?
-        let _ = sql.exec("DELETE FROM verified_v1 WHERE checked_at <= ?",
-            [sql.Val.Int(row.checked_at - IDENTITY_TTL_S)])?
-        let _ = sql.exec("INSERT OR REPLACE INTO verified_v1 (binding,org_id,tier,api_version,user_id,checked_at,seal) VALUES (?,?,?,?,?,?,?)",
-            [sql.Val.Text(row.binding.clone()), sql.Val.Text(row.org_id.clone()), sql.Val.Text(row.tier.clone()),
-            sql.Val.Text(row.api_version.clone()), sql.Val.Text(row.user_id.clone()), sql.Val.Int(row.checked_at),
-            sql.Val.Text(row.seal.clone())])?
+// Atomic durable write with monotonic `checked_at` compare-and-set so a slower
+// concurrent CLI process never overwrites a newer verified record.
+priv fn write_verified_file(state: str, path: str, row: VerifiedIdentity) needs { std.sys.Fs } {
+    let dir = std.path.join_in(std.path.host_flavor(), state, "verified")
+    sweep_expired_verified(dir, row.checked_at)
+    if std.sys.Fs.exists(path) ?? false {
+        if read_verified_file(path, row.binding) is .Some(existing) {
+            if existing.checked_at > row.checked_at { return }
+        }
     }
+    let _ = sfdc_project.write_private_durable(path, std.bytes.of_str(std.json.encode(row)))
 }
 
-priv fn remove_binding(path: str, key: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error }
-{
-    provide { sql.sqlite.Open(path, busy_ms: 500) } {
-        let _ = sql.exec("DELETE FROM verified_v1 WHERE binding=?", [sql.Val.Text(key.clone())])?
+fn clear_all_verified(state: str) -> u64 needs { std.sys.Fs } {
+    if state.is_empty() { return 0 }
+    let dir = std.path.join_in(std.path.host_flavor(), state, "verified")
+    if !(std.sys.Fs.exists(dir) ?? false) { return 0 }
+    let .Ok(entries) = try std.sys.Fs.list(dir) else { return 0 }
+    let removed = 0u64
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") { continue }
+        let path = std.path.join_in(std.path.host_flavor(), dir, entry.name)
+        if (try std.sys.Fs.remove(path)).is_ok() { removed += 1 }
     }
+    removed
 }
 
 fn forget_identity(mut cache: Identities, state: str, key: str)
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 {
     cache.current = .None
     if key.is_empty() { return }
-    let .Some(path) = identity_path(state, false) else { return }
-    remove_binding(path, key) ?? ()
+    let .Some(path) = verified_file_path(state, key, false) else { return }
+    std.sys.Fs.remove(path) ?? ()
 }
 
 fn recall_identity(cache: Identities, state: str, key: str) -> Option<VerifiedIdentity>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process }
 {
     if key.is_empty() { return .None }
     if !cache.persistent { return cache.current.clone() }
-    let path = identity_path(state, false)?
-    read_identity(path, key) ?? .None
+    let path = verified_file_path(state, key, false)?
+    read_verified_file(path, key)
 }
 
 fn remember_identity(mut cache: Identities, state: str, session: wug_vault.Session, move row: VerifiedIdentity)
-    needs { sfdc_core.Gateway, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { sfdc_core.Gateway, std.sys.Env, std.sys.Fs, std.sys.Process }
 {
     if row.binding.is_empty() || row.checked_at < 0 || row.tier == "unknown" { return }
     row.seal = identity_seal(session, row) ?? return
     if cache.persistent {
-        let .Some(path) = identity_path(state, true) else { return }
-        write_identity(path, row) ?? ()
+        let .Some(path) = verified_file_path(state, row.binding, true) else { return }
+        write_verified_file(state, path, row)
     } else {
         cache.current = .Some(move row)
     }

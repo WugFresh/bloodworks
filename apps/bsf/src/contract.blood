@@ -1,17 +1,178 @@
 namespace bsf
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct OrgView {
+    id: str,
+    tier: str,
+    read_only: bool,
+    @std.Json(omit_empty)
+    edition: str = "",
+}
+
+@derive(std.Json)
+priv struct SuccessWire {
+    ok: bool = true,
+    v: str = "bsf/1",
+    org: Option<OrgView>,
+    data: std.json.Value,
+    meta: wug_cli.Meta,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ErrorWire {
+    code: str,
+    sf_code: Option<str> = .None,
+    message: str,
+    retryable: bool,
+    span: Option<wug_cli.Span> = .None,
+    did_you_mean: Vec<str> = [],
+    next: Vec<str> = [],
+    @std.Json(omit_empty)
+    details: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+priv struct FailureWire {
+    ok: bool = false,
+    v: str = "bsf/1",
+    org: Option<OrgView>,
+    error: ErrorWire,
+    meta: wug_cli.Meta,
+}
+
+// Share the exact compact bsf/1 bytes across CLI stdout and MCP while
+// supporting optional org.edition and validated shell-safe next[] commands.
+struct Reply {
+    json: str,
+    status: u8,
+    code: str = "",
+    base: wug_cli.Response,
+}
+
+fn Reply.compact(reply: Reply) -> str { reply.json.clone() }
+fn Reply.compact_len(reply: Reply) -> u64 { reply.json.len() }
+fn Reply.exit_code(reply: Reply) -> u8 { reply.status }
+fn Reply.session_expired(reply: Reply) -> bool { reply.status == 3 && reply.code == "E_SESSION" }
+
+fn Reply.emit(reply: Reply, format: wug_cli.Format) -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let interactive = (format == .Auto || format == .AutoAscii) && std.sys.Stdio.is_tty(1)
+    if interactive || format is .HelpText { .. } | .HelpJson { .. } {
+        return reply.base.emit(format)?
+    }
+    if (format == .Jsonl || format == .JsonlBounded || format == .JsonlAscii || format == .JsonlBoundedAscii)
+        && reply.status == 0 {
+        return reply.base.emit(format)?
+    }
+    let text = match format {
+        .Json => "${std.json.format_pretty(reply.json) ?? reply.json.clone()}\n",
+        .JsonAscii => {
+            let pretty = std.json.format_pretty_with(reply.json, .{ escape_non_ascii: true })
+                ?? wug_cli.escape_json_ascii(reply.json)
+            "$pretty\n"
+        },
+        .CompactAscii | .AutoAscii | .JsonlAscii | .JsonlBoundedAscii =>
+            "${wug_cli.escape_json_ascii(reply.json)}\n",
+        _ => "${reply.json}\n",
+    }
+    std.sys.Stdio.write_out(text)?
+    reply.status
+}
+
+fn wrap_response(move base: wug_cli.Response, code: str = "") -> Reply {
+    let json = base.compact()
+    let status = base.exit_code()
+    let resolved_code = if !code.is_empty() {
+        code.clone()
+    } else if base.session_expired() {
+        "E_SESSION"
+    } else {
+        ""
+    }
+    Reply { json, status, code: resolved_code, base }
+}
+
 // Only public identity and policy reach handlers. Bearers stay in the
 // transport layer, never in a printable context or a command response.
 struct Context {
     org: wug_cli.Org
+    edition: str = ""
     lens: sfdc_project.Lens
     scope: sfdc_project.CacheScope
     root: str
     alias: str
+    state: str = ""
 }
 
-fn ok(ctx: Context, move data: std.json.Value, move meta: wug_cli.Meta) -> wug_cli.Response {
-    wug_cli.success(.Some(ctx.org.clone()), move data, move meta)
+fn org_view(ctx: Context) -> OrgView {
+    OrgView {
+        id: ctx.org.id.clone(),
+        tier: ctx.org.tier.clone(),
+        read_only: ctx.org.read_only,
+        edition: ctx.edition.clone(),
+    }
+}
+
+fn success_none(move data: std.json.Value, move meta: wug_cli.Meta) -> Reply {
+    wrap_response(wug_cli.success(.None, move data, move meta))
+}
+
+fn ok(ctx: Context, move data: std.json.Value, move meta: wug_cli.Meta) -> Reply {
+    let base = wug_cli.success(.Some(ctx.org.clone()), data.clone(), meta.clone())
+    if ctx.edition.is_empty() {
+        return wrap_response(move base)
+    }
+    let json = std.json.encode(SuccessWire { org: .Some(org_view(ctx)), data, meta })
+    Reply { json, status: 0, base }
+}
+
+fn custom_failure(
+    kind: wug_cli.FailureKind,
+    org: Option<OrgView>,
+    base_org: Option<wug_cli.Org>,
+    code: str,
+    message: str,
+    sf_code: Option<str> = .None,
+    span: Option<wug_cli.Span> = .None,
+    did_you_mean: Vec<str> = [],
+    next: Vec<str> = [],
+    details: Option<std.json.Value> = .None,
+    meta: wug_cli.Meta = .{},
+) -> Reply {
+    let final_code = match kind {
+        .Unknown => "OUTCOME_UNKNOWN",
+        .Partial => "PARTIAL_FAILURE",
+        .Handoff => "HANDOFF_TO_SF",
+        _ => code.clone(),
+    }
+    let retryable = kind is .Network | .Timeout | .RateLimit | .Server
+    let base = wug_cli.failure(kind, base_org.clone(), .{
+        code: final_code.clone(),
+        message: message.clone(),
+        sf_code: sf_code.clone(),
+        span: span.clone(),
+        did_you_mean: did_you_mean.clone(),
+        details: details.clone(),
+    }, meta.clone())
+    let wire = FailureWire {
+        org: org.clone(),
+        error: ErrorWire {
+            code: final_code.clone(),
+            sf_code: sf_code.clone(),
+            message: message.clone(),
+            retryable,
+            span: span.clone(),
+            did_you_mean: did_you_mean.clone(),
+            next: next.clone(),
+            details: details.clone(),
+        },
+        meta: meta.clone(),
+    }
+    Reply { json: std.json.encode(wire), status: kind.exit_code(), code: final_code, base }
 }
 
 fn kind_for(exit: u8) -> wug_cli.FailureKind {
@@ -21,42 +182,216 @@ fn kind_for(exit: u8) -> wug_cli.FailureKind {
         4 => .Safety
         5 => .Schema
         6 => .Network
-        8 => .Partial
+        8 => .Compile
         10 => .Handoff
         77 => .Unknown
         _ => .Server
     }
 }
 
-fn diagnostic(exit: u8, code: str) -> wug_cli.Diagnostic {
-    let message = match exit {
+fn diagnostic_message(exit: u8, code: str) -> str {
+    if code == "E_DNS" { return "DNS lookup failed for Salesforce host." }
+    if code == "E_TLS" { return "TLS handshake or certificate verification failed." }
+    if code == "E_CONNECT" { return "TCP connection to Salesforce host failed." }
+    if code == "E_SF_NOT_FOUND" { return "Salesforce CLI (sf) was not found on trusted PATH or BSF_SF_BIN." }
+    if code == "E_SF_AUTH_REQUIRED" { return "Target org is not authenticated in sf; authenticate the alias or check sf org list." }
+    if code == "E_SF_TIMEOUT" { return "Timed out waiting for sf session bridge; check connectivity or increase BSF_SF_TIMEOUT_MS." }
+    if code == "E_SESSION_CACHE" { return "Invalid BSF_SESSION_CACHE mode; expected auto, keyring, or none." }
+    if code == "E_LENS_REQUIRED" { return "BSF_REQUIRE_LENS=1 requires a bloodforce.toml lens." }
+    if code == "E_MCP_READ_ONLY" { return "MCP server is running in --read-only mode." }
+    match exit {
         2 => "Check command arguments and project configuration."
         3 => "Check the selected session, permissions and Salesforce origin."
         4 => "Access denied by the org or host policy."
         5 => "Check the schema and record identifiers."
         6 => "Check connectivity, TLS and proxy settings."
-        8 => "One or more items failed."
+        8 => "Validation or compilation failed."
         10 => "This operation requires sf."
         77 => "Reconcile the journaled intent before resubmitting."
         _ => "Unexpected Salesforce response."
     }
-    wug_cli.Diagnostic { code: code.clone(), message }
 }
 
-fn issue(exit: u8, code: str) -> wug_cli.Response {
-    wug_cli.failure(kind_for(exit), .None, diagnostic(exit, code), .{})
+fn issue(exit: u8, code: str) -> Reply {
+    custom_failure(kind_for(exit), .None, .None, code, diagnostic_message(exit, code))
 }
 
-fn problem(ctx: Context, exit: u8, code: str) -> wug_cli.Response {
-    wug_cli.failure(kind_for(exit), .Some(ctx.org.clone()), diagnostic(exit, code), .{})
+fn issue_with_span(exit: u8, code: str, span: wug_cli.Span) -> Reply {
+    custom_failure(kind_for(exit), .None, .None, code, diagnostic_message(exit, code), .None, .Some(span.clone()))
 }
 
-fn failed(ctx: Context, reply: sfdc_core.Response) -> wug_cli.Response {
-    let diag = diagnostic(reply.exit, reply.code)
-    if !reply.intent_id.is_empty() {
-        diag.details = try std.json.Value.parse("{\"intentId\":${std.json.encode(reply.intent_id)}}")
+fn prod_write_blocked(ctx: Context, org_override: Option<sfdc_core.Organization> = .None) -> Reply {
+    let org_id = ctx.org.id.clone()
+    let edition = ctx.edition.clone()
+    if org_override is .Some(v) {
+        if !v.id.is_empty() { org_id = v.id.clone() }
+        if !v.edition.is_empty() { edition = v.edition.clone() }
     }
-    wug_cli.failure(kind_for(reply.exit), .Some(ctx.org.clone()), move diag, .{})
+    let policy = ctx.lens.policy_for(org_id)
+    let view = OrgView { id: org_id.clone(), tier: ctx.org.tier.clone(), read_only: ctx.org.read_only, edition: edition.clone() }
+    if policy.read_only || !policy.allow_anonymous_apex {
+        let msg = if policy.read_only {
+            "Writes to this org are vetoed by bloodforce.toml (read_only = true)."
+        } else {
+            "Writes or anonymous Apex blocked by bloodforce.toml or host write gate."
+        }
+        let next = Vec.new<str>()
+        if !policy.read_only && sfdc_core.valid_org_id(org_id) {
+            next.push("BSF_PROD_WRITES=allow:$org_id")
+        }
+        return custom_failure(.ProdWriteBlocked, .Some(view), .Some(ctx.org.clone()), "E_PROD_WRITE_BLOCKED", msg, .None, .None, [], next)
+    }
+    let next = Vec.new<str>()
+    if sfdc_core.valid_org_id(org_id) { next.push("BSF_PROD_WRITES=allow:$org_id") }
+    let msg = if edition == "Developer Edition" {
+        "Developer Edition orgs report IsSandbox=false. Set BSF_PROD_WRITES=allow:$org_id to authorize writes."
+    } else if sfdc_core.valid_org_id(org_id) {
+        "Production writes are read-only by default. Set BSF_PROD_WRITES=allow:$org_id to authorize writes to this org."
+    } else {
+        "Writes require a verified sandbox or explicit BSF_PROD_WRITES=allow:<org-id> approval."
+    }
+    custom_failure(.ProdWriteBlocked, .Some(view), .Some(ctx.org.clone()), "E_PROD_WRITE_BLOCKED", msg, .None, .None, [], next)
+}
+
+fn problem(ctx: Context, exit: u8, code: str) -> Reply {
+    if exit == 4 && code == "E_PROD_WRITE_BLOCKED" {
+        return prod_write_blocked(ctx)
+    }
+    custom_failure(kind_for(exit), .Some(org_view(ctx)), .Some(ctx.org.clone()), code, diagnostic_message(exit, code))
+}
+
+fn redact_dml_enabled(ctx: Context) -> bool {
+    if ctx.lens.redact_dml_messages is .Some(flag) { return flag }
+    !(ctx.org.tier == "sandbox" || ctx.edition == "Developer Edition")
+}
+
+// Extract unknown column identifier from Salesforce's INVALID_FIELD message
+// ("No such column 'Foo__c' on entity 'Account'") for warm-schema didYouMean.
+fn extract_invalid_column(message: str) -> str {
+    for prefix in ["No such column '", "Invalid field: '", "No such field '"] {
+        if (try message.find(prefix)) is .Ok(pos) {
+            let start = pos + prefix.len()
+            if (try message.find_from("'", start)) is .Ok(end) {
+                let candidate = message[start..end].clone()
+                if schema_name(candidate) { return candidate }
+            }
+        }
+    }
+    ""
+}
+
+fn failed_with_schema(ctx: Context, reply: sfdc_core.Response, object_hint: str) -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if reply.exit == 4 && reply.code == "E_PROD_WRITE_BLOCKED" {
+        return prod_write_blocked(ctx, reply.verified_org)
+    }
+    let info = sfdc_core.parse_sf_error(reply.body)
+    let sf_str = if !reply.sf_code.is_empty() { reply.sf_code.clone() } else { info.sf_code.clone() }
+    let sf_code: Option<str> = if sf_str.is_empty() { .None } else { .Some(sf_str.clone()) }
+    let span: Option<wug_cli.Span> = if info.line > 0 {
+        .Some(wug_cli.Span { line: info.line, col: if info.col > 0 { info.col } else { 1 } })
+    } else {
+        .None
+    }
+    let did_you_mean = Vec.new<str>()
+    let next = Vec.new<str>()
+    if sf_str == "INVALID_FIELD" && !object_hint.is_empty() {
+        let bad_col = if !info.fields.is_empty() { info.fields[0].clone() } else { extract_invalid_column(info.message) }
+        if !bad_col.is_empty() {
+            if cached_schema(ctx, object_hint) is .Some(desc) {
+                let obj_lens = ctx.lens.object_for(object_hint)
+                did_you_mean = sfdc_project.suggest_fields(desc, bad_col, obj_lens.hidden_fields)
+                if !did_you_mean.is_empty() && wug_cli.is_api_name(desc.name) && wug_cli.is_api_name(did_you_mean[0]) {
+                    next.push("bsf schema fields ${desc.name} --match ${did_you_mean[0]}")
+                }
+            }
+        }
+    }
+    let message = diagnostic_message(reply.exit, reply.code)
+    if reply.exit == 8 && reply.code == "VALIDATION_FAILED" {
+        if !redact_dml_enabled(ctx) && !info.message.is_empty() {
+            message = sfdc_api.tooling_short(info.message, 256)
+        } else {
+            message = "Record validation failed."
+        }
+    } else if !redact_dml_enabled(ctx) && (reply.exit == 2 || reply.exit == 5) && !info.message.is_empty() {
+        message = sfdc_api.tooling_short(info.message, 256)
+    }
+    let details_obj = std.json.object()
+    let has_details = false
+    if !reply.intent_id.is_empty() {
+        details_obj.push("intentId", .Str(reply.intent_id.clone()))
+        has_details = true
+    }
+    if !info.fields.is_empty() {
+        let arr = std.buf.new<std.json.Value>()
+        for f in info.fields { arr.push(.Str(f.clone())) }
+        details_obj.push("fields", .List(arr))
+        has_details = true
+    }
+    let details: Option<std.json.Value> = if has_details { .Some(details_obj.finish()) } else { .None }
+    custom_failure(
+        kind_for(reply.exit),
+        .Some(org_view(ctx)),
+        .Some(ctx.org.clone()),
+        reply.code,
+        message,
+        sf_code,
+        span,
+        did_you_mean,
+        next,
+        details,
+    )
+}
+
+fn failed(ctx: Context, reply: sfdc_core.Response) -> Reply {
+    if reply.exit == 4 && reply.code == "E_PROD_WRITE_BLOCKED" {
+        return prod_write_blocked(ctx, reply.verified_org)
+    }
+    let info = sfdc_core.parse_sf_error(reply.body)
+    let sf_str = if !reply.sf_code.is_empty() { reply.sf_code.clone() } else { info.sf_code.clone() }
+    let sf_code: Option<str> = if sf_str.is_empty() { .None } else { .Some(sf_str) }
+    let span: Option<wug_cli.Span> = if info.line > 0 {
+        .Some(wug_cli.Span { line: info.line, col: if info.col > 0 { info.col } else { 1 } })
+    } else {
+        .None
+    }
+    let message = diagnostic_message(reply.exit, reply.code)
+    if reply.exit == 8 && reply.code == "VALIDATION_FAILED" {
+        if !redact_dml_enabled(ctx) && !info.message.is_empty() {
+            message = sfdc_api.tooling_short(info.message, 256)
+        } else {
+            message = "Record validation failed."
+        }
+    } else if !redact_dml_enabled(ctx) && (reply.exit == 2 || reply.exit == 5) && !info.message.is_empty() {
+        message = sfdc_api.tooling_short(info.message, 256)
+    }
+    let details_obj = std.json.object()
+    let has_details = false
+    if !reply.intent_id.is_empty() {
+        details_obj.push("intentId", .Str(reply.intent_id.clone()))
+        has_details = true
+    }
+    if !info.fields.is_empty() {
+        let arr = std.buf.new<std.json.Value>()
+        for f in info.fields { arr.push(.Str(f.clone())) }
+        details_obj.push("fields", .List(arr))
+        has_details = true
+    }
+    let details: Option<std.json.Value> = if has_details { .Some(details_obj.finish()) } else { .None }
+    custom_failure(
+        kind_for(reply.exit),
+        .Some(org_view(ctx)),
+        .Some(ctx.org.clone()),
+        reply.code,
+        message,
+        sf_code,
+        span,
+        [],
+        [],
+        details,
+    )
 }
 
 const INPUT_LIMIT: u64 = 4_194_304

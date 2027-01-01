@@ -7,18 +7,18 @@ priv fn identity_session(token: str, origin: str = "https://example.my.salesforc
         std.Redacted.new(token.clone()))?
 }
 
-test "verified metadata expires without sliding and cannot be retargeted or edited" {
-    // Exercise the release tag provider, without any gateway sends or filesystem access.
+test "verified metadata expires without sliding and binds edition in the HMAC seal" {
     provide { std.sys.Host, sfdc_core.Native, sfdc_core.SalesCloud } {
         let s = identity_session("synthetic-only")?
         let key = sfdc_core.Gateway.identity_tag(s, "lookup") ?? ""
         assert key.len() == 64
         let row = VerifiedIdentity {
             binding: key.clone(), org_id: "00D000000000001AAA", tier: "sandbox", api_version: "63.0",
-            checked_at: 10, user_id: "005000000000001AAA"
+            checked_at: 10, user_id: "005000000000001AAA", edition: "Developer Edition"
         }
         row.seal = identity_seal(s, row) ?? ""
-        assert verified_org(s, row, key, 10).is_some()
+        let .Some(found) = verified_org(s, row, key, 10) else { assert false; return }
+        assert found.edition == "Developer Edition"
         assert verified_org(s, row, key, 309).is_some()
         assert verified_org(s, row, key, 310).is_none()
         assert verified_org(s, row, key, 9).is_none()
@@ -36,8 +36,48 @@ test "verified metadata expires without sliding and cannot be retargeted or edit
         row.tier = "production"
         assert verified_org(s, row, key, 11).is_none()
         row.tier = "sandbox"
+        row.edition = "Enterprise Edition"
+        assert verified_org(s, row, key, 11).is_none()
+        row.edition = "Developer Edition"
         row.checked_at += 1
         assert verified_org(s, row, key, 11).is_none()
+        s.wipe()
+    }
+}
+
+test "sealed flat-file identity cache enforces 0700/0600 modes, monotonic checked_at and forget" {
+    provide { std.sys.Host, sfdc_core.Native, sfdc_core.SalesCloud } {
+        let s = identity_session("synthetic-only")?
+        let key = sfdc_core.Gateway.identity_tag(s, "lookup") ?? ""
+        let cache = Identities { persistent: true }
+        let nonce = std.enc.hex_str(std.sys.Random.bytes(8)?)
+        let tmp_root = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let state = std.path.join_in(std.path.host_flavor(), tmp_root, "bsf-id-$nonce")
+        remember_identity(mut cache, state, s, VerifiedIdentity {
+            binding: key.clone(), org_id: "00D000000000001AAA", tier: "sandbox",
+            api_version: "63.0", checked_at: 20, user_id: "005000000000001AAA"
+        })
+        let vdir = std.path.join_in(std.path.host_flavor(), state, "verified")
+        let file = std.path.join_in(std.path.host_flavor(), vdir, "${key[0..32]}.json")
+        assert std.sys.Fs.exists(file)?
+        if !(std.path.host_flavor() is .Windows) {
+            assert (std.sys.Fs.stat(state)?.mode & 0o777) == 0o700
+            assert (std.sys.Fs.stat(vdir)?.mode & 0o777) == 0o700
+            assert (std.sys.Fs.stat(file)?.mode & 0o777) == 0o600
+        }
+        // Older checked_at cannot overwrite newer verified record on disk or in memory.
+        remember_identity(mut cache, state, s, VerifiedIdentity {
+            binding: key.clone(), org_id: "00D000000000001AAA", tier: "sandbox",
+            api_version: "63.0", checked_at: 15, user_id: "005000000000001AAA"
+        })
+        let fresh_mem = Identities { persistent: true }
+        let .Some(recalled) = recall_identity(fresh_mem, state, key) else { assert false; return }
+        assert recalled.checked_at == 20
+        forget_identity(mut cache, state, key)
+        assert recall_identity(cache, state, key).is_none()
+        assert !std.sys.Fs.exists(file)?
+        std.sys.Fs.remove(vdir) ?? ()
+        std.sys.Fs.remove(state) ?? ()
         s.wipe()
     }
 }

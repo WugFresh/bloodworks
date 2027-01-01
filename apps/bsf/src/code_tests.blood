@@ -5,7 +5,7 @@ layer ToolingHarness = { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixe
 fn tooling_context() -> Context {
     Context {
         org: .{ id: "00D000000000001AAA", tier: "sandbox", read_only: false }
-        alias: "blue", lens: .{}, root: "repo"
+        alias: "blue", lens: .{}, root: "repo", state: "/state"
         scope: .{
             instance_url: "https://example.salesforce.com", api_version: "63.0"
             org_id: "00D000000000001AAA", user_id: "005000000000001AAA"
@@ -13,17 +13,21 @@ fn tooling_context() -> Context {
     }
 }
 
-test "code command hands off a whole mixed batch before auth and never injects syntax" {
-    let .Some(check) = wug_cli.parse(["code", "check", "Demo.cls", "objects/Item__c.object-meta.xml", "--target-org", "blue"])
+test "code command hands off a whole mixed batch with resolved target and omits next when target unknown" {
+    let .Some(check) = parse_cli(["code", "check", "Demo.cls", "objects/Item__c.object-meta.xml"])
         else { assert false; return }
-    let .Some(reply) = code_handoff(check) else { assert false; return }
-    assert reply.exit_code() == 10
-    let error = std.json.Value.parse(reply.compact())?.get("error")?
+    let .Some(bound) = code_handoff(check, "blue") else { assert false; return }
+    assert bound.exit_code() == 10
+    let error = std.json.Value.parse(bound.compact())?.get("error")?
     assert error.get("code")? == .Str("HANDOFF_TO_SF")
     assert error.get("next")?.at(0)? == .Str("sf project deploy start --dry-run --source-dir Demo.cls --source-dir objects/Item__c.object-meta.xml --target-org blue")
+
+    let .Some(unbound) = code_handoff(check, "") else { assert false; return }
+    assert std.json.Value.parse(unbound.compact())?.get("error")?.get("next")?.len() == 0
+
     for path in ["../x.xml", "bad;echo.xml", "xx/--help", "/tmp/x.xml", "x.xml\nother"] {
-        let .Some(push) = wug_cli.parse(["code", "push", path.clone()]) else { assert false; return }
-        let .Some(safe) = code_handoff(push) else { assert false; return }
+        let .Some(push) = parse_cli(["code", "push", path.clone(), "--target-org", "blue"]) else { assert false; return }
+        let .Some(safe) = code_handoff(push, "blue") else { assert false; return }
         assert safe.exit_code() == 10
         assert std.json.Value.parse(safe.compact())?.get("error")?.get("next")?.len() == 0
     }
@@ -39,37 +43,39 @@ test "code command rejects traversal, links, duplicate edits and invalid names b
         std.sys.Fs.symlink("../other/Demo.cls", "repo/Link.cls")?
         for path in ["../other/Demo.cls", "..\\other\\Demo.cls", "link/Demo.cls", "Link.cls", "/Demo.cls",
             "C:\\Demo.cls", "CON.cls", "Demo'.cls", "bad.name.cls", "other:Demo.trigger"] {
-            let .Some(call) = wug_cli.parse_tool("bsf_code", "code push", [path.clone()]) else { assert false; return }
+            let .Some(call) = parse_mcp_tool("bsf_code", "code push", [path.clone()]) else { assert false; return }
             assert code_command(tooling_context(), call).exit_code() == 2
         }
-        let .Some(call) = wug_cli.parse(["code", "check", "Demo.cls", "demo.cls"]) else { assert false; return }
+        let .Some(call) = parse_cli(["code", "check", "Demo.cls", "demo.cls"]) else { assert false; return }
         assert code_command(tooling_context(), call).compact().contains("DUPLICATE_CODE_NAME")
         assert sfdc_api.code_lookup("ApexClass", "x' OR Name='x").exit == 2
         assert sfdc_core.Recorder.calls() == 0
     }
 }
 
-test "code command resolves each unique unmanaged entity before creating a container" {
+test "code command batches lookups by kind and uses Composite sobjects for multi-file members" {
     provide { ToolingHarness, sfdc_core.StubTransport([
-        sfdc_core.Response { body: r#"{"records":[{"Id":"01p000000000001"}]}"# }
-        sfdc_core.Response { body: r#"{"records":[]}"# }
+        .{ body: r#"{"records":[{"Id":"01p000000000001","Name":"Demo"},{"Id":"01p000000000002","Name":"Helper"}]}"# }
+        .{ body: r#"{"success":true,"id":"1dc000000000001"}"# }
+        .{ body: r#"[{"success":true,"id":"1dm000000000001"},{"success":true,"id":"1dm000000000002"}]"# }
+        .{ body: r#"{"success":true,"id":"1dr000000000001"}"#, intent_id: "submit" }
+        .{ body: r#"{"State":"Completed","IsCheckOnly":true,"MetadataContainerId":"1dc000000000001"}"# }
+        .{ status: 204 }
     ]) } {
         std.sys.Fs.make_dir_all("repo")?
         std.sys.write_text("repo/Demo.cls", "class Demo {}")?
-        std.sys.write_text("repo/Save.trigger", "trigger Save on Case (before insert) {}")?
-        let .Some(call) = wug_cli.parse(["code", "push", "Demo.cls", "Save.trigger"]) else { assert false; return }
+        std.sys.write_text("repo/Helper.cls", "class Helper {}")?
+        let .Some(call) = parse_cli(["code", "check", "Demo.cls", "Helper.cls"]) else { assert false; return }
         let response = code_command(tooling_context(), call)
-        assert response.exit_code() == 5 && response.compact().contains("CODE_NOT_FOUND")
-        assert sfdc_core.Recorder.calls() == 2
-        let query = sfdc_core.Recorder.last()
-        assert query.method == .Get && query.path.contains("ApexTrigger") && query.path.contains("Save")
-        assert query.path.contains("NamespacePrefix")
+        assert response.exit_code() == 0
+        // 1 batched ApexClass lookup + 1 container + 1 composite member batch + 1 AsyncRequest + 1 poll + 1 delete = 6!
+        assert sfdc_core.Recorder.calls() == 6
     }
 }
 
 priv fn code_replies() -> Vec<sfdc_core.Response> {
     [
-        .{ body: r#"{"records":[{"Id":"01p000000000001"}]}"# }
+        .{ body: r#"{"records":[{"Id":"01p000000000001","Name":"Demo"}]}"# }
         .{ body: r#"{"success":true,"id":"1dc000000000001"}"# }
         .{ body: r#"{"success":true,"id":"1dm000000000001"}"# }
         .{ body: r#"{"success":true,"id":"1dr000000000001"}"#, intent_id: "submit" }
@@ -84,7 +90,7 @@ test "code command polls, maps failed edits to local spans and cleans up once" {
     provide { ToolingHarness, sfdc_core.StubTransport(move replies) } {
         std.sys.Fs.make_dir_all("repo/pkg")?
         std.sys.write_text("repo/pkg/Demo.cls", "class Demo {}")?
-        let .Some(call) = wug_cli.parse(["code", "check", "pkg/Demo.cls"]) else { assert false; return }
+        let .Some(call) = parse_cli(["code", "check", "pkg/Demo.cls"]) else { assert false; return }
         let response = code_command(tooling_context(), call)
         assert response.exit_code() == 8
         let error = std.json.Value.parse(response.compact())?.get("error")?
@@ -97,21 +103,33 @@ test "code command polls, maps failed edits to local spans and cleans up once" {
     }
 }
 
-test "code command poll ceiling preserves the pending job without deletion or replay" {
+test "code command --wait ceiling returns retryable JOB_PENDING and code status completes cleanup" {
+    let hex_intent = "0123456789abcdef0123456789abcdef"
     let replies = code_replies()
-    for _ in 0..12 { replies.push(.{ body: r#"{"State":"Pending"}"# }) }
+    replies[3].intent_id = hex_intent.clone()
+    replies.push(.{ body: r#"{"State":"Queued","MetadataContainerId":"1dc000000000001","IsCheckOnly":true}"# })
+    replies.push(.{ body: r#"{"State":"Completed","MetadataContainerId":"1dc000000000001","IsCheckOnly":true}"# })
+    replies.push(.{ status: 204 })
     provide { ToolingHarness, sfdc_core.StubTransport(move replies) } {
         std.sys.Fs.make_dir_all("repo")?
+        std.sys.Fs.make_dir_all("/state/intents")?
+        std.sys.write_text("/state/intents/$hex_intent.json", "{}")?
         std.sys.write_text("repo/Demo.cls", "class Demo {}")?
-        let .Some(call) = wug_cli.parse(["code", "push", "Demo.cls"]) else { assert false; return }
-        let response = code_command(tooling_context(), call)
-        assert response.exit_code() == 77
-        let error = std.json.Value.parse(response.compact())?.get("error")?
-        assert error.get("retryable")? == .Bool(false)
-        assert error.get("details")?.get("jobId")? == .Str("1dr000000000001")
-        assert error.get("details")?.get("cause")? == .Str("POLL_LIMIT")
-        assert sfdc_core.Recorder.calls() == 16
-        assert sfdc_core.Recorder.last().method == .Get
+        let .Some(call) = parse_cli(["code", "check", "Demo.cls", "--wait", "0"]) else { assert false; return }
+        let pending = code_command(tooling_context(), call)
+        assert pending.exit_code() == 6
+        let error = std.json.Value.parse(pending.compact())?.get("error")?
+        assert error.get("code")? == .Str("JOB_PENDING")
+        assert error.get("retryable")? == .Bool(true)
+        assert error.get("next")?.at(0)? == .Str("bsf code status 1dr000000000001")
+        assert std.sys.Fs.exists("/state/jobs/1dr000000000001.json")?
+
+        let .Some(status_call) = parse_cli(["code", "status", "1dr000000000001"]) else { assert false; return }
+        let finished = code_command(tooling_context(), status_call)
+        assert finished.exit_code() == 0
+        assert !std.sys.Fs.exists("/state/jobs/1dr000000000001.json")?
+        assert !std.sys.Fs.exists("/state/intents/$hex_intent.json")?
+        assert sfdc_core.Recorder.last().method == .Delete
     }
 }
 
@@ -122,7 +140,7 @@ test "code command preserves terminal success when container cleanup is uncertai
     provide { ToolingHarness, sfdc_core.StubTransport(move replies) } {
         std.sys.Fs.make_dir_all("repo")?
         std.sys.write_text("repo/Demo.cls", "class Demo {}")?
-        let .Some(call) = wug_cli.parse(["code", "push", "Demo.cls"]) else { assert false; return }
+        let .Some(call) = parse_cli(["code", "push", "Demo.cls"]) else { assert false; return }
         let response = code_command(tooling_context(), call)
         assert response.exit_code() == 0
         let data = std.json.Value.parse(response.compact())?.get("data")?
@@ -139,7 +157,7 @@ test "code command does not retry or delete after an ambiguous submission" {
     provide { ToolingHarness, sfdc_core.StubTransport(move replies) } {
         std.sys.Fs.make_dir_all("repo")?
         std.sys.write_text("repo/Demo.cls", "class Demo {}")?
-        let .Some(call) = wug_cli.parse(["code", "push", "Demo.cls"]) else { assert false; return }
+        let .Some(call) = parse_cli(["code", "push", "Demo.cls"]) else { assert false; return }
         let response = code_command(tooling_context(), call)
         assert response.exit_code() == 77
         let error = std.json.Value.parse(response.compact())?.get("error")?

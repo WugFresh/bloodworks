@@ -47,22 +47,30 @@ priv fn public_orgs(body: str) -> Vec<PublicOrg> fails { std.json.Bad } {
 }
 
 // Never forward sf's JSON; even org list can contain authorization fields.
-fn list_orgs() -> wug_cli.Response needs { std.sys.Process } {
-    let cmd = std.sys.command("sf")
-    for part in ["org", "list", "--skip-connection-status", "--json"] { std.sys.arg(mut cmd, part) }
-    cmd.stderr = .Null
-    std.sys.timeout(mut cmd, 30_000_000_000)
+fn list_orgs() -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(sf_bin) = wug_vault.resolve_sf_bin() else {
+        return custom_failure(.Auth, .None, .None, "E_SF_NOT_FOUND", "Salesforce CLI (sf) was not found on trusted PATH or BSF_SF_BIN.", .None, .None, [], ["bsf doctor"])
+    }
+    let args: Vec<str> = ["org", "list", "--skip-connection-status", "--json"]
+    let .Some(cmd) = sf_host_command(sf_bin, args, wug_vault.sf_timeout_ns()) else {
+        return issue(3, "E_SF_BRIDGE")
+    }
     let output = std.sys.Process.run_status(cmd) ?? return issue(3, "E_SF_BRIDGE")
     let entries: Option<Vec<PublicOrg>> = if !output.timed_out && output.status is .Code { code: 0 } {
         try public_orgs(output.stdout)
     } else { .None }
+    let timed_out = output.timed_out
     output.stdout.zeroize()
+    output.stderr.zeroize()
+    if timed_out {
+        return custom_failure(.Timeout, .None, .None, "E_SF_TIMEOUT", "Timed out waiting for sf session bridge; check connectivity or increase BSF_SF_TIMEOUT_MS.")
+    }
     let .Some(items) = entries else { return issue(3, "E_SF_BRIDGE") }
     let data = std.json.Value.parse(std.json.encode(items)) ?? return issue(7, "E_ORG_LIST")
-    wug_cli.success(.None, move data, .{ rows: items.len(), truncated: items.len() == 100 })
+    success_none(move data, .{ rows: items.len(), truncated: items.len() == 100 })
 }
 
-fn org_command(ctx: Context, name: str) -> wug_cli.Response needs { sfdc_core.Transport, std.sys.Fs } {
+fn org_command(ctx: Context, name: str) -> Reply needs { sfdc_core.Transport, std.sys.Fs } {
     if name == "org list" || name == "org display" {
         let org = PublicOrg { alias: ctx.alias.clone(), org_id: ctx.org.id.clone(), instance_url: ctx.scope.instance_url.clone() }
         let text = if name == "org list" { "[${std.json.encode(org)}]" } else { std.json.encode(org) }

@@ -2,8 +2,11 @@ namespace bsf
 
 // Look up from nested package directories. Never allow a sibling config
 // supplied on the command line to remove the project's org policy.
-fn project_root() -> Option<str> needs { std.sys.Fs } {
-    let cwd = std.sys.Fs.resolve(".") ?? return .None
+fn project_root_from(start_dir: str = "") -> Option<str> needs { std.sys.Fs } {
+    let target = if start_dir.is_empty() { "." } else { start_dir }
+    let cwd = std.sys.Fs.resolve(target) ?? return .None
+    let st = std.sys.Fs.stat(cwd) ?? return .None
+    if !(st.kind is .Dir) { return .None }
     let dir = cwd.clone()
     let nearest = ""
     loop {
@@ -34,6 +37,11 @@ fn tier_name(tier: sfdc_core.Tier) -> str {
     }
 }
 
+priv fn lens_required_env() -> bool needs { std.sys.Env } {
+    let val = std.text.ascii_lower_str(std.sys.Env.var("BSF_REQUIRE_LENS") ?? "")
+    val == "1" || val == "true"
+}
+
 // A missing userinfo scope may disable caching but must never cause a
 // fallback to org-wide, username- or alias-keyed schema entries.
 fn principal_id(org_id: str) -> str needs { sfdc_core.Transport } {
@@ -45,23 +53,24 @@ fn principal_id(org_id: str) -> str needs { sfdc_core.Transport } {
     if valid_principal(user) { user } else { "" }
 }
 
-fn command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+fn command(ctx: Context, call: wug_cli.Invocation, resolved_target: ResolvedTarget) -> Reply
     needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let name = call.spec.name
+    if name == "doctor" { return doctor_probe(ctx, resolved_target) }
     if name.starts_with("schema ") { return schema_command(ctx, call) }
     if name == "q" { return query_command(ctx, call) }
     if name.starts_with("data ") { return data_command(ctx, call) }
-    if name.starts_with("code ") { return code_command(ctx, call) }
+    if name.starts_with("code ") { return code_command(ctx, call, resolved_target.alias) }
     if name.starts_with("apex ") { return apex_command(ctx, call) }
     org_command(ctx, name)
 }
 
 fn execute(mut cache: Identities, session: wug_vault.Session, call: wug_cli.Invocation, lens: sfdc_project.Lens,
-    root: str, alias: str, state: str) -> wug_cli.Response
-    needs { sfdc_core.Gateway, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    root: str, resolved_target: ResolvedTarget, state: str) -> Reply
+    needs { sfdc_core.Gateway, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
-    let journal = if state.is_empty() { "" } else { std.path.join(state, "intents") }
+    let journal = if state.is_empty() { "" } else { std.path.join_in(std.path.host_flavor(), state, "intents") }
     let target = sfdc_core.Target { org_id: "", journal_dir: journal, lens: lens.clone() }
     // Even a schema hit that needs no network must pass origin validation.
     if !sfdc_core.allowed_origin(session.instance_url) { return issue(3, "E_ORIGIN_OR_ORG") }
@@ -72,84 +81,187 @@ fn execute(mut cache: Identities, session: wug_vault.Session, call: wug_cli.Invo
     if call.switches.contains("--refresh") { forget_identity(mut cache, state, key) }
     let checked = now
     let user = ""
+    let prior_row: Option<VerifiedIdentity> = if !call.switches.contains("--refresh") {
+        recall_identity(cache, state, key)
+    } else {
+        .None
+    }
     let cached: Option<sfdc_core.Organization> = .None
-    if !call.switches.contains("--refresh") && recall_identity(cache, state, key) is .Some(row) {
+    if call.spec.effect == .Read && prior_row is .Some(row) {
         cached = verified_org(session, row, key, now)
         if cached.is_some() {
             checked = row.checked_at
             user = row.user_id.clone()
         }
     }
-    let org = if cached is .Some(hit) { hit.clone() } else {
+    let pre_verified = false
+    let org = if cached is .Some(hit) {
+        hit.clone()
+    } else {
         let identity = sfdc_core.Gateway.send(session, target, sfdc_core.identity_request())
         if identity.exit != 0 {
             if identity.status == 401 || identity.status == 403 { forget_identity(mut cache, state, key) }
             return issue(identity.exit, identity.code)
         }
+        pre_verified = true
         sfdc_core.organization(identity.body) ?? return issue(3, "E_IDENTITY")
+    }
+    if user.is_empty() && prior_row is .Some(row) {
+        if verified_org(session, row, key, now).is_some() && row.org_id == org.id {
+            user = row.user_id.clone()
+        }
     }
     if !session.org_id.is_empty() && session.org_id != org.id && session.org_id != org.id[0..15] {
         return issue(3, "E_ORIGIN_OR_ORG")
     }
     target.org_id = org.id.clone()
+    // Seed the command-scoped 10s WriteTicket when we just confirmed Organization
+    // live on this exact invocation, cutting mutating commands to 1 Organization GET!
+    if pre_verified {
+        let write_bind = sfdc_core.Gateway.identity_tag(session, "write:${org.id}") ?? ""
+        if !write_bind.is_empty() {
+            target.session_bind = write_bind.clone()
+            target.ticket = .Some(.{
+                org: org.clone(), session_bind: write_bind, verified_mono_ns: std.sys.Clock.now(),
+            })
+        }
+    }
+    let alias = resolved_target.alias
     let policy = lens.policy_for(org.id)
     let ctx = Context {
         org: .{ id: org.id.clone(), tier: tier_name(org.tier), read_only: policy.read_only },
+        edition: org.edition.clone(),
         scope: .{ org_id: org.id.clone(), instance_url: session.instance_url.clone(),
             api_version: session.api_version.clone(), user_id: user.clone() },
-        lens: lens.clone(), root: root.clone(),
+        lens: lens.clone(), root: root.clone(), state: state.clone(),
         alias: if !alias.is_empty() { alias.clone() } else if !session.alias.is_empty() {
             session.alias.clone()
         } else { policy.alias_hint.clone() },
     }
-    // Gate even check-only Tooling requests: MetadataContainer creates
-    // remote state. The transport revalidates identity before every write.
-    if call.spec.effect != .Read && !sfdc_core.permitted(target, org, call.spec.name == "apex run") {
-        return problem(ctx, 4, "E_PROD_WRITE_BLOCKED")
+    // Gate mutating and check-only requests: when org came from the TTL identity cache,
+    // only veto immediately if bloodforce.toml explicitly blocks writes; otherwise let
+    // Bound/guarded re-verify live Organization once so a cached sandbox never authorizes
+    // a write if the org flipped, AND a single command never fetches Organization twice!
+    if call.spec.effect != .Read {
+        if policy.read_only || (call.spec.name == "apex run" && !policy.allow_anonymous_apex) {
+            return prod_write_blocked(ctx, .Some(org))
+        }
+        if pre_verified && !sfdc_core.permitted(target, org, call.spec.name == "apex run") {
+            if org.tier == .Unknown {
+                forget_identity(mut cache, state, key)
+            } else {
+                remember_identity(mut cache, state, session, VerifiedIdentity {
+                    binding: key, org_id: org.id.clone(), tier: tier_name(org.tier),
+                    edition: org.edition.clone(), user_id: user.clone(),
+                    api_version: session.api_version.clone(), checked_at: now,
+                })
+            }
+            return prod_write_blocked(ctx, .Some(org))
+        }
     }
     provide { sfdc_core.Bound(session, target) } {
         if user.is_empty() && (call.spec.name == "q" || (call.spec.name.starts_with("schema ") && call.spec.name != "schema objects")
             || call.spec.name == "apex run") {
             ctx.scope.user_id = principal_id(org.id)
         }
-        let result = command(ctx, call)
+        let result = command(ctx, call, resolved_target)
+        let final_org = sfdc_core.SessionHealth.verified_org() ?? org
         if sfdc_core.SessionHealth.rejected() {
             forget_identity(mut cache, state, key)
-        } else if cached.is_none() || user != ctx.scope.user_id {
+            // If cached identity was sandbox and live write check saw production, remember production!
+            if final_org.tier != org.tier && final_org.tier != .Unknown {
+                remember_identity(mut cache, state, session, VerifiedIdentity {
+                    binding: key, org_id: final_org.id, tier: tier_name(final_org.tier),
+                    edition: final_org.edition, user_id: ctx.scope.user_id,
+                    api_version: session.api_version.clone(), checked_at: now,
+                })
+            }
+        } else if cached.is_none() || user != ctx.scope.user_id || final_org.tier != org.tier {
             remember_identity(mut cache, state, session, VerifiedIdentity {
-                binding: key, org_id: org.id, tier: ctx.org.tier, user_id: ctx.scope.user_id,
-                api_version: session.api_version.clone(), checked_at: checked
+                binding: key, org_id: final_org.id, tier: tier_name(final_org.tier),
+                edition: final_org.edition, user_id: ctx.scope.user_id,
+                api_version: session.api_version.clone(), checked_at: checked,
             })
         }
         result
     }
 }
 
-fn dispatch(mut provider: wug_vault.SessionProvider, mut cache: Identities, call: wug_cli.Invocation) -> wug_cli.Response
+priv fn vault_error_reply(error: wug_vault.VaultError, alias: str) -> Reply {
+    let code = error.code()
+    let msg = error.message()
+    if error is .SfTimeout {
+        return custom_failure(.Timeout, .None, .None, code, msg)
+    }
+    if error is .InvalidTarget | .SecretInArgv {
+        return custom_failure(.Usage, .None, .None, code, msg)
+    }
+    if error is .SfNotFound {
+        return custom_failure(.Auth, .None, .None, code, msg, .None, .None, [], ["bsf doctor"])
+    }
+    if error is .SfAuthRequired | .BridgeUnavailable | .InvalidSession | .Unauthorized {
+        let hints = Vec.new<str>()
+        if !alias.is_empty() && valid_target_name(alias) {
+            hints.push("bsf auth login --alias $alias")
+        } else {
+            hints.push("bsf auth login")
+        }
+        hints.push("sf org list")
+        return custom_failure(.Auth, .None, .None, code, msg, .None, .None, [], hints)
+    }
+    custom_failure(.Auth, .None, .None, code, msg)
+}
+
+fn dispatch(
+    mut provider: wug_vault.SessionProvider,
+    mut cache: Identities,
+    call: wug_cli.Invocation,
+    project_override: str = "",
+) -> Reply
     needs { sfdc_core.Gateway, wug_vault.Keyring, std.sys.Env, std.sys.Fs, std.sys.Clock,
         std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
-    let root = project_root() ?? return issue(2, "E_PROJECT_ROOT")
+    let root = project_root_from(project_override) ?? return issue(2, "E_PROJECT_ROOT")
+    if call.spec.name == "init" { return init_command(root, call) }
+    let state = state_dir()
+    if call.spec.name == "intents" { return intents_command(state, call) }
+    if call.spec.name == "auth login" { return auth_login_command(call) }
+    if call.spec.name == "auth logout" { return auth_logout_command(state, root, call) }
+    if wug_vault.session_cache_mode() == "invalid" { return issue(2, "E_SESSION_CACHE") }
+
     let config = call.options.lookup("--config") ?? ""
     let dir = std.sys.Env.var("BSF_CONFIG_DIR") ?? ""
     let lens = sfdc_project.load_lens(config, root, dir) catch {
-        error => return issue(2, error.code())
+        error => {
+            if error.line > 0 {
+                let file_hint: Option<str> = if !config.is_empty() { try std.path.file_name(config) } else { .Some("bloodforce.toml") }
+                return issue_with_span(2, error.code(), .{ file: file_hint, line: error.line, col: if error.col > 0 { error.col } else { 1 } })
+            }
+            return issue(2, error.code())
+        }
     }
-    if call.spec.name == "doctor" { return doctor(lens) }
+    if lens_required_env() && !lens.has_source && call.spec.name != "doctor" {
+        return issue(4, "E_LENS_REQUIRED")
+    }
+    let resolved_target = resolve_target_org(call, root)
+    if call.spec.name == "doctor" && !call.switches.contains("--probe") {
+        return doctor(lens, root, .Some(call.clone()))
+    }
+    // Resolve effective target BEFORE code_handoff so HANDOFF_TO_SF binds `--target-org <alias>`
+    // when known and never emits an untargeted `sf project deploy start`.
     if call.spec.name.starts_with("code ") {
-        if code_handoff(call) is .Some(result) { return result }
+        if code_handoff(call, resolved_target.alias) is .Some(result) { return result }
     }
-    let state = state_dir()
-    let locks = if state.is_empty() { "" } else { std.path.join(state, "locks") }
+    let locks = if state.is_empty() { "" } else { std.path.join_in(std.path.host_flavor(), state, "locks") }
     if call.spec.name == "org login jwt" { return login_jwt(call, locks) }
-    let alias = call.options.lookup("--target-org") ?? (std.sys.Env.var("BSF_TARGET_ORG") ?? (std.sys.Env.var("SF_TARGET_ORG") ?? ""))
+    let alias = resolved_target.alias.clone()
     let stdin = call.switches.contains("--token-stdin")
     let explicit = stdin || std.sys.Env.var("BSF_ACCESS_TOKEN_FILE").is_some()
     if !explicit && call.spec.name == "org list" && alias.is_empty() { return list_orgs() }
     let session = provider.resolve(alias, locks, stdin) catch {
-        error => return issue(3, error.code())
+        error => return vault_error_reply(error, alias)
     }
-    let result = execute(mut cache, session, call, lens, root, alias, state)
+    let result = execute(mut cache, session, call, lens, root, resolved_target, state)
     let generation = session.generation
     session.wipe()
     // Never replay any part of a mutation, or reread a consumed stdin.
@@ -157,9 +269,9 @@ fn dispatch(mut provider: wug_vault.SessionProvider, mut cache: Identities, call
         return result
     }
     let fresh = provider.refresh_after_401(alias, locks, generation) catch {
-        error => return issue(3, error.code())
+        error => return vault_error_reply(error, alias)
     }
-    let retried = execute(mut cache, fresh, call, lens, root, alias, state)
+    let retried = execute(mut cache, fresh, call, lens, root, resolved_target, state)
     fresh.wipe()
     retried
 }

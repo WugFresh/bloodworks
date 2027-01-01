@@ -127,7 +127,7 @@ priv fn jwt_session(body: str, version: str) -> Option<wug_vault.Session> {
         std.Redacted.new(move raw))
 }
 
-priv fn jwt_confirm(move session: wug_vault.Session, alias: str, lock_dir: str) -> wug_cli.Response
+priv fn jwt_confirm(move session: wug_vault.Session, alias: str, lock_dir: str) -> Reply
     needs { sfdc_core.Gateway, wug_vault.Keyring, std.sys.Env, std.sys.Clock, std.sys.Fs }
 {
     let target = sfdc_core.Target { org_id: "", journal_dir: "", lens: .{} }
@@ -152,10 +152,10 @@ priv fn jwt_confirm(move session: wug_vault.Session, alias: str, lock_dir: str) 
     let data = std.json.object()
     data.push("authenticated", .Bool(true))
     data.push("cache", .Str("keyring"))
-    wug_cli.success(.Some(.{ id: org.id.clone(), tier: "sandbox", read_only: false }), data.finish(), .{})
+    wrap_response(wug_cli.success(.Some(.{ id: org.id.clone(), tier: "sandbox", read_only: false }), data.finish(), .{}))
 }
 
-fn login_jwt(call: wug_cli.Invocation, lock_dir: str) -> wug_cli.Response
+fn login_jwt(call: wug_cli.Invocation, lock_dir: str) -> Reply
     needs { sfdc_core.Gateway, wug_vault.Keyring, std.sys.Env, std.sys.Clock, std.sys.Fs }
 {
     let username = call.options.lookup("--username") ?? ""

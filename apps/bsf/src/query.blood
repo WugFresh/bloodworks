@@ -37,6 +37,46 @@ priv fn query_text(ctx: Context, call: wug_cli.Invocation) -> Option<str>
     .Some(call.operands[0].clone())
 }
 
+// Extract the root FROM SObject name from arbitrary SOQL so live INVALID_FIELD
+// responses on subquery/expression SOQL can still surface warm-schema didYouMean.
+priv fn query_from_object(soql: str) -> str {
+    let depth = 0u64
+    let pos = 0u64
+    let after_from = false
+    loop {
+        if pos >= soql.len() { break }
+        let b = soql.byte(pos)
+        if b == '\'' {
+            pos += 1
+            loop {
+                if pos >= soql.len() { return "" }
+                if soql.byte(pos) == '\\' { pos += 2; continue }
+                if soql.byte(pos) == '\'' { pos += 1; break }
+                pos += 1
+            }
+            continue
+        }
+        if b == '(' { depth += 1; pos += 1; continue }
+        if b == ')' { if depth > 0 { depth -= 1 }; pos += 1; continue }
+        if std.text.is_ascii_alnum(b) || b == '_' {
+            let start = pos
+            while pos < soql.len() && (std.text.is_ascii_alnum(soql.byte(pos)) || soql.byte(pos) == '_') {
+                pos += 1
+            }
+            if depth == 0 {
+                let word = soql[start..pos].clone()
+                if after_from {
+                    return if schema_name(word) { word } else { "" }
+                }
+                if std.text.eq_ignore_ascii_case(word, "from") { after_from = true }
+            }
+            continue
+        }
+        pos += 1
+    }
+    ""
+}
+
 // Recognize only a flat SELECT list. Expressions, subqueries, relationship
 // paths and aliases are Salesforce's to validate, not cache misses.
 priv struct Projection {
@@ -82,7 +122,7 @@ priv fn query_projection(soql: str) -> Option<Projection> {
     }
 }
 
-priv fn preflight(ctx: Context, soql: str, selection: Projection) -> Option<wug_cli.Response>
+priv fn preflight(ctx: Context, soql: str, selection: Projection) -> Option<Reply>
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
     let desc = cached_schema(ctx, selection.object)?
@@ -114,31 +154,92 @@ priv fn query_cursor(text: str) -> Option<sfdc_api.QueryCursor> {
     .Some(.{ skip, locator: parts[1].clone() })
 }
 
-// Preserve insertion order, JSON nulls and decimal precision. The union of
-// column names can grow in later rows (e.g. polymorphic references). Guard
-// sparse inputs before allocating a dense grid of mostly missing cells.
-priv fn query_grid(records: [std.json.Value], count: u64, budget: u64) -> Option<std.json.Value> {
-    let cols = std.buf.new<std.json.Value>()
+// Inspect whether every non-null cell in column `col_key` across `0..count` is a
+// complete child array of objects (`[{"Id":...}, ...]`) suitable for `--shape tuples`
+// hoisting into `cols` (`"Contacts(Id,Name)"`).
+priv fn child_tuple_columns(records: [std.json.Value], count: u64, col_key: str) -> Option<Vec<str>> {
+    let saw_list = false
+    let child_cols = Vec.new<str>()
+    let seen = Set.new<str>()
+    for i in 0..count {
+        let .Some(cell) = records[i].get_view(col_key) else { continue }
+        if cell is .Null { continue }
+        let .List { items } = cell else { return .None }
+        saw_list = true
+        for k in 0..items.len() {
+            let .Object { keys, values } = items.get(k) else { return .None }
+            for m in 0..keys.len() {
+                let v = values.get(m)
+                if v is .Object { .. } || v is .List { .. } { return .None }
+                let ck = keys.get(m)
+                if seen.insert(ck.clone()) { child_cols.push(ck.clone()) }
+            }
+        }
+    }
+    if !saw_list || child_cols.is_empty() { return .None }
+    .Some(child_cols)
+}
+
+priv fn pack_child_tuples(cell: std.json.Value, child_cols: [str]) -> std.json.Value {
+    let .List { items } = cell else { return cell.clone() }
+    let out_rows = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if child_cols.len() == 1 {
+            // Single-column child subquery (`(SELECT Id FROM Contacts)`): flatten to scalar list `["003..."]`!
+            out_rows.push(item.get(child_cols[0]) ?? .Null)
+        } else {
+            let tuple = std.buf.new<std.json.Value>()
+            for col in child_cols {
+                tuple.push(item.get(col) ?? .Null)
+            }
+            out_rows.push(.List(tuple))
+        }
+    }
+    .List(out_rows)
+}
+
+// Preserve insertion order, JSON nulls and decimal precision. In `--shape tuples`,
+// hoist complete child subqueries into `cols` (`Contacts(Id)` / `Contacts(Id,Name)`).
+fn query_grid(records: [std.json.Value], count: u64, budget: u64, tuple_shape: bool = false) -> Option<std.json.Value> {
+    let raw_cols = Vec.new<str>()
     let indices = Map.new<str, u64>()
     for i in 0..count {
         let .Object { keys, .. } = records[i] else { return .None }
         for j in 0..keys.len() {
             let key = keys.get(j)
             if indices.contains(key) { continue }
-            indices.insert(key.clone(), cols.len())
-            cols.push(.Str(key.clone()))
-            if cols.len() > budget / count { return .None }
+            indices.insert(key.clone(), raw_cols.len())
+            raw_cols.push(key.clone())
+            if raw_cols.len() > budget / count { return .None }
         }
     }
-    // Build the final JSON rows directly. Keep the source batch available
-    // for byte-budget retries, but never clone a second grid of child trees.
+    let hoisted = Map.new<u64, Vec<str>>()
+    let cols = std.buf.new<std.json.Value>()
+    for c_idx in 0..raw_cols.len() {
+        let col_name = raw_cols[c_idx]
+        if tuple_shape {
+            if child_tuple_columns(records, count, col_name) is .Some(sub_cols) {
+                cols.push(.Str("$col_name(${std.text.join(sub_cols, ",")})"))
+                hoisted.insert(c_idx, move sub_cols)
+                continue
+            }
+        }
+        cols.push(.Str(col_name.clone()))
+    }
     let rows = std.buf.new<std.json.Value>()
     for i in 0..count {
         let .Object { keys, values } = records[i] else { return .None }
-        let row = Vec.filled<std.json.Value>(cols.len(), .Null)
+        let row = Vec.filled<std.json.Value>(raw_cols.len(), .Null)
         for j in 0..keys.len() {
             let index = indices.lookup(keys.get(j))?
-            row[index] = values.get(j).clone()
+            let val = values.get(j).clone()
+            if tuple_shape {
+                if hoisted.lookup(index) is .Some(sub_cols) {
+                    val = pack_child_tuples(val, sub_cols)
+                }
+            }
+            row[index] = move val
         }
         let cells = std.buf.new<std.json.Value>()
         for value in move row { cells.push(move value) }
@@ -154,8 +255,6 @@ priv fn query_grid(records: [std.json.Value], count: u64, budget: u64) -> Option
 // server page. Don't flag unfinished subqueries in rows not yet returned.
 priv fn query_unfinished(value: std.json.Value) -> bool {
     if value is .Object { values, .. } {
-        // Only the REST projector writes this marker on a records wrapper.
-        // A selected field named "truncated" by itself is ordinary data.
         if value.get_view("records").is_some() && (value.get("truncated") ?? .Null) == .Bool(true) {
             return true
         }
@@ -178,7 +277,7 @@ priv struct QueryBatch {
     next: Option<sfdc_api.QueryCursor> = .None,
 }
 
-priv fn query_result(ctx: Context, batch: QueryBatch) -> wug_cli.Response {
+priv fn query_result(ctx: Context, batch: QueryBatch, tuple_shape: bool) -> Reply {
     let budget = ctx.lens.limits.max_output_bytes
     let count = batch.records.len()
     loop {
@@ -198,7 +297,7 @@ priv fn query_result(ctx: Context, batch: QueryBatch) -> wug_cli.Response {
             rows: count, total: .Some(batch.total), truncated: next.is_some(), truncated_subqueries: unfinished,
         }
         if next is .Some(cursor) { meta.next_cursor = .Some("${cursor.skip}:${cursor.locator}") }
-        if query_grid(batch.records, count, budget) is .Some(grid) {
+        if query_grid(batch.records, count, budget, tuple_shape) is .Some(grid) {
             let result = ok(ctx, move grid, move meta)
             if result.compact_len() < budget { return result }
         }
@@ -209,19 +308,27 @@ priv fn query_result(ctx: Context, batch: QueryBatch) -> wug_cli.Response {
 
 // Keep a checkpoint per server page, so even a cutoff caused by the final
 // tuple envelope (rather than the REST byte budget) has a lossless resume.
-priv fn query_pages(ctx: Context, soql: str, opts: sfdc_api.QueryOptions, selection: Option<Projection>) -> wug_cli.Response
+priv fn query_pages(
+    ctx: Context,
+    soql: str,
+    opts: sfdc_api.QueryOptions,
+    selection: Option<Projection>,
+    tuple_shape: bool,
+) -> Reply
     needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
     let batch = QueryBatch {}
     let request = opts.clone()
     request.max_pages = 1
     let visited = Set.new<str>()
+    let from_obj = if selection is .Some(s) { s.object.clone() } else { query_from_object(soql) }
     for i in 0..opts.max_pages {
         if !visited.insert(request.cursor.locator.clone()) { return problem(ctx, 7, "QUERY_CURSOR_LOOP") }
         let page = sfdc_api.query(soql, request)
         if page.response.exit != 0 {
-            if selection is .Some(simple) { forget_schema(ctx, simple.object, page.response) }
-            return failed(ctx, page.response)
+            let err_reply = failed_with_schema(ctx, page.response, from_obj)
+            if !from_obj.is_empty() { forget_schema(ctx, from_obj, page.response) }
+            return err_reply
         }
         let .Ok(records) = try std.json.decode<Vec<std.json.Value>>(page.response.body) else {
             return problem(ctx, 7, "INVALID_QUERY_RESPONSE")
@@ -240,8 +347,6 @@ priv fn query_pages(ctx: Context, soql: str, opts: sfdc_api.QueryOptions, select
         batch.next = page.next_cursor
         let .Some(next) = batch.next else { break }
         if next.locator == request.cursor.locator {
-            // A local cutoff retains the current page and advances its skip.
-            // A server loop instead restarts this locator at row zero.
             if next.skip == 0 && page.rows > 0 { return problem(ctx, 7, "QUERY_CURSOR_LOOP") }
             if batch.records.is_empty() { return problem(ctx, 2, "OUTPUT_LIMIT_TOO_SMALL") }
             break
@@ -252,12 +357,15 @@ priv fn query_pages(ctx: Context, soql: str, opts: sfdc_api.QueryOptions, select
         if request.max_rows == 0 || request.max_bytes < 2 { break }
         request.cursor = next.clone()
     }
-    query_result(ctx, batch)
+    query_result(ctx, batch, tuple_shape)
 }
 
-fn query_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+fn query_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
+    let shape = call.options.lookup("--shape") ?? (std.sys.Env.var("BSF_QUERY_SHAPE") ?? "records")
+    if shape != "records" && shape != "tuples" { return problem(ctx, 2, "INVALID_QUERY_SHAPE") }
+    let tuple_shape = shape == "tuples"
     let rows: Option<u64> = .None
     if call.options.lookup("--limit") is .Some(text) {
         rows = slice_number(text)
@@ -271,8 +379,12 @@ fn query_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
     let soql = query_text(ctx, call) ?? return problem(ctx, 2, "INVALID_QUERY_INPUT")
     if soql.trim().is_empty() { return problem(ctx, 2, "INVALID_QUERY_INPUT") }
     let selection = query_projection(soql)
-    if selection is .Some(simple) && opts.cursor.locator.is_empty() {
+    if call.switches.contains("--refresh") {
+        if selection is .Some(simple) && !ctx.scope.user_id.is_empty() {
+            sfdc_project.cache_invalidate(ctx.scope, simple.object) ?? ()
+        }
+    } else if selection is .Some(simple) && opts.cursor.locator.is_empty() {
         if preflight(ctx, soql, simple) is .Some(error) { return error }
     }
-    query_pages(ctx, soql, opts, selection)
+    query_pages(ctx, soql, opts, selection, tuple_shape)
 }

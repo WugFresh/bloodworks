@@ -2,49 +2,155 @@ namespace bsf
 
 layer Harness = { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs }
 
-test "help is the machine catalog, including auth but no auth tool" {
-    provide { Harness } {
-        std.sys.Env.Test.set("BSF_HOME", "scratch")
-        assert help().compact().contains(wug_cli.help_json())
-        assert usage().contains("org login jwt")
-        assert usage().contains("schema fields <object>")
-        assert !std.sys.Fs.exists("scratch")?
+fn parse_cli(args: [str]) -> Option<wug_cli.Invocation> {
+    match parse_cli_action(args)? {
+        .Run(call) => .Some(call),
+        .Help(_) => wug_cli.parse(["help"]),
     }
 }
 
-test "doctor exposes experimental posture, no credentials, no implicit state" {
+test "help is the machine catalog and subcommand help covers extended commands" {
+    provide { Harness } {
+        std.sys.Env.Test.set("BSF_HOME", "/scratch")
+        assert help().compact().contains("code status")
+        assert help().compact().contains("--probe")
+        assert usage().contains("org login jwt")
+        assert usage().contains("schema fields <object>")
+        assert usage().contains("code status <job_id>")
+        if parse_cli_action(["q", "--help"]) is .Some(.Help(text)) {
+            assert text.contains("--shape")
+        } else {
+            assert false
+        }
+        if parse_cli_action(["help", "code", "status", "--json"]) is .Some(.Help(json_doc)) {
+            assert json_doc.contains("\"code status\"") && json_doc.contains("\"--wait\"")
+        } else {
+            assert false
+        }
+        let .Some(leading) = parse_cli(["-o", "dev", "--json", "q", "--limit=5", "--shape=tuples", "Account"]) else {
+            assert false
+            return
+        }
+        assert leading.options.lookup("--target-org") == .Some("dev")
+        assert leading.options.lookup("--limit") == .Some("5")
+        assert leading.options.lookup("--shape") == .Some("tuples")
+        let .Some(login_short) = parse_cli(["auth", "login", "-a", "dev"]) else { assert false; return }
+        assert login_short.options.lookup("--alias") == .Some("dev")
+        assert !std.sys.Fs.exists("/scratch")?
+    }
+}
+
+test "doctor is offline, exposes confident posture, no credentials and zero state creation" {
     provide { Harness } {
         std.sys.Env.Test.set("BSF_ACCESS_TOKEN_FILE", "sensitive-path")
         let result = doctor(.{})
         assert result.exit_code() == 0
-        assert result.compact().contains("pre-audit")
+        assert result.compact().contains("zero-telemetry; production writes guarded by E_PROD_WRITE_BLOCKED")
+        assert !result.compact().contains("pre-audit")
+        assert !result.compact().contains("experimental")
         assert !result.compact().contains("sensitive-path")
         assert !std.sys.Fs.exists("state.db")?
         assert std.sys.Stdio.Capture.stderr_text()? == ""
     }
 }
 
-test "malformed arguments never reflect input" {
+test "vault auth failures emit crisp actionable next commands" {
+    let auth_req = vault_error_reply(.SfAuthRequired, "dev-sbx")
+    assert auth_req.exit_code() == 3
+    let err = std.json.Value.parse(auth_req.compact())?.get("error")?
+    assert err.get("code")? == .Str("E_SF_AUTH_REQUIRED")
+    assert err.get("next")?.at(0)? == .Str("bsf auth login --alias dev-sbx")
+    assert err.get("next")?.at(1)? == .Str("sf org list")
+
+    let missing_sf = vault_error_reply(.SfNotFound, "dev-sbx")
+    assert missing_sf.exit_code() == 3
+    assert missing_sf.compact().contains("E_SF_NOT_FOUND") && missing_sf.compact().contains("bsf doctor")
+
+    let timeout_sf = vault_error_reply(.SfTimeout, "dev-sbx")
+    assert timeout_sf.exit_code() == 6 && timeout_sf.compact().contains("\"retryable\":true")
+}
+
+test "malformed arguments never reflect input and symmetric banner stays pure" {
     provide { Harness } {
-        assert wug_cli.parse(["--version", "unexpected"]).is_none()
+        assert parse_cli(["--version", "unexpected"]).is_none()
         assert issue(2, "USAGE").emit(.Compact)? == 2
         assert !std.sys.Stdio.Capture.stdout_text()?.contains("unexpected")
+        let plain = banner_text(true)
+        assert plain.contains("BLOODFORCE  bsf 0.2.0")
+        assert plain.contains("  /\\") && !plain.contains("/\\\\")
+        assert !plain.contains("\x1b")
+        assert banner_text(false).len() <= 550
+        assert blood_banner() == "bsf 0.2.0\n"
     }
 }
 
-test "explicit home initializes WAL storage idempotently" {
+test "BSF_HOME validates absolute paths without creating state.db" {
     provide { Harness } {
-        std.sys.Env.Test.set("BSF_HOME", "scratch")
-        assert doctor(.{}).exit_code() == 0
-        assert doctor(.{}).exit_code() == 0
-        assert std.sys.Fs.exists("scratch/state.db")?
-    }
-}
-
-test "empty home is rejected without writing to the working directory" {
-    provide { Harness } {
-        std.sys.Env.Test.set("BSF_HOME", "")
-        assert doctor(.{}).exit_code() == 2
+        std.sys.Env.Test.set("BSF_HOME", "/scratch/home")
+        let ok = doctor(.{})
+        assert ok.exit_code() == 0
+        assert !std.sys.Fs.exists("/scratch/home/state.db")?
+        for bad in ["", "relative/path", "/scratch/../escape"] {
+            std.sys.Env.Test.set("BSF_HOME", bad)
+            assert doctor(.{}).exit_code() == 2
+        }
         assert !std.sys.Fs.exists("state.db")?
+    }
+}
+
+test "target org resolution honors flag, BSF_TARGET_ORG, SF_TARGET_ORG and .sf/config.json" {
+    provide { Harness } {
+        std.sys.Fs.make_dir_all("/repo/.sf")?
+        std.sys.write_text("/repo/.sf/config.json", r#"{"target-org":"proj-sbx"}"#)?
+        let .Some(base) = parse_cli(["ctx"]) else { assert false; return }
+        let from_file = resolve_target_org(base, "/repo")
+        assert from_file.alias == "proj-sbx" && from_file.source == ".sf/config.json"
+        std.sys.Env.Test.set("SF_TARGET_ORG", "sf-env")
+        let from_sf = resolve_target_org(base, "/repo")
+        assert from_sf.alias == "sf-env" && from_sf.source == "SF_TARGET_ORG"
+        std.sys.Env.Test.set("BSF_TARGET_ORG", "bsf-env")
+        let from_bsf = resolve_target_org(base, "/repo")
+        assert from_bsf.alias == "bsf-env" && from_bsf.source == "BSF_TARGET_ORG"
+        let .Some(flagged) = parse_cli(["ctx", "-o", "cli-org"]) else { assert false; return }
+        let from_flag = resolve_target_org(flagged, "/repo")
+        assert from_flag.alias == "cli-org" && from_flag.source == "--target-org"
+    }
+}
+
+test "bsf init supports dry-run and writes bloodforce.toml, cursor mcp config, and auth next steps" {
+    provide { Harness } {
+        std.sys.Fs.make_dir_all("/repo")?
+        let .Some(dry) = parse_cli(["init", "--dry-run", "--mcp", "cursor"]) else { assert false; return }
+        let preview = init_command("/repo", dry)
+        assert preview.exit_code() == 0
+        assert preview.compact().contains("bsf auth login --alias dev")
+        assert !std.sys.Fs.exists("/repo/bloodforce.toml")?
+        let .Some(real) = parse_cli(["init", "--mcp", "cursor", "-o", "dev"]) else { assert false; return }
+        let created = init_command("/repo", real)
+        assert created.exit_code() == 0
+        assert created.compact().contains("bsf doctor --probe -o dev")
+        assert std.sys.Fs.exists("/repo/bloodforce.toml")?
+        let mcp_text = std.sys.Fs.read_regular_bounded_nofollow("/repo/.cursor/mcp.json", 4096)?.to_str()?
+        assert mcp_text.contains("\"bloodforce\"") && mcp_text.contains("\"--target-org\"")
+    }
+}
+
+test "banner fast-path emits compact version on pipes, 7-bit <=550B crest on TTY, and checks Windows VT support" {
+    provide { Harness } {
+        assert blood_banner() == "bsf 0.2.0\n"
+        let plain = banner_text(true)
+        let ansi = banner_text(false)
+        assert plain.len() <= 550 && ansi.len() <= 550
+        assert !plain.contains("\x1b") && ansi.contains("\x1b[1;31m")
+        for i in 0..plain.len() { assert plain.byte(i) < 128 }
+        assert !windows_ansi_capable()
+        std.sys.Env.Test.set("WT_SESSION", "win-terminal-guid")
+        assert windows_ansi_capable()
+        std.sys.Env.Test.unset("WT_SESSION")
+        std.sys.Env.Test.set("TERM_PROGRAM", "vscode")
+        assert windows_ansi_capable()
+        std.sys.Env.Test.unset("TERM_PROGRAM")
+        std.sys.Env.Test.set("TERM", "dumb")
+        assert !windows_ansi_capable()
     }
 }

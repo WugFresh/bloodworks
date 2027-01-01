@@ -28,10 +28,10 @@ const SLICE_ACCOUNT: str = r#"{"name":"Account","fields":[
     {"name":"OwnerId","type":"reference","relationshipName":"Owner","referenceTo":["User"]}
 ],"childRelationships":[{"childSObject":"Contact","relationshipName":"Contacts","field":"AccountId"}]}"#
 
-fn run_schema(ctx: Context, args: [str]) -> wug_cli.Response
+fn run_schema(ctx: Context, args: [str]) -> Reply
     needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
-    let call = wug_cli.parse(args) ?? return issue(2, "USAGE")
+    let call = parse_cli(args) ?? return issue(2, "USAGE")
     schema_command(ctx, call)
 }
 

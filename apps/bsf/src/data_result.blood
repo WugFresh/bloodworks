@@ -45,11 +45,11 @@ priv fn data_item(row: std.json.Value, index: Option<u64>) -> Option<std.json.Va
 
 // A malformed success response is not a retryable server error. The write
 // may already have committed, so keep the intent ID for reconciliation.
-priv fn data_unknown(ctx: Context, reply: sfdc_core.Response) -> wug_cli.Response {
+priv fn data_unknown(ctx: Context, reply: sfdc_core.Response) -> Reply {
     failed(ctx, .{ exit: 77, code: "OUTCOME_UNKNOWN", intent_id: reply.intent_id.clone() })
 }
 
-priv fn data_result(ctx: Context, reply: sfdc_core.Response, batch: bool, key: str) -> wug_cli.Response {
+priv fn data_result(ctx: Context, reply: sfdc_core.Response, batch: bool, key: str) -> Reply {
     if reply.code == "INVALID_COMPOSITE_RESPONSE" { return data_unknown(ctx, reply) }
     if !batch && reply.status == 204 && reply.body.is_empty() {
         let item = std.json.object()
@@ -75,10 +75,11 @@ priv fn data_result(ctx: Context, reply: sfdc_core.Response, batch: bool, key: s
         item
     }
     if partial {
-        return wug_cli.failure(.Partial, .Some(ctx.org.clone()), .{
-            code: "PARTIAL_FAILURE", message: "Inspect record results before retrying any writes.",
-            details: .Some(result),
-        }, .{ rows })
+        return custom_failure(
+            .Partial, .Some(org_view(ctx)), .Some(ctx.org.clone()), "PARTIAL_FAILURE",
+            "Inspect record results before retrying any writes.",
+            .None, .None, [], [], .Some(result), .{ rows },
+        )
     }
     ok(ctx, move result, .{ rows })
 }
