@@ -13,6 +13,29 @@ struct GlobalDescribe {
     sobjects: Vec<SchemaObject>,
 }
 
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct PicklistEntry {
+    pub value: str,
+    pub label: str = "",
+    pub active: bool = true,
+    pub default_value: bool = false,
+    @std.Json(omit_empty)
+    pub valid_for: Option<str> = .None,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct RecordTypeInfo {
+    pub record_type_id: str,
+    pub name: str = "",
+    pub developer_name: str = "",
+    pub active: bool = true,
+    pub available: bool = true,
+    pub default_record_type_mapping: bool = false,
+    pub master: bool = false,
+}
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct SchemaField {
@@ -23,7 +46,14 @@ pub struct SchemaField {
     pub createable: bool = false,
     pub updateable: bool = false,
     pub filterable: bool = false,
+    pub defaulted_on_create: bool = false,
+    pub calculated: bool = false,
+    pub restricted_picklist: bool = false,
     pub length: u64 = 0,
+    @std.Json(omit_empty)
+    pub controller_name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub picklist_values: Vec<PicklistEntry> = [],
     @std.Json(omit_empty)
     pub reference_to: Vec<str> = [],
     @std.Json(omit_empty)
@@ -46,6 +76,99 @@ pub struct Describe {
     pub fields: Vec<SchemaField>,
     @std.Json(rename: "childRelationships", omit_empty)
     pub children: Vec<SchemaChild> = [],
+    @std.Json(rename: "recordTypeInfos", omit_empty)
+    pub record_type_infos: Vec<RecordTypeInfo> = [],
+}
+
+fn valid_record_type_id(id: str) -> bool {
+    if (id.len() != 15 && id.len() != 18) || !id.starts_with("012") { return false }
+    for i in 3..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) { return false }
+    }
+    true
+}
+
+fn valid_base64_mask(mask: str) -> bool {
+    if mask.is_empty() || mask.len() > 512 { return false }
+    for i in 0..mask.len() {
+        let b = mask.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '+' && b != '/' && b != '=' { return false }
+    }
+    (try std.enc.base64_decode_vec(std.bytes.of_str(mask), .Standard)).is_ok()
+}
+
+fn remap_valid_for_mask(mask: str, active_wire_indices: [u64]) -> Option<str> {
+    let .Ok(raw) = try std.enc.base64_decode_vec(std.bytes.of_str(mask), .Standard) else { return .None }
+    let out_len = (active_wire_indices.len() + 7) / 8
+    if out_len == 0 { return .Some("") }
+    let packed = Vec.filled<u8>(out_len, 0u8)
+    for new_idx in 0..active_wire_indices.len() {
+        let old_idx = active_wire_indices[new_idx]
+        let old_byte = old_idx / 8
+        if old_byte < raw.len() {
+            let old_mask = (1u64 << (7 - (old_idx % 8))).to_u8()
+            if (raw[old_byte] & old_mask) != 0 {
+                let dst_byte = new_idx / 8
+                let dst_mask = (1u64 << (7 - (new_idx % 8))).to_u8()
+                packed[dst_byte] = packed[dst_byte] | dst_mask
+            }
+        }
+    }
+    .Some(std.enc.base64_str(packed, .Standard))
+}
+
+fn normalize_describe(mut desc: Describe) -> bool {
+    let controller_remap = Map.new<str, Vec<u64>>()
+    for field in desc.fields {
+        if field.picklist_values.is_empty() { continue }
+        let has_inactive = false
+        let active_indices = Vec.new<u64>()
+        for idx in 0..field.picklist_values.len() {
+            if field.picklist_values[idx].active {
+                active_indices.push(idx)
+            } else {
+                has_inactive = true
+            }
+        }
+        if has_inactive {
+            controller_remap.insert(std.text.ascii_lower_str(field.name), active_indices)
+        }
+    }
+    let clean_fields = Vec.new<SchemaField>()
+    for field in desc.fields {
+        let remap_opt: Option<Vec<u64>> = if field.controller_name is .Some(ctrl) {
+            controller_remap.lookup(std.text.ascii_lower_str(ctrl))
+        } else {
+            .None
+        }
+        let active_entries = Vec.new<PicklistEntry>()
+        for entry in field.picklist_values {
+            if !entry.active { continue }
+            let clean = entry.clone()
+            if clean.valid_for is .Some(vf) {
+                if vf.is_empty() {
+                    clean.valid_for = .None
+                } else {
+                    if !valid_base64_mask(vf) { return false }
+                    if remap_opt is .Some(indices) {
+                        let remapped = remap_valid_for_mask(vf, indices) ?? return false
+                        clean.valid_for = if remapped.is_empty() { .None } else { .Some(remapped) }
+                    }
+                }
+            }
+            active_entries.push(move clean)
+        }
+        let next_field = field.clone()
+        next_field.picklist_values = move active_entries
+        clean_fields.push(move next_field)
+    }
+    desc.fields = move clean_fields
+    let active_rts = Vec.new<RecordTypeInfo>()
+    for rt in desc.record_type_infos {
+        if rt.active { active_rts.push(rt.clone()) }
+    }
+    desc.record_type_infos = move active_rts
+    true
 }
 
 fn valid_describe(desc: Describe) -> bool {
@@ -54,6 +177,15 @@ fn valid_describe(desc: Describe) -> bool {
     for field in desc.fields {
         if !api_name(field.name) || !api_name(field.kind) { return false }
         if !names.insert(std.text.ascii_lower_str(field.name)) { return false }
+        if field.controller_name is .Some(ctrl) {
+            if !api_name(ctrl) { return false }
+        }
+        for p in field.picklist_values {
+            if p.value.len() > 512 || p.label.len() > 512 { return false }
+            if p.valid_for is .Some(vf) {
+                if !valid_base64_mask(vf) { return false }
+            }
+        }
         if field.relationship_name is .Some(rel) {
             if !api_name(rel) { return false }
         }
@@ -67,6 +199,10 @@ fn valid_describe(desc: Describe) -> bool {
             if !api_name(rel) { return false }
         }
     }
+    for rt in desc.record_type_infos {
+        if !valid_record_type_id(rt.record_type_id) || rt.name.len() > 255 { return false }
+        if !rt.developer_name.is_empty() && !api_name(rt.developer_name) { return false }
+    }
     true
 }
 
@@ -74,7 +210,8 @@ fn valid_describe(desc: Describe) -> bool {
 pub fn parse_describe(expected: str, body: str) -> Option<Describe> {
     let parsed: Option<Describe> = try std.json.decode<Describe>(body)
     let .Some(desc) = parsed else { return .None }
-    if !std.text.eq_ignore_ascii_case(expected, desc.name) || !valid_describe(desc) { return .None }
+    if !std.text.eq_ignore_ascii_case(expected, desc.name) { return .None }
+    if !normalize_describe(mut desc) || !valid_describe(desc) { return .None }
     .Some(desc)
 }
 

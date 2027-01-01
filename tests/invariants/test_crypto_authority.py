@@ -68,6 +68,7 @@ def check_crypto(root: Path) -> None:
         bindings = re.sub(r"\s+", "", blood_text(adapter))
         assert "layerAwsLc={crypto.awslc.Sys,crypto.awslc.Live,tls.awslc.Sys,tls.awslc.Live}" in bindings
         assert "layerNative={AwsLc,http.DnsLookup,std.tasks.PoolTasks,http.Client.Live}" in bindings
+        assert "http.Client.Decompress(MAX_RESPONSE)" in bindings
     required = {name: set() for name in graph}
     providers = {name: set() for name in graph}
     for path in sources(root):

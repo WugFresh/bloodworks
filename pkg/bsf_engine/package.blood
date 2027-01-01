@@ -1,0 +1,22 @@
+Package {
+    name: "bsf_engine"
+    version: "0.2.1"
+    src: "src"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "bsf_engine_abi_version",
+            "bsf_spot_entities",
+            "bsf_cartographer_build",
+            "bsf_triangulate_score",
+            "bsf_flatten_factmap",
+            "bsf_verify_license",
+        ]
+    }
+    deps: [
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

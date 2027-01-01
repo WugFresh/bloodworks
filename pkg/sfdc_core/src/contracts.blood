@@ -3,6 +3,41 @@ namespace sfdc_core
 @derive(Copy, Show, Eq)
 pub enum Method { Get, Post, Patch, Delete }
 
+@derive(Copy, Show, Eq)
+pub enum EffectClass {
+    Read,
+    CheckOnly,
+    MutateData,
+    MutateMetadata,
+    MutateCodeOrExec,
+    Denied,
+}
+
+@derive(Copy, Show, Eq)
+pub enum TimeoutTier {
+    Standard,
+    LongRead,
+}
+
+@derive(Show, Eq)
+pub enum RequestHeader {
+    QueryBatchSize(u16),
+    IfModifiedSince(str),
+}
+
+@derive(Show, Eq)
+pub struct WriteTarget {
+    pub object: str,
+    pub op: str,
+}
+
+pub struct RouteDecision {
+    pub effect: EffectClass = .Denied,
+    pub timeout: TimeoutTier = .Standard,
+    pub retry_on_timeout: bool = true,
+    pub write_targets: Vec<WriteTarget> = [],
+}
+
 // Paths are relative to /services/data/v<version>/, with no leading slash.
 pub struct Request {
     method: Method = .Get
@@ -10,6 +45,9 @@ pub struct Request {
     body: str = ""
     modified_since: str = ""
     batch_size: u16 = 0
+    headers: Vec<RequestHeader> = []
+    declared_effect: Option<EffectClass> = .None
+    timeout_tier: Option<TimeoutTier> = .None
 }
 
 pub struct Response {
@@ -20,8 +58,16 @@ pub struct Response {
     code: str = ""
     sf_code: str = ""
     intent_id: str = ""
+    retryable: bool = true
     verified_org: Option<Organization> = .None
     ticket: Option<WriteTicket> = .None
+}
+
+pub fn TimeoutTier.seconds(tier: TimeoutTier) -> u64 {
+    match tier {
+        .Standard => 30,
+        .LongRead => 90,
+    }
 }
 
 pub service Transport {

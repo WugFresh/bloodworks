@@ -11,7 +11,7 @@ priv fn api_name(name: str) -> bool {
 
 priv fn field_path(path: str) -> bool {
     let parts = path.split(".")
-    if parts.len() > 6 { return false }
+    if parts.is_empty() || parts.len() > 6 { return false }
     for part in parts {
         if !api_name(part) { return false }
     }
@@ -26,8 +26,25 @@ priv fn org_key(key: str) -> bool {
     true
 }
 
+priv fn valid_write_op(op: str) -> bool {
+    match op {
+        "create" | "update" | "upsert" | "delete" | "push" | "run" => true,
+        _ => false,
+    }
+}
+
+// Parse and normalize `<SObject>:<op>` (`Object` preserved, `op` lowercased).
+priv fn parse_write_scope_entry(raw: str) -> Option<str> {
+    let parts = raw.split(":")
+    if parts.len() != 2 { return .None }
+    let obj = parts[0]
+    let op = std.text.ascii_lower_str(parts[1])
+    if !api_name(obj) || !valid_write_op(op) { return .None }
+    .Some("$obj:$op")
+}
+
 // Match contiguous Salesforce session tokens (00D<12|15 alnum>!<token>) or
-// auth URL / bearer / refresh-token value shapes.
+// auth URL / bearer / refresh-token / PEM / OAuth credential value shapes.
 priv fn looks_credential_value(text: str) -> bool {
     let lower = std.text.ascii_lower_str(text)
     if lower.contains("force://") || lower.contains("bearer ") || lower.contains("-----begin ") {
@@ -63,12 +80,63 @@ priv fn looks_credential_value(text: str) -> bool {
     false
 }
 
+priv fn custom_sf_suffix_len(lower: str, underscore_pos: u64) -> u64 {
+    if underscore_pos + 3 > lower.len() || lower.byte(underscore_pos) != '_' || lower.byte(underscore_pos + 1) != '_' {
+        return 0
+    }
+    let rest = lower[underscore_pos + 2..lower.len()]
+    for suffix in ["mdt", "c", "r", "e", "b", "x"] {
+        if rest.starts_with(suffix) {
+            let end = underscore_pos + 2 + suffix.len()
+            if end == lower.len() || (!std.text.is_ascii_alnum(lower.byte(end)) && lower.byte(end) != '_') {
+                return suffix.len() + 2
+            }
+        }
+    }
+    0
+}
+
+// Strip valid Salesforce custom API names (`Password_Reset_Date__c`, `Legacy_Token__c`,
+// `Auth_Token__r`) so legitimate custom schema fields never trigger keyword heuristics.
+// Always call `looks_credential_value` BEFORE this helper.
+priv fn strip_custom_sf_identifiers(lower: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(lower.len())
+    let i = 0u64
+    while i < lower.len() {
+        let b = lower.byte(i)
+        if std.text.is_ascii_alpha(b) || b == '*' {
+            let start = i
+            let end = i
+            let custom_end = 0u64
+            while end < lower.len() {
+                let c = lower.byte(end)
+                if !std.text.is_ascii_alnum(c) && c != '_' && c != '*' { break }
+                let suf = custom_sf_suffix_len(lower, end)
+                if suf > 0 && end > start && end + suf - start <= 120 {
+                    custom_end = end + suf
+                    break
+                }
+                end += 1
+            }
+            if custom_end > 0 {
+                out.push_str("sf_custom_id")
+                i = custom_end
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? lower.clone()
+}
+
 priv fn looks_secret(text: str) -> bool {
     if looks_credential_value(text) { return true }
     let lower = std.text.ascii_lower_str(text)
-    // Exempt the English word "secretary" (e.g. Secretary_Name__c) before
+    let without_custom = strip_custom_sf_identifiers(lower)
+    // Exempt the English word "secretary" (e.g. Secretary_Name__c / Secretary) before
     // testing compacted secret keywords.
-    let scrubbed = lower.replace("secretary", "staff")
+    let scrubbed = without_custom.replace("secretary", "staff")
     let compact = scrubbed.replace("_", "").replace("-", "").replace(" ", "")
     for marker in ["password", "passwd", "secret", "privatekey", "token", "apikey", "authurl", "sessionid"] {
         if compact.contains(marker) { return true }
@@ -94,36 +162,40 @@ priv fn find_toml_line(text: str, needle: str) -> u64 {
 
 // Pre-parse line scan catches credential values anywhere, secret markers in
 // comments, and secret key names on syntactically incomplete lines (`password =`).
-priv fn scan_raw_secrets(text: str) fails { LensError } {
+priv fn scan_raw_secrets(text: str, file: str) fails { LensError } {
     let line_no = 1u64
     let start = 0u64
     loop {
         if start >= text.len() { break }
         let end = text.find_from("\n", start) ?? text.len()
         let line = text[start..end]
-        if looks_credential_value(line) { fail lens_err(.Secret, line_no) }
+        if looks_credential_value(line) { fail lens_err(.Secret, line_no, 1, file, "") }
         if (try line.find("#")) is .Ok(hash) {
             let comment = line[hash + 1..line.len()].clone()
-            // Allow SObject API names like *_Token__c in comments while blocking secret markers.
-            let stripped1 = std.text.ascii_lower_str(comment).replace("_token__c", "")
-            let cleaned = stripped1.replace("token__c", "")
-            if looks_secret(cleaned) { fail lens_err(.Secret, line_no) }
+            if looks_secret(comment) { fail lens_err(.Secret, line_no, hash + 2, file, "") }
         }
         let code_part = if (try line.find("#")) is .Ok(h) { line[0..h].clone() } else { line.clone() }
         if (try code_part.find("=")) is .Ok(eq) {
-            if looks_secret(code_part[0..eq].clone()) { fail lens_err(.Secret, line_no) }
+            if looks_secret(code_part[0..eq].clone()) { fail lens_err(.Secret, line_no, 1, file, "") }
         }
         line_no += 1
         start = end + 1
     }
 }
 
+priv fn is_curated_field_list_key(key: str) -> bool {
+    match key {
+        "default_fields" | "hidden_fields" | "triangulate_fields" | "required_on_create" | "required_on_update" => true,
+        _ => false,
+    }
+}
+
 // Inspect decoded keys and values, exempting validated SObject API field names
-// inside `[objects.<Name>]` `default_fields` and `hidden_fields` (`*_Token__c`, `Secretary_Name__c`).
-priv fn reject_secrets_in_doc(value: toml.Value, raw: str, depth: u64, section: str) fails { LensError } {
+// inside `[objects.<Name>]` field lists (`Password_Reset_Date__c`, `*_Token__c`, `Secretary_Name__c`).
+priv fn reject_secrets_in_doc(value: toml.Value, raw: str, depth: u64, section: str, file: str) fails { LensError } {
     match value {
         .Str(text) => {
-            if looks_secret(text) { fail lens_err(.Secret, find_toml_line(raw, text)) }
+            if looks_secret(text) { fail lens_err(.Secret, find_toml_line(raw, text), 1, file, "") }
         },
         .Table(entries) => {
             for entry in entries {
@@ -135,68 +207,114 @@ priv fn reject_secrets_in_doc(value: toml.Value, raw: str, depth: u64, section: 
                 } else {
                     ""
                 }
-                // An SObject named e.g. Auth_Token_Event__c is allowed only under [objects.*].
                 if !(depth == 1 && section == "objects" && api_name(entry.key)) {
-                    if looks_secret(entry.key) { fail lens_err(.Secret, line) }
+                    if looks_secret(entry.key) { fail lens_err(.Secret, line, 1, file, "") }
                 }
-                if depth == 2 && section == "objects.*" && (entry.key == "default_fields" || entry.key == "hidden_fields") {
+                if depth == 2 && section == "objects.*" && is_curated_field_list_key(entry.key) {
                     if entry.value is .Array(items) {
                         let hidden = entry.key == "hidden_fields"
                         for item in items {
                             if item is .Str(field) {
                                 let probe = if hidden { field.replace("*", "X") } else { field.clone() }
                                 if field_path(probe) {
-                                    if looks_credential_value(field) { fail lens_err(.Secret, line) }
+                                    if looks_credential_value(field) { fail lens_err(.Secret, line, 1, file, "") }
                                     continue
                                 }
                             }
-                            reject_secrets_in_doc(item, raw, depth + 1, "")?
+                            reject_secrets_in_doc(item, raw, depth + 1, "", file)?
                         }
                         continue
                     }
                 }
-                reject_secrets_in_doc(entry.value, raw, depth + 1, next_section)?
+                reject_secrets_in_doc(entry.value, raw, depth + 1, next_section, file)?
             }
         },
         .Array(items) => {
-            for item in items { reject_secrets_in_doc(item, raw, depth + 1, "")? }
+            for item in items { reject_secrets_in_doc(item, raw, depth + 1, "", file)? }
         },
         _ => (),
     }
 }
 
-priv fn lens_table(value: toml.Value, raw: str) -> Vec<toml.Entry> fails { LensError } {
+priv fn lens_table(value: toml.Value, file: str, key: str) -> Vec<toml.Entry> fails { LensError } {
     if value is .Table(entries) { return entries.clone() }
-    let _ = raw
-    fail lens_err(.Syntax, 1)
+    fail lens_err(.Syntax, 1, 1, file, key)
 }
 
-priv fn lens_string(value: toml.Value, line: u64) -> str fails { LensError } {
+priv fn lens_string(value: toml.Value, line: u64, file: str, key: str) -> str fails { LensError } {
     if value is .Str(text) { return text.clone() }
-    fail lens_err(.Syntax, line)
+    fail lens_err(.Syntax, line, 1, file, key)
 }
 
-priv fn lens_bool(value: toml.Value, line: u64) -> bool fails { LensError } {
+priv fn lens_bool(value: toml.Value, line: u64, file: str, key: str) -> bool fails { LensError } {
     if value is .Bool(flag) { return flag }
-    fail lens_err(.Syntax, line)
+    fail lens_err(.Syntax, line, 1, file, key)
 }
 
-priv fn positive_limit(value: toml.Value, line: u64) -> u64 fails { LensError } {
+priv fn positive_limit(value: toml.Value, line: u64, file: str, key: str) -> u64 fails { LensError } {
     if value is .Int(n) && n > 0 { return n.to_u64() }
-    fail lens_err(.Limits, line)
+    fail lens_err(.Limits, line, 1, file, key)
 }
 
-priv fn field_list(value: toml.Value, hidden: bool, line: u64) -> Vec<str> fails { LensError } {
-    let .Array(items) = value else { fail lens_err(.Object, line) }
+@derive(Copy, Eq)
+enum FieldListMode {
+    FieldPaths,
+    HiddenGlobs,
+    DirectNames,
+}
+
+fn field_list(value: toml.Value, mode: FieldListMode, line: u64, file: str, key: str) -> Vec<str>
+    fails { LensError }
+{
+    let .Array(items) = value else { fail lens_err(.Object, line, 1, file, key) }
     let fields = Vec.new<str>()
     for item in items {
-        let field = lens_string(item, line)?
-        // A star can stand anywhere an identifier character could appear.
-        // No other glob or query metacharacters are allowed.
-        if hidden {
-            if !field_path(field.replace("*", "X")) { fail lens_err(.Object, line) }
-        } else if !field_path(field) { fail lens_err(.Object, line) }
+        let field = lens_string(item, line, file, key)?
+        match mode {
+            .HiddenGlobs => {
+                if !field_path(field.replace("*", "X")) { fail lens_err(.Object, line, 1, file, key) }
+            },
+            .DirectNames => {
+                if !api_name(field) { fail lens_err(.Object, line, 1, file, key) }
+            },
+            .FieldPaths => {
+                if !field_path(field) { fail lens_err(.Object, line, 1, file, key) }
+            },
+        }
         fields.push(move field)
     }
     fields
+}
+
+priv fn write_scope_list(value: toml.Value, line: u64, file: str, key: str) -> Vec<str> fails { LensError } {
+    let .Array(items) = value else { fail lens_err(.Org, line, 1, file, key) }
+    let scopes = Vec.new<str>()
+    let seen = Set.new<str>()
+    for item in items {
+        let raw = if item is .Str(text) { text } else { fail lens_err(.Org, line, 1, file, key) }
+        let .Some(normalized) = parse_write_scope_entry(raw) else {
+            fail lens_err(.Org, line, 1, file, key)
+        }
+        let dedupe_key = std.text.ascii_lower_str(normalized)
+        if seen.insert(dedupe_key) {
+            scopes.push(move normalized)
+        }
+    }
+    scopes
+}
+
+priv fn valid_query_template(soql: str) -> bool {
+    let trimmed = std.text.trim(soql)
+    if trimmed.len() < 12 || trimmed.len() > 8192 { return false }
+    for ch in trimmed.chars() {
+        if (ch < 32 && ch != 9 && ch != 10 && ch != 13) || (ch >= 127 && ch <= 159) || ch == 8232 || ch == 8233 {
+            return false
+        }
+    }
+    for marker in ["--", "//", "/*", "*/", ";"] {
+        if trimmed.contains(marker) { return false }
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    let normalized_ws = lower.replace("\t", " ").replace("\n", " ").replace("\r", " ")
+    normalized_ws.starts_with("select ") && normalized_ws.contains(" from ")
 }

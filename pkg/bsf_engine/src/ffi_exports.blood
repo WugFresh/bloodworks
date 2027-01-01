@@ -1,0 +1,65 @@
+namespace bsf_engine
+
+// C / WASM (`wasm32-unknown-unknown`) slice ABI exports.
+// Convention:
+// - `input`: UTF-8 JSON request payload
+// - `out`: caller-allocated output buffer for UTF-8 JSON response
+// - Return value:
+//   - `>= 0`: exact byte length written to `out[0..n]`
+//   - `-1`: malformed UTF-8 or invalid JSON input
+//   - `< -1`: output buffer too small; `-ret` is the required byte capacity
+
+priv fn write_json_slice(encoded: str, mut out: [u8]) -> i32 {
+    let src = std.bytes.of_str(encoded)
+    if src.len() > out.len() {
+        let needed = std.num.min(src.len(), 2_000_000_000u64).to_i32()
+        return if needed <= 1 { -2 } else { -needed }
+    }
+    for i in 0u64..src.len() {
+        out[i] = src[i]
+    }
+    src.len().to_i32()
+}
+
+@export("bsf_engine_abi_version")
+pub fn bsf_engine_abi_version() -> i32 { 1 }
+
+@export("bsf_spot_entities")
+pub fn bsf_spot_entities(input: [u8], mut out: [u8]) -> i32 {
+    let .Ok(text) = try std.bytes.to_str(input) else { return -1 }
+    let .Ok(req) = try std.json.decode<SpotEntitiesInput>(text) else { return -1 }
+    let res = spot_entities(req)
+    write_json_slice(std.json.encode(res), mut out)
+}
+
+@export("bsf_cartographer_build")
+pub fn bsf_cartographer_build(input: [u8], mut out: [u8]) -> i32 {
+    let .Ok(text) = try std.bytes.to_str(input) else { return -1 }
+    let .Ok(req) = try std.json.decode<CartographerInput>(text) else { return -1 }
+    let res = build_cartographer_map(req)
+    write_json_slice(std.json.encode(res), mut out)
+}
+
+@export("bsf_triangulate_score")
+pub fn bsf_triangulate_score(input: [u8], mut out: [u8]) -> i32 {
+    let .Ok(text) = try std.bytes.to_str(input) else { return -1 }
+    let .Ok(req) = try std.json.decode<TriangulateQuery>(text) else { return -1 }
+    let res = triangulate_candidates(req)
+    write_json_slice(std.json.encode(res), mut out)
+}
+
+@export("bsf_flatten_factmap")
+pub fn bsf_flatten_factmap(input: [u8], mut out: [u8]) -> i32 {
+    let .Ok(text) = try std.bytes.to_str(input) else { return -1 }
+    let .Ok(req) = try std.json.decode<FlattenFactMapInput>(text) else { return -1 }
+    let res = flatten_factmap(req)
+    write_json_slice(std.json.encode(res), mut out)
+}
+
+@export("bsf_verify_license")
+pub fn bsf_verify_license(input: [u8], mut out: [u8]) -> i32 {
+    let .Ok(text) = try std.bytes.to_str(input) else { return -1 }
+    let .Ok(req) = try std.json.decode<LicenseVerifyInput>(text) else { return -1 }
+    let res = verify_bsf1_license(req.license, req.public_key, req.now_unix_s, req.required_feature, req.expected_org_id)
+    write_json_slice(std.json.encode(res), mut out)
+}

@@ -1,0 +1,294 @@
+namespace bsf_engine
+
+// Full US (50 states + DC + PR) and Canadian (13 provinces/territories) normalization table.
+priv const REGION_CODES: [(str, str); 65] = [
+    ("AL", "alabama"), ("AK", "alaska"), ("AZ", "arizona"), ("AR", "arkansas"),
+    ("CA", "california"), ("CO", "colorado"), ("CT", "connecticut"), ("DE", "delaware"),
+    ("FL", "florida"), ("GA", "georgia"), ("HI", "hawaii"), ("ID", "idaho"),
+    ("IL", "illinois"), ("IN", "indiana"), ("IA", "iowa"), ("KS", "kansas"),
+    ("KY", "kentucky"), ("LA", "louisiana"), ("ME", "maine"), ("MD", "maryland"),
+    ("MA", "massachusetts"), ("MI", "michigan"), ("MN", "minnesota"), ("MS", "mississippi"),
+    ("MO", "missouri"), ("MT", "montana"), ("NE", "nebraska"), ("NV", "nevada"),
+    ("NH", "new hampshire"), ("NJ", "new jersey"), ("NM", "new mexico"), ("NY", "new york"),
+    ("NC", "north carolina"), ("ND", "north dakota"), ("OH", "ohio"), ("OK", "oklahoma"),
+    ("OR", "oregon"), ("PA", "pennsylvania"), ("RI", "rhode island"), ("SC", "south carolina"),
+    ("SD", "south dakota"), ("TN", "tennessee"), ("TX", "texas"), ("UT", "utah"),
+    ("VT", "vermont"), ("VA", "virginia"), ("WA", "washington"), ("WV", "west virginia"),
+    ("WI", "wisconsin"), ("WY", "wyoming"), ("DC", "district of columbia"), ("PR", "puerto rico"),
+    ("AB", "alberta"), ("BC", "british columbia"), ("MB", "manitoba"), ("NB", "new brunswick"),
+    ("NL", "newfoundland and labrador"), ("NS", "nova scotia"), ("NT", "northwest territories"),
+    ("NU", "nunavut"), ("ON", "ontario"), ("PE", "prince edward island"), ("QC", "quebec"),
+    ("SK", "saskatchewan"), ("YT", "yukon"),
+]
+
+/// Normalize a US state or Canadian province/territory name or 2-letter code to its canonical
+/// 2-letter uppercase ISO subdivision code (`"Texas"` / `"tx"` -> `.Some("TX")`).
+pub fn normalize_region_code(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let lower = std.text.ascii_lower_str(trimmed)
+    let upper = std.text.ascii_upper_str(trimmed)
+    for (code, full_name) in REGION_CODES {
+        if upper == code || lower == full_name {
+            return .Some(code.clone())
+        }
+    }
+    .None
+}
+
+priv fn normalize_street(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    if lower.is_empty() { return "" }
+    let cleaned = std.bytes.Bytes.with_capacity(lower.len())
+    for i in 0u64..lower.len() {
+        let b = lower.byte(i)
+        if b == '.' || b == ',' || b == '#' {
+            cleaned.push_byte(' ')
+        } else {
+            cleaned.push_byte(b)
+        }
+    }
+    let flat = cleaned.to_str() ?? ""
+    let out = Vec.new<str>()
+    for tok in flat.split(" ") {
+        if tok.is_empty() { continue }
+        let norm = match tok {
+            "street" => "st",
+            "avenue" => "ave",
+            "boulevard" => "blvd",
+            "road" => "rd",
+            "drive" => "dr",
+            "lane" => "ln",
+            "court" => "ct",
+            "parkway" => "pkwy",
+            "highway" => "hwy",
+            "suite" => "ste",
+            "north" => "n",
+            "south" => "s",
+            "east" => "e",
+            "west" => "w",
+            _ => tok,
+        }
+        out.push(norm.clone())
+    }
+    std.text.join(out, " ")
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct TriangulateCandidate {
+    pub id: str,
+    pub name: str,
+    @std.Json(omit_empty)
+    pub street: str = "",
+    @std.Json(omit_empty)
+    pub city: str = "",
+    @std.Json(omit_empty)
+    pub state: str = "",
+    @std.Json(omit_empty)
+    pub site: str = "",
+    @std.Json(omit_empty)
+    pub parent_name: str = "",
+    @std.Json(omit_empty)
+    pub domain: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TriangulateQuery {
+    pub name: str,
+    @std.Json(omit_empty)
+    pub street: str = "",
+    @std.Json(omit_empty)
+    pub city: str = "",
+    @std.Json(omit_empty)
+    pub state: str = "",
+    @std.Json(omit_empty)
+    pub site: str = "",
+    @std.Json(omit_empty)
+    pub parent_name: str = "",
+    @std.Json(omit_empty)
+    pub domain: str = "",
+    pub candidates: Vec<TriangulateCandidate> = [],
+    pub ambiguity_margin: i64 = 45,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ScoredCandidate {
+    pub id: str,
+    pub name: str,
+    pub score: i64,
+    pub matched_facets: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub city: str = "",
+    @std.Json(omit_empty)
+    pub state: str = "",
+    @std.Json(omit_empty)
+    pub street: str = "",
+    @std.Json(omit_empty)
+    pub site: str = "",
+    @std.Json(omit_empty)
+    pub parent_name: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct TriangulationResult {
+    pub candidates: Vec<ScoredCandidate> = [],
+    pub ambiguous: bool = false,
+    @std.Json(omit_empty)
+    pub resolved_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub differentiators: Vec<str> = [],
+}
+
+priv fn score_text_facet(mut matcher: fuzzy.Matcher, query: str, candidate: str, exact_bonus: i64, fuzzy_scale: i64) -> i64 {
+    let q = query.trim()
+    let c = candidate.trim()
+    if q.is_empty() || c.is_empty() { return 0 }
+    if std.text.eq_ignore_ascii_case(q, c) { return exact_bonus }
+    let ql = std.text.ascii_lower_str(q)
+    let cl = std.text.ascii_lower_str(c)
+    if cl.starts_with(ql) || cl.contains(ql) {
+        return (exact_bonus * 3) / 4
+    }
+    if matcher.score_only(std.bytes.of_str(q), std.bytes.of_str(c)) is .Some(raw_score) {
+        if raw_score > 0 {
+            return std.num.min(exact_bonus - 10, (raw_score * fuzzy_scale) / 100 + 20)
+        }
+    }
+    0
+}
+
+priv fn distinct_non_empty(items: [ScoredCandidate], limit: u64, pick: ScoredCandidate -> str) -> bool {
+    let seen = Set.new<str>()
+    let n = std.num.min(items.len(), limit)
+    for i in 0u64..n {
+        let v = std.text.ascii_lower_str(pick(items[i]).trim())
+        if !v.is_empty() { let _ = seen.insert(v) }
+    }
+    seen.len() >= 2
+}
+
+/// Multi-attribute triangulation scorer combining `fuzzy` name matching, US/CA state/province
+/// code normalization (`TX <-> Texas`, `CA <-> California`, `ON <-> Ontario`), street suffix
+/// normalization, and facet differentiation (`ambiguous` + `differentiators`).
+pub fn triangulate_candidates(query: TriangulateQuery) -> TriangulationResult {
+    let matcher = fuzzy.Matcher.new(.Insensitive)
+    let q_state_norm = normalize_region_code(query.state) ?? std.text.ascii_upper_str(query.state.trim())
+    let q_street_norm = normalize_street(query.street)
+
+    let scored = Vec.new<ScoredCandidate>()
+    for cand in query.candidates {
+        let total = 0i64
+        let matched = Vec.new<str>()
+
+        let name_pts = score_text_facet(mut matcher, query.name, cand.name, 120, 40)
+        if name_pts > 0 {
+            total += name_pts
+            matched.push("Name")
+        }
+
+        if !q_state_norm.is_empty() && !cand.state.trim().is_empty() {
+            let c_state = normalize_region_code(cand.state) ?? std.text.ascii_upper_str(cand.state.trim())
+            if q_state_norm == c_state {
+                total += 80
+                matched.push("BillingState")
+            } else {
+                total -= 45
+            }
+        }
+
+        let city_pts = score_text_facet(mut matcher, query.city, cand.city, 75, 30)
+        if city_pts > 0 {
+            total += city_pts
+            matched.push("BillingCity")
+        } else if !query.city.trim().is_empty() && !cand.city.trim().is_empty() {
+            total -= 25
+        }
+
+        if !q_street_norm.is_empty() && !cand.street.trim().is_empty() {
+            let c_street = normalize_street(cand.street)
+            if q_street_norm == c_street || c_street.contains(q_street_norm) || q_street_norm.contains(c_street) {
+                total += 90
+                matched.push("BillingStreet")
+            }
+        }
+
+        let site_pts = score_text_facet(mut matcher, query.site, cand.site, 70, 25)
+        if site_pts > 0 {
+            total += site_pts
+            matched.push("Site")
+        }
+
+        let parent_pts = score_text_facet(mut matcher, query.parent_name, cand.parent_name, 65, 25)
+        if parent_pts > 0 {
+            total += parent_pts
+            matched.push("Parent.Name")
+        }
+
+        let domain_pts = score_text_facet(mut matcher, query.domain, cand.domain, 85, 30)
+        if domain_pts > 0 {
+            total += domain_pts
+            matched.push("Website")
+        }
+
+        if total > 0 {
+            scored.push(ScoredCandidate {
+                id: cand.id.clone(),
+                name: cand.name.clone(),
+                score: total,
+                matched_facets: matched,
+                city: cand.city.clone(),
+                state: cand.state.clone(),
+                street: cand.street.clone(),
+                site: cand.site.clone(),
+                parent_name: cand.parent_name.clone(),
+            })
+        }
+    }
+
+    // Sort descending by `score`, deterministic tie-break on `id`.
+    for i in 1u64..scored.len() {
+        let j = i
+        while j > 0 {
+            let prev = scored[j - 1].clone()
+            let cur = scored[j].clone()
+            let swap = if cur.score != prev.score {
+                cur.score > prev.score
+            } else {
+                cur.id < prev.id
+            }
+            if !swap { break }
+            scored[j - 1] = move cur
+            scored[j] = move prev
+            j -= 1
+        }
+    }
+
+    if scored.is_empty() {
+        return TriangulationResult { ambiguous: false }
+    }
+
+    let margin = std.num.max(10i64, query.ambiguity_margin)
+    let ambiguous = scored.len() >= 2 && (scored[0].score - scored[1].score) < margin
+    let resolved_id: Option<str> = if !ambiguous { .Some(scored[0].id.clone()) } else { .None }
+
+    let differentiators = Vec.new<str>()
+    if ambiguous {
+        let window = std.num.min(scored.len(), 5u64)
+        if distinct_non_empty(scored, window, { c => c.state.clone() }) { differentiators.push("BillingState") }
+        if distinct_non_empty(scored, window, { c => c.city.clone() }) { differentiators.push("BillingCity") }
+        if distinct_non_empty(scored, window, { c => c.street.clone() }) { differentiators.push("BillingStreet") }
+        if distinct_non_empty(scored, window, { c => c.site.clone() }) { differentiators.push("Site") }
+        if distinct_non_empty(scored, window, { c => c.parent_name.clone() }) { differentiators.push("Parent.Name") }
+    }
+
+    TriangulationResult {
+        candidates: scored,
+        ambiguous,
+        resolved_id,
+        differentiators,
+    }
+}

@@ -168,17 +168,25 @@ fn init_schema_cache() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
         sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
         if sql.sqlite.Sqlite.pragma_str("journal_mode")? != "delete" { fail .Connection }
     }
-    sql.Db.exec_script(r#"CREATE TABLE IF NOT EXISTS schema_v1 (
+    if sql.scalar_opt<str>("SELECT type FROM sqlite_master WHERE name='schema_v1'", [])? is .Some(kind) {
+        if kind == "table" {
+            sql.Db.exec_script("DROP TABLE schema_v1;")?
+        }
+    }
+    sql.Db.exec_script(r#"CREATE TABLE IF NOT EXISTS schema_v2 (
         instance_url TEXT NOT NULL, org_id TEXT NOT NULL, user_id TEXT NOT NULL,
         api_version TEXT NOT NULL, sobject TEXT NOT NULL, fetched_at INTEGER NOT NULL,
         projection TEXT NOT NULL,
         PRIMARY KEY (instance_url, org_id, user_id, api_version, sobject)
-    );"#)?
+    );
+    CREATE VIEW IF NOT EXISTS schema_v1 AS
+        SELECT instance_url, org_id, user_id, api_version, sobject, fetched_at, projection
+        FROM schema_v2;"#)?
 }
 
 const SCOPE_MATCH: str = "instance_url=? AND org_id=? AND user_id=? AND api_version=?"
 
-/// Only the typed allowlist is serializable here. No API accepts a raw
+/// Only the typed `schema_v2` allowlist is serializable here. No API accepts a raw
 /// Salesforce response, and no lens/config is stored in the database.
 pub fn cache_put(scope: CacheScope, desc: Describe, now_s: i64)
     needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
@@ -193,7 +201,7 @@ pub fn cache_put(scope: CacheScope, desc: Describe, now_s: i64)
     if !ensure_private_dir(parent) || !ensure_private_file(path) { fail .Connection }
     provide { sql.sqlite.Open(path, busy_ms: 5000) } {
         init_schema_cache()?
-        let _ = sql.exec("INSERT OR REPLACE INTO schema_v1 (instance_url, org_id, user_id, api_version, sobject, fetched_at, projection) VALUES (?,?,?,?,?,?,?)", params)?
+        let _ = sql.exec("INSERT OR REPLACE INTO schema_v2 (instance_url, org_id, user_id, api_version, sobject, fetched_at, projection) VALUES (?,?,?,?,?,?,?)", params)?
     }
     tighten_sqlite_sidecars(path)
 }
@@ -212,7 +220,7 @@ pub fn cache_get(scope: CacheScope, object: str, now_s: i64, ttl_s: i64) -> Opti
     if !std.sys.Fs.exists(path)? { return .None }
     let body_opt = provide { sql.sqlite.Open(path, busy_ms: 5000) } {
         init_schema_cache()?
-        sql.scalar_opt<str>("SELECT projection FROM schema_v1 WHERE $SCOPE_MATCH AND sobject=? AND fetched_at > ? AND fetched_at <= ?", params)?
+        sql.scalar_opt<str>("SELECT projection FROM schema_v2 WHERE $SCOPE_MATCH AND sobject=? AND fetched_at > ? AND fetched_at <= ?", params)?
     }
     tighten_sqlite_sidecars(path)
     let .Some(body) = body_opt else { return .None }
@@ -239,7 +247,7 @@ pub fn cache_edges(scope: CacheScope, now_s: i64, ttl_s: i64, hidden_by_object: 
     if !std.sys.Fs.exists(path)? { return [] }
     let rows = provide { sql.sqlite.Open(path, busy_ms: 5000) } {
         init_schema_cache()?
-        sql.query_as<CachedObject>("SELECT sobject, projection FROM schema_v1 WHERE $SCOPE_MATCH AND fetched_at > ? AND fetched_at <= ? ORDER BY sobject", params)?
+        sql.query_as<CachedObject>("SELECT sobject, projection FROM schema_v2 WHERE $SCOPE_MATCH AND fetched_at > ? AND fetched_at <= ? ORDER BY sobject", params)?
     }
     tighten_sqlite_sidecars(path)
     let edges: Vec<Relationship> = []
@@ -262,7 +270,7 @@ pub fn cache_invalidate(scope: CacheScope, object: str)
     if !std.sys.Fs.exists(path)? { return }
     provide { sql.sqlite.Open(path, busy_ms: 5000) } {
         init_schema_cache()?
-        let _ = sql.exec("DELETE FROM schema_v1 WHERE $SCOPE_MATCH AND sobject=?", params)?
+        let _ = sql.exec("DELETE FROM schema_v2 WHERE $SCOPE_MATCH AND sobject=?", params)?
     }
     tighten_sqlite_sidecars(path)
 }

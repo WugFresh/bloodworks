@@ -1,0 +1,366 @@
+namespace bsf_engine
+
+// Anchored, ASCII case-insensitive `*` glob matching `sfdc_project.field_matches`.
+pub fn glob_matches_ci(pattern: str, text: str) -> bool {
+    let p = 0u64
+    let i = 0u64
+    let after_star = 0u64
+    let retry = 0u64
+    while i < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            p += 1
+            after_star = p
+            retry = i
+        } else if p < pattern.len() && std.text.ascii_lower(pattern.byte(p)) == std.text.ascii_lower(text.byte(i)) {
+            p += 1
+            i += 1
+        } else if after_star != 0 {
+            retry += 1
+            i = retry
+            p = after_star
+        } else {
+            return false
+        }
+    }
+    for j in p..pattern.len() {
+        if pattern.byte(j) != '*' { return false }
+    }
+    true
+}
+
+pub fn is_hidden_by_globs(field: str, hidden_fields: [str]) -> bool {
+    for pat in hidden_fields {
+        if glob_matches_ci(pat, field) { return true }
+    }
+    false
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct RecentCount {
+    pub sobject: str,
+    pub count: u64 = 1,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct TabSignal {
+    pub sobject: str,
+    @std.Json(omit_empty)
+    pub label: str = "",
+    @std.Json(omit_empty)
+    pub plural_label: str = "",
+    pub custom: bool = false,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct CartographerFieldInput {
+    pub name: str,
+    @std.Json(omit_empty)
+    pub label: str = "",
+    @std.Json(rename: "type")
+    pub kind: str = "string",
+    pub nillable: bool = true,
+    pub relationship_order: i64 = -1,
+    @std.Json(omit_empty)
+    pub reference_to: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub inline_help_text: str = "",
+    @std.Json(omit_empty)
+    pub picklist_labels: Vec<str> = [],
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct CartographerObjectInput {
+    pub name: str,
+    @std.Json(omit_empty)
+    pub label: str = "",
+    @std.Json(omit_empty)
+    pub plural_label: str = "",
+    pub custom: bool = false,
+    @std.Json(omit_empty)
+    pub hidden_fields: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub fields: Vec<CartographerFieldInput> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CartographerInput {
+    @std.Json(omit_empty)
+    pub recent_counts: Vec<RecentCount> = [],
+    @std.Json(omit_empty)
+    pub tabs: Vec<TabSignal> = [],
+    @std.Json(omit_empty)
+    pub app_menu_objects: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub objects: Vec<CartographerObjectInput> = [],
+    @std.Json(omit_empty)
+    pub recent_entity_names: Vec<str> = [],
+    pub max_working_set: u64 = 25,
+    pub max_contextual_strings: u64 = 100,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct RankedObject {
+    pub sobject: str,
+    pub label: str,
+    pub score: u64,
+    pub recent_count: u64,
+    pub in_tabs: bool,
+    pub in_app_menu: bool,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct DagEdge {
+    pub from_object: str,
+    pub field: str,
+    pub to_object: str,
+    pub rel_kind: str,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct GlossaryEntry {
+    pub term: str,
+    pub sobject: str,
+    pub api_name: str,
+    pub kind: str,
+    @std.Json(omit_empty)
+    pub help_summary: str = "",
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct CartographerMap {
+    pub working_set: Vec<RankedObject> = [],
+    pub dag_edges: Vec<DagEdge> = [],
+    pub glossary: Vec<GlossaryEntry> = [],
+    pub contextual_strings: Vec<str> = [],
+}
+
+priv fn core_crm_boost(name: str) -> u64 {
+    if std.text.eq_ignore_ascii_case(name, "Opportunity") { return 20 }
+    if std.text.eq_ignore_ascii_case(name, "Account") { return 18 }
+    if std.text.eq_ignore_ascii_case(name, "Contact") { return 15 }
+    if std.text.eq_ignore_ascii_case(name, "Task") || std.text.eq_ignore_ascii_case(name, "Event") { return 12 }
+    if std.text.eq_ignore_ascii_case(name, "Lead") || std.text.eq_ignore_ascii_case(name, "Case") { return 10 }
+    if std.text.eq_ignore_ascii_case(name, "Report") { return 8 }
+    0
+}
+
+priv fn clean_help_summary(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(trimmed.len(), 140))
+    let prev_space = false
+    for i in 0u64..trimmed.len() {
+        if out.len() >= 140 { break }
+        let b = trimmed.byte(i)
+        if b == '\r' || b == '\n' || b == '\t' || b == ' ' {
+            if !prev_space && out.len() > 0 {
+                out.push_byte(' ')
+                prev_space = true
+            }
+        } else if b >= 32 {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn push_contextual_unique(mut list: Vec<str>, mut seen: Set<str>, phrase: str, cap: u64) {
+    if list.len() >= cap { return }
+    let clean = phrase.trim()
+    if clean.len() < 2 || clean.len() > 64 { return }
+    let lower = std.text.ascii_lower_str(clean)
+    if seen.insert(lower) {
+        list.push(clean.clone())
+    }
+}
+
+priv fn push_glossary_unique(mut list: Vec<GlossaryEntry>, mut seen: Set<str>, entry: GlossaryEntry) {
+    let clean_term = entry.term.trim()
+    if clean_term.len() < 2 || clean_term.len() > 80 { return }
+    let key = "${std.text.ascii_lower_str(clean_term)}|${std.text.ascii_lower_str(entry.sobject)}|${std.text.ascii_lower_str(entry.api_name)}"
+    if seen.insert(key) {
+        let copy = entry.clone()
+        copy.term = clean_term.clone()
+        list.push(move copy)
+    }
+}
+
+/// Pure 5-second Org Cartographer planner: ranks active working-set SObjects from
+/// `RecentlyViewed` + `/tabs` + `/appMenu`, builds the `MasterDetail`/`Lookup`/`Polymorphic`
+/// relationship DAG, curates the spoken-label & `inlineHelpText` glossary, and emits speech
+/// `contextualStrings`.
+pub fn build_cartographer_map(input: CartographerInput) -> CartographerMap {
+    let canonical_names = Map.new<str, str>()
+    let labels = Map.new<str, str>()
+    let recent_by_obj = Map.new<str, u64>()
+    let tab_set = Set.new<str>()
+    let menu_set = Set.new<str>()
+
+    for r in input.recent_counts {
+        if r.sobject.is_empty() { continue }
+        let k = std.text.ascii_lower_str(r.sobject)
+        canonical_names.insert(k.clone(), r.sobject.clone())
+        recent_by_obj.insert(k.clone(), (recent_by_obj.lookup(k) ?? 0u64) + r.count)
+    }
+    for t in input.tabs {
+        if t.sobject.is_empty() { continue }
+        let k = std.text.ascii_lower_str(t.sobject)
+        canonical_names.insert(k.clone(), t.sobject.clone())
+        let _ = tab_set.insert(k.clone())
+        if !t.label.is_empty() { labels.insert(k, t.label.clone()) }
+    }
+    for m in input.app_menu_objects {
+        if m.is_empty() { continue }
+        let k = std.text.ascii_lower_str(m)
+        canonical_names.insert(k.clone(), m.clone())
+        let _ = menu_set.insert(k)
+    }
+    for obj in input.objects {
+        if obj.name.is_empty() { continue }
+        let k = std.text.ascii_lower_str(obj.name)
+        canonical_names.insert(k.clone(), obj.name.clone())
+        if !obj.label.is_empty() { labels.insert(k, obj.label.clone()) }
+    }
+
+    let ranked = Vec.new<RankedObject>()
+    for k in canonical_names.keys() {
+        let name = canonical_names.lookup(k) ?? k.clone()
+        let recent = recent_by_obj.lookup(k) ?? 0u64
+        let in_tabs = tab_set.contains(k)
+        let in_app_menu = menu_set.contains(k)
+        let score = recent * 10
+            + (if in_tabs { 25u64 } else { 0u64 })
+            + (if in_app_menu { 15u64 } else { 0u64 })
+            + core_crm_boost(name)
+        let label = labels.lookup(k) ?? name.clone()
+        ranked.push(RankedObject {
+            sobject: name,
+            label,
+            score,
+            recent_count: recent,
+            in_tabs,
+            in_app_menu,
+        })
+    }
+
+    // Insertion sort descending by score, tie-breaking lexicographically by `sobject`.
+    for i in 1u64..ranked.len() {
+        let j = i
+        while j > 0 {
+            let prev = ranked[j - 1].clone()
+            let cur = ranked[j].clone()
+            let swap = if cur.score != prev.score {
+                cur.score > prev.score
+            } else {
+                cur.sobject < prev.sobject
+            }
+            if !swap { break }
+            ranked[j - 1] = move cur
+            ranked[j] = move prev
+            j -= 1
+        }
+    }
+
+    let ws_cap = std.num.clamp(input.max_working_set, 1u64, 100u64)
+    let working_set = ranked.slice(0, std.num.min(ranked.len(), ws_cap))
+
+    let dag_edges = Vec.new<DagEdge>()
+    let glossary = Vec.new<GlossaryEntry>()
+    let seen_glossary = Set.new<str>()
+    let contextual = Vec.new<str>()
+    let seen_ctx = Set.new<str>()
+    let ctx_cap = std.num.clamp(input.max_contextual_strings, 1u64, 500u64)
+
+    for entity in input.recent_entity_names {
+        push_contextual_unique(mut contextual, mut seen_ctx, entity, ctx_cap)
+    }
+
+    for t in input.tabs {
+        if !t.label.is_empty() {
+            push_glossary_unique(mut glossary, mut seen_glossary, GlossaryEntry {
+                term: t.label.clone(), sobject: t.sobject.clone(), api_name: t.sobject.clone(), kind: "object"
+            })
+            push_contextual_unique(mut contextual, mut seen_ctx, t.label, ctx_cap)
+        }
+        if !t.plural_label.is_empty() {
+            push_glossary_unique(mut glossary, mut seen_glossary, GlossaryEntry {
+                term: t.plural_label.clone(), sobject: t.sobject.clone(), api_name: t.sobject.clone(), kind: "object"
+            })
+            push_contextual_unique(mut contextual, mut seen_ctx, t.plural_label, ctx_cap)
+        }
+    }
+
+    for obj in input.objects {
+        if !obj.label.is_empty() {
+            push_glossary_unique(mut glossary, mut seen_glossary, GlossaryEntry {
+                term: obj.label.clone(), sobject: obj.name.clone(), api_name: obj.name.clone(), kind: "object"
+            })
+            push_contextual_unique(mut contextual, mut seen_ctx, obj.label, ctx_cap)
+        }
+        if !obj.plural_label.is_empty() {
+            push_glossary_unique(mut glossary, mut seen_glossary, GlossaryEntry {
+                term: obj.plural_label.clone(), sobject: obj.name.clone(), api_name: obj.name.clone(), kind: "object"
+            })
+            push_contextual_unique(mut contextual, mut seen_ctx, obj.plural_label, ctx_cap)
+        }
+        for field in obj.fields {
+            if is_hidden_by_globs(field.name, obj.hidden_fields) { continue }
+            if field.kind == "reference" && !field.reference_to.is_empty() {
+                let rel_kind = if field.reference_to.len() > 1
+                    || std.text.eq_ignore_ascii_case(field.name, "WhatId")
+                    || std.text.eq_ignore_ascii_case(field.name, "WhoId") {
+                    "Polymorphic"
+                } else if field.relationship_order >= 0 || !field.nillable {
+                    "MasterDetail"
+                } else {
+                    "Lookup"
+                }
+                for target in field.reference_to {
+                    dag_edges.push(DagEdge {
+                        from_object: obj.name.clone(),
+                        field: field.name.clone(),
+                        to_object: target.clone(),
+                        rel_kind: rel_kind.clone(),
+                    })
+                }
+            }
+            let help = clean_help_summary(field.inline_help_text)
+            if !field.label.is_empty() && (obj.custom || field.name.ends_with("__c") || !help.is_empty()) {
+                push_glossary_unique(mut glossary, mut seen_glossary, GlossaryEntry {
+                    term: field.label.clone(),
+                    sobject: obj.name.clone(),
+                    api_name: field.name.clone(),
+                    kind: "field",
+                    help_summary: help,
+                })
+                push_contextual_unique(mut contextual, mut seen_ctx, field.label, ctx_cap)
+            }
+            for pl in field.picklist_labels {
+                push_glossary_unique(mut glossary, mut seen_glossary, GlossaryEntry {
+                    term: pl.clone(),
+                    sobject: obj.name.clone(),
+                    api_name: field.name.clone(),
+                    kind: "picklist",
+                })
+                push_contextual_unique(mut contextual, mut seen_ctx, pl, ctx_cap)
+            }
+        }
+    }
+
+    CartographerMap {
+        working_set,
+        dag_edges,
+        glossary,
+        contextual_strings: contextual,
+    }
+}

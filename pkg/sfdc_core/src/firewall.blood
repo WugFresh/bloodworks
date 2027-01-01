@@ -31,6 +31,7 @@ priv struct Policy {
     read_only: bool = false
     force_production: bool = false
     allow_anonymous_apex: bool = false
+    write_scope: Option<Vec<str>> = .None
     ticket: Option<WriteTicket> = .None
     session_bind: str = ""
 }
@@ -38,10 +39,14 @@ priv struct Policy {
 priv fn bind_policy(target: Target) -> Policy {
     let org = target.lens.policy_for(target.org_id)
     Policy {
-        org_id: target.org_id.clone(), journal_dir: target.journal_dir.clone(),
-        read_only: org.read_only, force_production: org.tier == "production",
+        org_id: target.org_id.clone(),
+        journal_dir: target.journal_dir.clone(),
+        read_only: org.read_only,
+        force_production: org.tier == "production",
         allow_anonymous_apex: org.allow_anonymous_apex,
-        ticket: target.ticket.clone(), session_bind: target.session_bind.clone(),
+        write_scope: org.write_scope.clone(),
+        ticket: target.ticket.clone(),
+        session_bind: target.session_bind.clone(),
     }
 }
 
@@ -101,10 +106,28 @@ priv fn safe_ascii(value: str, allow_space: bool) -> bool {
     true
 }
 
+pub fn valid_request_headers(req: Request) -> bool {
+    if !safe_ascii(req.modified_since, true) { return false }
+    if req.batch_size != 0 && (req.batch_size < 200 || req.batch_size > 2000) {
+        return false
+    }
+    for header in req.headers {
+        match header {
+            .QueryBatchSize(n) => {
+                if n < 200 || n > 2000 { return false }
+            },
+            .IfModifiedSince(ts) => {
+                if ts.is_empty() || !safe_ascii(ts, true) { return false }
+            },
+        }
+    }
+    true
+}
+
 /// Validate paths assembled from external IDs before handing off to any
 /// transport. Live also checks this at its boundary for every request.
 pub fn safe_path(req: Request) -> bool {
-    if !safe_ascii(req.path, false) || !safe_ascii(req.modified_since, true)
+    if !safe_ascii(req.path, false) || !valid_request_headers(req)
         || req.path.contains("#") || req.path.contains("\\") || req.path.contains("\"")
         || req.path.starts_with("/") || req.path.is_empty() { return false }
     let route = req.path.split("?")[0].clone()
@@ -125,17 +148,30 @@ priv fn anonymous(req: Request) -> bool {
     std.text.ascii_lower_str(req.path).starts_with("tooling/executeanonymous")
 }
 
-// Strict read routes: executeAnonymous is a GET with side effects. Never
-// infer replay safety from the HTTP method alone.
-priv fn read_request(req: Request) -> bool {
-    if req.method != .Get || !req.body.is_empty() { return false }
-    if req.path == "userinfo" { return true }
-    let path = req.path.split("?")[0].clone()
-    if path.contains("%") { return false }
-    for prefix in ["limits", "query", "queryAll", "sobjects", "tooling/query", "tooling/sobjects"] {
-        if path == prefix || path.starts_with("$prefix/") { return true }
+priv fn scope_has_pair(scopes: [str], object: str, op: str) -> bool {
+    let needle = "${std.text.ascii_lower_str(object)}:${std.text.ascii_lower_str(op)}"
+    for entry in scopes {
+        if std.text.ascii_lower_str(entry) == needle { return true }
     }
     false
+}
+
+/// Enforce `[orgs."<18-char-id>"].write_scope` against resolved `(object, op)` targets.
+/// Fails closed when `write_scope` is present and either no target was resolved or
+/// any target lies outside the configured scope. `ContentNote:create` permits linking
+/// the note to its parent record via `ContentDocumentLink:create`.
+pub fn scope_allows_targets(write_scope: Option<Vec<str>>, targets: [WriteTarget]) -> bool {
+    let .Some(scopes) = write_scope else { return true }
+    if scopes.is_empty() || targets.is_empty() { return false }
+    for t in targets {
+        if scope_has_pair(scopes, t.object, t.op) { continue }
+        if std.text.eq_ignore_ascii_case(t.object, "ContentDocumentLink") && t.op == "create"
+            && scope_has_pair(scopes, "ContentNote", "create") {
+            continue
+        }
+        return false
+    }
+    true
 }
 
 // Ambiguous fields must not let the parser's first/last-key behavior
@@ -188,6 +224,9 @@ pub fn identity_request() -> Request {
 priv fn write_allowed(policy: Policy, org: Organization, apex: bool) -> bool needs { std.sys.Env } {
     if !valid_org_id(org.id) || policy.org_id != org.id || policy.read_only
         || (apex && !policy.allow_anonymous_apex) { return false }
+    if policy.write_scope is .Some(scopes) {
+        if scopes.is_empty() { return false }
+    }
     // A trial expiration alone does not establish a sandbox. Treat trial,
     // unknown and forced production as production for the host approval.
     if org.tier == .Sandbox && !policy.force_production { return true }
@@ -279,41 +318,46 @@ priv fn fault(exit: u8, code: str) -> Response {
 pub fn classify_response(move reply: Response) -> Response {
     if reply.exit != 0 { return reply }
     let status = reply.status
+    let retryable = reply.retryable
     if status == 304 || (status >= 200 && status < 300) { return reply }
     if status >= 300 && status < 400 { return fault(6, "E_REDIRECT") }
     let info = parse_sf_error(reply.body)
     if status == 401 {
         reply.body.zeroize()
-        return Response { status, exit: 3, code: "E_SESSION", sf_code: info.sf_code }
+        return Response { status, exit: 3, code: "E_SESSION", sf_code: info.sf_code, retryable: false }
     }
     if status == 408 {
-        return Response { status, body: reply.body, exit: 6, code: "E_TIMEOUT", sf_code: info.sf_code }
+        return Response { status, body: reply.body, exit: 6, code: "E_TIMEOUT", sf_code: info.sf_code, retryable }
     }
     if status == 403 && info.sf_code != "REQUEST_LIMIT_EXCEEDED" && !reply.body.contains("REQUEST_LIMIT_EXCEEDED") {
-        return Response { status, body: reply.body, exit: 4, code: "E_ACCESS", sf_code: info.sf_code }
+        return Response { status, body: reply.body, exit: 4, code: "E_ACCESS", sf_code: info.sf_code, retryable: false }
     }
     if status == 403 || status == 429 || status >= 500 {
-        return Response { status, body: reply.body, exit: 7, code: "E_SERVER", sf_code: info.sf_code }
+        return Response { status, body: reply.body, exit: 7, code: "E_SERVER", sf_code: info.sf_code, retryable }
     }
     if status == 404 || info.sf_code == "INVALID_FIELD" || info.sf_code == "NOT_FOUND" || reply.body.contains("INVALID_FIELD") {
-        return Response { status, body: reply.body, exit: 5, code: "E_SCHEMA", sf_code: info.sf_code }
+        return Response { status, body: reply.body, exit: 5, code: "E_SCHEMA", sf_code: info.sf_code, retryable: false }
     }
     if status == 400 && is_dml_validation_code(info.sf_code) {
-        return Response { status, body: reply.body, exit: 8, code: "VALIDATION_FAILED", sf_code: info.sf_code }
+        return Response { status, body: reply.body, exit: 8, code: "VALIDATION_FAILED", sf_code: info.sf_code, retryable: false }
     }
-    Response { status, body: reply.body, exit: 2, code: "E_REQUEST", sf_code: info.sf_code }
+    Response { status, body: reply.body, exit: 2, code: "E_REQUEST", sf_code: info.sf_code, retryable: false }
 }
 
 priv fn pre_transmission_failure(code: str) -> bool {
     code == "E_BEFORE_SEND" || code == "E_CONNECT" || code == "E_DNS" || code == "E_TLS"
 }
 
-priv fn read_with_backoff(req: Request, send: Request -> Response) -> Response needs { std.sys.Clock } {
+priv fn read_with_backoff(req: Request, retry_on_timeout: bool, send: Request -> Response) -> Response needs { std.sys.Clock } {
     let base = schedule.exponential(100_000_000)
     let plan = base.jittered(.Equal) ?? base
     let driver = plan.start()
     for attempt in 0..3 {
         let reply = send(req)
+        if !retry_on_timeout && (reply.code == "E_TIMEOUT" || reply.status == 408) {
+            reply.retryable = false
+            return classify_response(move reply)
+        }
         if attempt == 2 || !(reply.status == 429 || reply.status == 502 || reply.status == 503
             || reply.status == 504 || reply.code == "E_CONNECTION" || reply.code == "E_CONNECT"
             || reply.code == "E_DNS") {
@@ -418,11 +462,20 @@ priv fn guarded(policy: Policy, req: Request, send: Request -> Response) -> Resp
     needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, crypto.Crypto }
 {
     if !safe_path(req) { return fault(2, "E_PATH") }
-    if read_request(req) { return read_with_backoff(req, send) }
+    let decision = classify_route(req)
+    if decision.effect == .Denied { return fault(2, "E_PATH") }
+    let dispatched = req.clone()
+    dispatched.timeout_tier = .Some(decision.timeout)
+    if decision.effect == .Read {
+        return read_with_backoff(dispatched, decision.retry_on_timeout, send)
+    }
     let blocked = fault(4, "E_PROD_WRITE_BLOCKED")
+    blocked.retryable = false
     if policy.read_only || !valid_org_id(policy.org_id)
-        || (anonymous(req) && !policy.allow_anonymous_apex) { return blocked }
-    if req.method == .Get && !anonymous(req) { return fault(2, "E_PATH") }
+        || (anonymous(req) && !policy.allow_anonymous_apex)
+        || !scope_allows_targets(policy.write_scope, decision.write_targets) {
+        return blocked
+    }
     let now_mono = std.sys.Clock.now()
     let existing_intent = ""
     let verified: Option<Organization> = .None
@@ -439,13 +492,14 @@ priv fn guarded(policy: Policy, req: Request, send: Request -> Response) -> Resp
     let org = if verified is .Some(cached_org) {
         cached_org
     } else {
-        let identity = read_with_backoff(identity_request(), send)
+        let identity = read_with_backoff(identity_request(), true, send)
         if identity.exit != 0 { return identity }
         let .Some(fresh_org) = organization(identity.body) else { return blocked }
         verified_ns = std.sys.Clock.now()
         fresh_org
     }
-    if !write_allowed(policy, org, anonymous(req)) {
+    if !write_allowed(policy, org, anonymous(req))
+        || !scope_allows_targets(policy.write_scope, decision.write_targets) {
         blocked.verified_org = .Some(org)
         return blocked
     }
@@ -453,13 +507,13 @@ priv fn guarded(policy: Policy, req: Request, send: Request -> Response) -> Resp
     let id = if !existing_intent.is_empty() {
         existing_intent
     } else {
-        journal(policy, req) ?? return fault(4, "E_JOURNAL")
+        journal(policy, dispatched) ?? return fault(4, "E_JOURNAL")
     }
     let active_ticket = WriteTicket {
         org: org.clone(), session_bind: policy.session_bind.clone(),
         verified_mono_ns: verified_ns, intent_id: id.clone(),
     }
-    let reply = send(req)
+    let reply = send(dispatched)
     if reply.status == 0 {
         if pre_transmission_failure(reply.code) {
             return Response {
@@ -468,7 +522,7 @@ priv fn guarded(policy: Policy, req: Request, send: Request -> Response) -> Resp
             }
         }
         return Response {
-            status: 0, exit: 77, code: "OUTCOME_UNKNOWN", intent_id: id,
+            status: 0, exit: 77, code: "OUTCOME_UNKNOWN", intent_id: id, retryable: false,
             verified_org: .Some(org), ticket: .Some(active_ticket),
         }
     }
@@ -476,11 +530,13 @@ priv fn guarded(policy: Policy, req: Request, send: Request -> Response) -> Resp
         let info = parse_sf_error(reply.body)
         return Response {
             status: reply.status, body: reply.body, exit: 77, code: "OUTCOME_UNKNOWN",
-            sf_code: info.sf_code, intent_id: id, verified_org: .Some(org), ticket: .Some(active_ticket),
+            sf_code: info.sf_code, intent_id: id, retryable: false,
+            verified_org: .Some(org), ticket: .Some(active_ticket),
         }
     }
     let result = classify_response(move reply)
     result.intent_id = id
+    result.retryable = false
     result.verified_org = .Some(org)
     result.ticket = .Some(active_ticket)
     result

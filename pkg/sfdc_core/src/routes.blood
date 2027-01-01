@@ -1,0 +1,418 @@
+namespace sfdc_core
+
+@derive(Copy, Eq)
+priv enum QueryConstraint {
+    Empty,
+    Any,
+    NoCloneId,
+    OptionalCloneId,
+    RequireAnonymousBody,
+}
+
+@derive(Copy, Eq)
+priv enum BodyConstraint {
+    Empty,
+    JsonObject,
+    OptionalJsonObject,
+}
+
+@derive(Copy, Eq)
+priv enum TargetExtractor {
+    ReadOnly,
+    SegObjectCreate(u64),
+    SegObjectUpdate(u64),
+    SegObjectDelete(u64),
+    ReportCreate,
+    ReportUpdate,
+    ReportDelete,
+    ApexRun,
+    ApexTestRun,
+    CompositeSObjectsCreate,
+    CompositeSObjectsUpdate,
+    CompositeSObjectsUpsert,
+    CompositeSObjectsDelete,
+    CompositeBatch,
+    ContainerAsyncRequest,
+    ToolingCompositeCreate,
+}
+
+priv struct RouteEntry {
+    method: Method,
+    pattern: str,
+    query: QueryConstraint,
+    body: BodyConstraint,
+    effect: EffectClass,
+    timeout: TimeoutTier,
+    retry_on_timeout: bool,
+    extractor: TargetExtractor,
+}
+
+// Default-deny (Method, RoutePattern, EffectClass) firewall table.
+// Order resolves specific literal segments (e.g. ContainerAsyncRequest, ApexLog)
+// before generic `<sobject>` patterns on the same prefix.
+priv const ROUTE_TABLE: [RouteEntry; 51] = [
+    // Identity, limits, navigation & Org Cartographer reads
+    RouteEntry { method: .Get, pattern: "userinfo", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "limits", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "tabs", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "appMenu/AppSwitcher", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "recent", query: .Any, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+
+    // SOQL & SOSL reads (streaming queries get LongRead 90s)
+    RouteEntry { method: .Get, pattern: "query", query: .Any, body: .Empty, effect: .Read, timeout: .LongRead, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "query/<locator>", query: .Empty, body: .Empty, effect: .Read, timeout: .LongRead, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "queryAll", query: .Any, body: .Empty, effect: .Read, timeout: .LongRead, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "queryAll/<locator>", query: .Empty, body: .Empty, effect: .Read, timeout: .LongRead, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "search", query: .Any, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Post, pattern: "parameterizedSearch", query: .Empty, body: .JsonObject, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+
+    // SObject metadata, layouts, QuickActions & record reads
+    RouteEntry { method: .Get, pattern: "sobjects", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "sobjects/<sobject>", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "sobjects/<sobject>/describe", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "sobjects/<sobject>/describe/layouts", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "sobjects/<sobject>/describe/layouts/<id012>", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "sobjects/<sobject>/quickActions", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "sobjects/<sobject>/quickActions/<name>", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "sobjects/<sobject>/quickActions/<name>/describe", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "sobjects/<sobject>/quickActions/<name>/defaultValues", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "sobjects/<sobject>/<id>", query: .Any, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "sobjects/<sobject>/<name>/<ext>", query: .Any, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+
+    // UI-API RecordType picklist & object-info reads
+    RouteEntry { method: .Get, pattern: "ui-api/object-info/<sobject>", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "ui-api/object-info/<sobject>/picklist-values/<id012>", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "ui-api/object-info/<sobject>/picklist-values/<id012>/<name>", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+
+    // Analytics REST: strict separation of transient report runs (Read, 90s, retryable=false)
+    // vs report creation / clone / save / delete (MutateMetadata)
+    RouteEntry { method: .Get, pattern: "analytics/reports", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "analytics/reportTypes", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "analytics/reportTypes/<name>", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "analytics/reports/<id00O>/describe", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "analytics/reports/<id00O>", query: .NoCloneId, body: .Empty, effect: .Read, timeout: .LongRead, retry_on_timeout: false, extractor: .ReadOnly },
+    RouteEntry { method: .Post, pattern: "analytics/reports/<id00O>", query: .Empty, body: .OptionalJsonObject, effect: .Read, timeout: .LongRead, retry_on_timeout: false, extractor: .ReadOnly },
+    RouteEntry { method: .Post, pattern: "analytics/reports", query: .OptionalCloneId, body: .OptionalJsonObject, effect: .MutateMetadata, timeout: .Standard, retry_on_timeout: false, extractor: .ReportCreate },
+    RouteEntry { method: .Patch, pattern: "analytics/reports/<id00O>", query: .Empty, body: .JsonObject, effect: .MutateMetadata, timeout: .Standard, retry_on_timeout: false, extractor: .ReportUpdate },
+    RouteEntry { method: .Delete, pattern: "analytics/reports/<id00O>", query: .Empty, body: .Empty, effect: .MutateMetadata, timeout: .Standard, retry_on_timeout: false, extractor: .ReportDelete },
+
+    // SObject & Composite data mutations
+    RouteEntry { method: .Post, pattern: "sobjects/<sobject>", query: .Empty, body: .OptionalJsonObject, effect: .MutateData, timeout: .Standard, retry_on_timeout: false, extractor: .SegObjectCreate(1) },
+    RouteEntry { method: .Patch, pattern: "sobjects/<sobject>/<id>", query: .Empty, body: .JsonObject, effect: .MutateData, timeout: .Standard, retry_on_timeout: false, extractor: .SegObjectUpdate(1) },
+    RouteEntry { method: .Patch, pattern: "sobjects/<sobject>/<name>/<ext>", query: .Empty, body: .JsonObject, effect: .MutateData, timeout: .Standard, retry_on_timeout: false, extractor: .SegObjectUpdate(1) },
+    RouteEntry { method: .Delete, pattern: "sobjects/<sobject>/<id>", query: .Empty, body: .Empty, effect: .MutateData, timeout: .Standard, retry_on_timeout: false, extractor: .SegObjectDelete(1) },
+    RouteEntry { method: .Post, pattern: "composite/sobjects", query: .Empty, body: .JsonObject, effect: .MutateData, timeout: .Standard, retry_on_timeout: false, extractor: .CompositeSObjectsCreate },
+    RouteEntry { method: .Patch, pattern: "composite/sobjects", query: .Empty, body: .JsonObject, effect: .MutateData, timeout: .Standard, retry_on_timeout: false, extractor: .CompositeSObjectsUpdate },
+    RouteEntry { method: .Patch, pattern: "composite/sobjects/<sobject>/<name>", query: .Empty, body: .JsonObject, effect: .MutateData, timeout: .Standard, retry_on_timeout: false, extractor: .CompositeSObjectsUpsert },
+    RouteEntry { method: .Delete, pattern: "composite/sobjects", query: .Any, body: .Empty, effect: .MutateData, timeout: .Standard, retry_on_timeout: false, extractor: .CompositeSObjectsDelete },
+    RouteEntry { method: .Post, pattern: "composite/tree/<sobject>", query: .Empty, body: .JsonObject, effect: .MutateData, timeout: .Standard, retry_on_timeout: false, extractor: .SegObjectCreate(2) },
+    RouteEntry { method: .Post, pattern: "composite", query: .Empty, body: .JsonObject, effect: .MutateData, timeout: .Standard, retry_on_timeout: false, extractor: .CompositeBatch },
+
+    // Tooling API reads, check-only compiles & code/execution mutations
+    RouteEntry { method: .Get, pattern: "tooling/query", query: .Any, body: .Empty, effect: .Read, timeout: .LongRead, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "tooling/query/<locator>", query: .Empty, body: .Empty, effect: .Read, timeout: .LongRead, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "tooling/sobjects", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "tooling/sobjects/<sobject>/describe", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "tooling/sobjects/ApexLog/<id>/Body", query: .Empty, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "tooling/sobjects/<sobject>/<id>", query: .Any, body: .Empty, effect: .Read, timeout: .Standard, retry_on_timeout: true, extractor: .ReadOnly },
+    RouteEntry { method: .Get, pattern: "tooling/executeAnonymous", query: .RequireAnonymousBody, body: .Empty, effect: .MutateCodeOrExec, timeout: .LongRead, retry_on_timeout: false, extractor: .ApexRun },
+]
+
+priv const TOOLING_MUTATION_TABLE: [RouteEntry; 7] = [
+    RouteEntry { method: .Post, pattern: "tooling/runTestsAsynchronous", query: .Empty, body: .JsonObject, effect: .MutateCodeOrExec, timeout: .Standard, retry_on_timeout: false, extractor: .ApexTestRun },
+    RouteEntry { method: .Post, pattern: "tooling/runTestsSynchronous", query: .Empty, body: .JsonObject, effect: .MutateCodeOrExec, timeout: .LongRead, retry_on_timeout: false, extractor: .ApexTestRun },
+    RouteEntry { method: .Post, pattern: "tooling/sobjects/ContainerAsyncRequest", query: .Empty, body: .JsonObject, effect: .MutateCodeOrExec, timeout: .Standard, retry_on_timeout: false, extractor: .ContainerAsyncRequest },
+    RouteEntry { method: .Post, pattern: "tooling/sobjects/<sobject>", query: .Empty, body: .OptionalJsonObject, effect: .MutateCodeOrExec, timeout: .Standard, retry_on_timeout: false, extractor: .SegObjectCreate(2) },
+    RouteEntry { method: .Patch, pattern: "tooling/sobjects/<sobject>/<id>", query: .Empty, body: .JsonObject, effect: .MutateCodeOrExec, timeout: .Standard, retry_on_timeout: false, extractor: .SegObjectUpdate(2) },
+    RouteEntry { method: .Delete, pattern: "tooling/sobjects/<sobject>/<id>", query: .Empty, body: .Empty, effect: .MutateCodeOrExec, timeout: .Standard, retry_on_timeout: false, extractor: .SegObjectDelete(2) },
+    RouteEntry { method: .Post, pattern: "tooling/composite/sobjects", query: .Empty, body: .JsonObject, effect: .MutateCodeOrExec, timeout: .Standard, retry_on_timeout: false, extractor: .ToolingCompositeCreate },
+]
+
+priv fn seg_api_name(seg: str) -> bool {
+    if seg.is_empty() || seg.len() > 128 || !std.text.is_ascii_alpha(seg.byte(0)) { return false }
+    for i in 1..seg.len() {
+        let b = seg.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn seg_id_or_locator(seg: str) -> bool {
+    if seg.is_empty() || seg.len() > 128 { return false }
+    for i in 0..seg.len() {
+        let b = seg.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn seg_prefixed_sf_id(seg: str, prefix: str) -> bool {
+    if (seg.len() != 15 && seg.len() != 18) || !seg.starts_with(prefix) { return false }
+    for i in prefix.len()..seg.len() {
+        if !std.text.is_ascii_alnum(seg.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn seg_matches(pat: str, seg: str) -> bool {
+    match pat {
+        "<sobject>" | "<name>" => seg_api_name(seg),
+        "<id>" | "<locator>" => seg_id_or_locator(seg),
+        "<id00O>" => seg_prefixed_sf_id(seg, "00O"),
+        "<id012>" => seg_prefixed_sf_id(seg, "012"),
+        "<ext>" => !seg.is_empty() && seg != "." && seg != ".." && seg.len() <= 256,
+        _ => pat == seg,
+    }
+}
+
+priv fn pattern_matches(pattern: str, segments: [str]) -> bool {
+    let pat_segs = pattern.split("/")
+    if pat_segs.len() != segments.len() { return false }
+    for i in 0..pat_segs.len() {
+        if !seg_matches(pat_segs[i], segments[i]) { return false }
+    }
+    true
+}
+
+priv fn query_has_param_ci(query: str, target_key: str) -> bool {
+    if query.is_empty() { return false }
+    for pair in query.split("&") {
+        let kv = pair.split("=")
+        if !kv.is_empty() && std.text.eq_ignore_ascii_case(kv[0], target_key) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn query_matches_clone_id(query: str) -> bool {
+    if query.is_empty() { return true }
+    let parts = query.split("&")
+    if parts.len() != 1 { return false }
+    let kv = parts[0].split("=")
+    kv.len() == 2 && kv[0] == "cloneId" && seg_prefixed_sf_id(kv[1], "00O")
+}
+
+priv fn query_matches(rule: QueryConstraint, query: str) -> bool {
+    match rule {
+        .Empty => query.is_empty(),
+        .Any => true,
+        .NoCloneId => !query_has_param_ci(query, "cloneId"),
+        .OptionalCloneId => query_matches_clone_id(query),
+        .RequireAnonymousBody => query_has_param_ci(query, "anonymousBody"),
+    }
+}
+
+priv fn is_single_json_object(body: str) -> bool {
+    let stream = std.json.Cursor.new(body)
+    let .Ok(.Some(doc)) = try stream.next_doc() else { return false }
+    stream.at_end() && (doc.kind() ?? .Null) == .Object
+}
+
+priv fn body_matches(rule: BodyConstraint, body: str) -> bool {
+    match rule {
+        .Empty => body.is_empty(),
+        .JsonObject => !body.is_empty() && is_single_json_object(body),
+        .OptionalJsonObject => body.is_empty() || is_single_json_object(body),
+    }
+}
+
+priv fn push_unique_target(mut out: Vec<WriteTarget>, object: str, op: str) {
+    for existing in out {
+        if std.text.eq_ignore_ascii_case(existing.object, object) && existing.op == op {
+            return
+        }
+    }
+    out.push(WriteTarget { object: object.clone(), op: op.clone() })
+}
+
+priv fn extract_composite_sobjects_targets(body: str, op: str) -> Option<Vec<WriteTarget>> {
+    let root = std.json.Value.parse(body) ?? return .None
+    let records = root.get("records") ?? .Null
+    if !records.is_array() || records.len() == 0 || records.len() > 200 { return .None }
+    let targets = Vec.new<WriteTarget>()
+    for i in 0..records.len() {
+        let rec = records.at(i) ?? .Null
+        let attrs = rec.get("attributes") ?? .Null
+        let sobject = (attrs.get("type") ?? .Null).as_str() ?? ""
+        if !seg_api_name(sobject) { return .None }
+        push_unique_target(mut targets, sobject, op)
+    }
+    .Some(targets)
+}
+
+priv fn parse_method_name(name: str) -> Option<Method> {
+    if std.text.eq_ignore_ascii_case(name, "GET") { return .Some(.Get) }
+    if std.text.eq_ignore_ascii_case(name, "POST") { return .Some(.Post) }
+    if std.text.eq_ignore_ascii_case(name, "PATCH") { return .Some(.Patch) }
+    if std.text.eq_ignore_ascii_case(name, "DELETE") { return .Some(.Delete) }
+    .None
+}
+
+priv fn strip_services_data_prefix(url: str) -> Option<str> {
+    if !url.starts_with("/services/data/v") { return .Some(url.clone()) }
+    let rest = url[16..url.len()]
+    let .Ok(slash) = try rest.find("/") else { return .None }
+    if slash < 3 || slash > 6 { return .None }
+    .Some(rest[slash + 1..rest.len()].clone())
+}
+
+priv fn classify_composite_batch(body: str) -> Option<Vec<WriteTarget>> {
+    let root = std.json.Value.parse(body) ?? return .None
+    let items = root.get("compositeRequest") ?? .Null
+    if !items.is_array() || items.len() == 0 || items.len() > 25 { return .None }
+    let targets = Vec.new<WriteTarget>()
+    for i in 0..items.len() {
+        let sub = items.at(i) ?? .Null
+        let method_str = (sub.get("method") ?? .Null).as_str() ?? ""
+        let method = parse_method_name(method_str) ?? return .None
+        let raw_url = (sub.get("url") ?? .Null).as_str() ?? ""
+        let rel_path = strip_services_data_prefix(raw_url) ?? return .None
+        // Forbid recursive composite nesting inside a composite batch.
+        if std.text.ascii_lower_str(rel_path).starts_with("composite") { return .None }
+        let sub_body_val = sub.get("body") ?? .Null
+        let sub_body = if sub_body_val.is_null() { "" } else { "{}" }
+        let sub_req = Request { method, path: rel_path, body: sub_body }
+        if !safe_path(sub_req) { return .None }
+        let sub_decision = classify_non_composite(sub_req)
+        match sub_decision.effect {
+            .Denied | .MutateCodeOrExec => return .None,
+            .Read => (),
+            .CheckOnly | .MutateData | .MutateMetadata => {
+                if sub_decision.write_targets.is_empty() { return .None }
+                for wt in sub_decision.write_targets {
+                    push_unique_target(mut targets, wt.object, wt.op)
+                }
+            },
+        }
+    }
+    .Some(targets)
+}
+
+priv fn resolve_entry(entry: RouteEntry, segments: [str], req: Request) -> RouteDecision {
+    let timeout = req.timeout_tier ?? entry.timeout
+    let effect = entry.effect
+    let targets = Vec.new<WriteTarget>()
+    match entry.extractor {
+        .ReadOnly => (),
+        .SegObjectCreate(idx) => push_unique_target(mut targets, segments[idx], "create"),
+        .SegObjectUpdate(idx) => push_unique_target(mut targets, segments[idx], "update"),
+        .SegObjectDelete(idx) => push_unique_target(mut targets, segments[idx], "delete"),
+        .ReportCreate => push_unique_target(mut targets, "Report", "create"),
+        .ReportUpdate => push_unique_target(mut targets, "Report", "update"),
+        .ReportDelete => push_unique_target(mut targets, "Report", "delete"),
+        .ApexRun => push_unique_target(mut targets, "Apex", "run"),
+        .ApexTestRun => push_unique_target(mut targets, "ApexTest", "run"),
+        .CompositeSObjectsCreate => {
+            if extract_composite_sobjects_targets(req.body, "create") is .Some(list) {
+                targets = move list
+            } else {
+                push_unique_target(mut targets, "CompositeSObjects", "create")
+            }
+        },
+        .CompositeSObjectsUpdate => {
+            if extract_composite_sobjects_targets(req.body, "update") is .Some(list) {
+                targets = move list
+            } else {
+                push_unique_target(mut targets, "CompositeSObjects", "update")
+            }
+        },
+        .CompositeSObjectsUpsert => push_unique_target(mut targets, segments[2], "update"),
+        .CompositeSObjectsDelete => push_unique_target(mut targets, "CompositeSObjects", "delete"),
+        .CompositeBatch => {
+            let .Some(list) = classify_composite_batch(req.body) else {
+                return RouteDecision { effect: .Denied }
+            }
+            targets = move list
+        },
+        .ContainerAsyncRequest => {
+            let root = std.json.Value.parse(req.body) ?? .Null
+            let check_only = (root.get("IsCheckOnly") ?? .Null).as_bool() ?? false
+            if check_only {
+                effect = .CheckOnly
+                push_unique_target(mut targets, "ContainerAsyncRequest", "check")
+            } else {
+                push_unique_target(mut targets, "ContainerAsyncRequest", "create")
+            }
+        },
+        .ToolingCompositeCreate => {
+            if extract_composite_sobjects_targets(req.body, "create") is .Some(list) {
+                targets = move list
+            } else {
+                push_unique_target(mut targets, "ToolingComposite", "create")
+            }
+        },
+    }
+    if req.declared_effect is .Some(declared) {
+        if declared != effect { return RouteDecision { effect: .Denied } }
+    }
+    RouteDecision {
+        effect,
+        timeout,
+        retry_on_timeout: entry.retry_on_timeout,
+        write_targets: targets,
+    }
+}
+
+priv fn split_route_and_query(path: str) -> (str, str) {
+    if (try path.find("?")) is .Ok(q_pos) {
+        let raw_route = path[0..q_pos]
+        let query = path[q_pos + 1..path.len()]
+        let norm_route = if raw_route.len() > 1 && raw_route.ends_with("/") {
+            raw_route[0..raw_route.len() - 1].clone()
+        } else {
+            raw_route.clone()
+        }
+        (norm_route, query.clone())
+    } else {
+        let norm_route = if path.len() > 1 && path.ends_with("/") {
+            path[0..path.len() - 1].clone()
+        } else {
+            path.clone()
+        }
+        (norm_route, "")
+    }
+}
+
+priv fn classify_non_composite(req: Request) -> RouteDecision {
+    let (route, query) = split_route_and_query(req.path)
+    if route.is_empty() { return RouteDecision { effect: .Denied } }
+    let segments = route.split("/")
+    for entry in ROUTE_TABLE {
+        if entry.extractor == .CompositeBatch { continue }
+        if entry.method == req.method && pattern_matches(entry.pattern, segments)
+            && query_matches(entry.query, query) && body_matches(entry.body, req.body) {
+            return resolve_entry(entry, segments, req)
+        }
+    }
+    for entry in TOOLING_MUTATION_TABLE {
+        if entry.method == req.method && pattern_matches(entry.pattern, segments)
+            && query_matches(entry.query, query) && body_matches(entry.body, req.body) {
+            return resolve_entry(entry, segments, req)
+        }
+    }
+    RouteDecision { effect: .Denied }
+}
+
+/// Evaluate `(req.method, req.path, req.body)` against the default-deny route table.
+/// Any unlisted route, query mismatch (such as `?cloneId=` on a report read), or
+/// `declared_effect` mismatch fails closed with `EffectClass.Denied`.
+pub fn classify_route(req: Request) -> RouteDecision {
+    if !safe_path(req) { return RouteDecision { effect: .Denied } }
+    let (route, query) = split_route_and_query(req.path)
+    if route.is_empty() { return RouteDecision { effect: .Denied } }
+    let segments = route.split("/")
+    for entry in ROUTE_TABLE {
+        if entry.method == req.method && pattern_matches(entry.pattern, segments)
+            && query_matches(entry.query, query) && body_matches(entry.body, req.body) {
+            return resolve_entry(entry, segments, req)
+        }
+    }
+    for entry in TOOLING_MUTATION_TABLE {
+        if entry.method == req.method && pattern_matches(entry.pattern, segments)
+            && query_matches(entry.query, query) && body_matches(entry.body, req.body) {
+            return resolve_entry(entry, segments, req)
+        }
+    }
+    RouteDecision { effect: .Denied }
+}

@@ -1,0 +1,178 @@
+namespace bsf_engine
+
+pub const BSF1_PREFIX: str = "BSF1"
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct LicenseClaims {
+    pub tier: str,
+    pub seats: u64 = 1,
+    pub exp: i64,
+    @std.Json(omit_empty)
+    pub features: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub sub: str = "",
+    @std.Json(omit_empty)
+    pub org_id: str = "",
+    pub iat: i64 = 0,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct LicenseVerdict {
+    pub valid: bool,
+    pub code: str,
+    @std.Json(omit_empty)
+    pub tier: str = "",
+    pub seats: u64 = 0,
+    pub exp: i64 = 0,
+    @std.Json(omit_empty)
+    pub features: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub org_id: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LicenseVerifyInput {
+    pub license: str,
+    pub public_key: str,
+    pub now_unix_s: i64,
+    @std.Json(omit_empty)
+    pub required_feature: str = "",
+    @std.Json(omit_empty)
+    pub expected_org_id: str = "",
+}
+
+priv fn decode_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+pub fn decode_hex_bytes(hex: str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 { return .None }
+    let out = Vec.with_capacity<u8>(hex.len() / 2)
+    let i = 0u64
+    while i < hex.len() {
+        let hi = decode_hex_nibble(hex.byte(i))?
+        let lo = decode_hex_nibble(hex.byte(i + 1))?
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    .Some(out)
+}
+
+priv fn decode_pubkey32(encoded: str) -> Option<Vec<u8>> {
+    let trimmed = encoded.trim()
+    if trimmed.len() == 64 {
+        let bytes = decode_hex_bytes(trimmed)?
+        if bytes.len() == 32 { return .Some(bytes) }
+    }
+    if (try std.enc.base64_decode_vec(std.bytes.of_str(trimmed), .UrlNoPad)) is .Ok(b64u) {
+        if b64u.len() == 32 { return .Some(b64u) }
+    }
+    if (try std.enc.base64_decode_vec(std.bytes.of_str(trimmed), .Standard)) is .Ok(b64) {
+        if b64.len() == 32 { return .Some(b64) }
+    }
+    .None
+}
+
+priv fn valid_tier(tier: str) -> bool {
+    tier == "pro" || tier == "team" || tier == "enterprise"
+}
+
+/// Offline Ed25519 `BSF1.<payload_b64url>.<sig_b64url>` license verifier.
+/// Verifies signature authenticity BEFORE parsing claims, enforces `exp > now_unix_s`,
+/// `seats >= 1`, known paid `tier`, optional `expected_org_id`, and `required_feature`.
+pub fn verify_bsf1_license(
+    license_str: str,
+    public_key: str,
+    now_unix_s: i64,
+    required_feature: str = "",
+    expected_org_id: str = "",
+) -> LicenseVerdict {
+    let .Some(pk_bytes) = decode_pubkey32(public_key) else {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_PUBKEY" }
+    }
+    let trimmed = license_str.trim()
+    let parts = trimmed.split(".")
+    if parts.len() != 3 || parts[0] != BSF1_PREFIX || parts[1].is_empty() || parts[2].is_empty() {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_FORMAT" }
+    }
+    if parts[1].contains("=") || parts[2].contains("=") || parts[1].len() > 8192 {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_FORMAT" }
+    }
+    let .Ok(sig_bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad) else {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
+    }
+    if sig_bytes.len() != 64 {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
+    }
+    let signing_input = "${parts[0]}.${parts[1]}"
+    if !ed25519_verify(pk_bytes, std.bytes.of_str(signing_input), sig_bytes) {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
+    }
+
+    let .Ok(payload_bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) else {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_PAYLOAD" }
+    }
+    let .Ok(payload_json) = try payload_bytes.to_str() else {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_PAYLOAD" }
+    }
+    let .Ok(claims) = try std.json.decode<LicenseClaims>(payload_json) else {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_PAYLOAD" }
+    }
+    if !valid_tier(claims.tier) || claims.seats == 0 {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_CLAIMS" }
+    }
+    if claims.iat > 0 && claims.exp <= claims.iat {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_CLAIMS" }
+    }
+    if claims.exp <= now_unix_s {
+        return LicenseVerdict {
+            valid: false,
+            code: "E_LICENSE_EXPIRED",
+            tier: claims.tier,
+            seats: claims.seats,
+            exp: claims.exp,
+            features: claims.features,
+            org_id: claims.org_id,
+        }
+    }
+    if !expected_org_id.is_empty() && !claims.org_id.is_empty()
+        && !std.text.eq_ignore_ascii_case(claims.org_id, expected_org_id) {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_ORG_MISMATCH" }
+    }
+    if !required_feature.is_empty() && !claims.features.contains(required_feature) {
+        return LicenseVerdict {
+            valid: false,
+            code: "E_LICENSE_FEATURE_MISSING",
+            tier: claims.tier,
+            seats: claims.seats,
+            exp: claims.exp,
+            features: claims.features,
+            org_id: claims.org_id,
+        }
+    }
+    LicenseVerdict {
+        valid: true,
+        code: "OK",
+        tier: claims.tier,
+        seats: claims.seats,
+        exp: claims.exp,
+        features: claims.features,
+        org_id: claims.org_id,
+    }
+}
+
+/// Deterministic offline helper for minting `BSF1.<payload_b64url>.<sig_b64url>` test vectors.
+pub fn sign_bsf1_license(claims: LicenseClaims, seed32: [u8]) -> Option<str> {
+    let payload_json = std.json.encode(claims)
+    let payload_b64 = std.enc.base64_str(std.bytes.of_str(payload_json), .UrlNoPad)
+    let signing_input = "$BSF1_PREFIX.$payload_b64"
+    let sig = ed25519_sign(seed32, std.bytes.of_str(signing_input))?
+    let sig_b64 = std.enc.base64_str(sig, .UrlNoPad)
+    .Some("$signing_input.$sig_b64")
+}

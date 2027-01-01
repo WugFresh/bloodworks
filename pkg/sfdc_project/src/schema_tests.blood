@@ -52,6 +52,53 @@ test "L2 validates wire fields, strips unprojected metadata, and respects hidden
     assert parse_describe("Account", r#"{"name":"Account","fields":[{"name":"Id","type":"id"},{"name":"ID","type":"id"}]}"#).is_none()
 }
 
+test "schema_v2 projects active picklistValues, remaps validFor past inactive controller entries, and keeps RecordTypeInfos" {
+    // Controller wire entries: 0=Retired(inactive), 1=Open(active), 2=Closed(active).
+    // Raw validFor bit 2 (0x20 -> "IA==") points to Closed (wire index 2 -> active index 1 -> 0x40 -> "QA==").
+    let body = r#"{
+        "name": "Opportunity",
+        "recordTypeInfos": [
+            {"recordTypeId": "012000000000001AAA", "name": "Enterprise", "developerName": "Enterprise", "active": true, "available": true, "defaultRecordTypeMapping": true},
+            {"recordTypeId": "012000000000002AAA", "name": "RetiredRT", "developerName": "RetiredRT", "active": false, "available": false}
+        ],
+        "fields": [
+            {
+                "name": "StageCategory__c",
+                "type": "picklist",
+                "createable": true,
+                "restrictedPicklist": true,
+                "picklistValues": [
+                    {"value": "Retired", "label": "Retired", "active": false},
+                    {"value": "Open", "label": "Open", "active": true},
+                    {"value": "Closed", "label": "Closed", "active": true}
+                ]
+            },
+            {
+                "name": "LossReason__c",
+                "type": "picklist",
+                "createable": true,
+                "restrictedPicklist": true,
+                "controllerName": "StageCategory__c",
+                "picklistValues": [
+                    {"value": "Price", "label": "Price", "active": true, "validFor": "IA=="},
+                    {"value": "LegacyReason", "label": "Legacy", "active": false, "validFor": "gA=="}
+                ]
+            }
+        ]
+    }"#
+    let desc = parse_describe("Opportunity", body) ?? Describe { name: "", fields: [] }
+    assert desc.record_type_infos.len() == 1
+    assert desc.record_type_infos[0].developer_name == "Enterprise"
+    let ctrl = schema_field(desc, "StageCategory__c", [], false) ?? SchemaField { name: "", kind: "" }
+    assert ctrl.picklist_values.len() == 2
+    assert ctrl.picklist_values[0].value == "Open"
+    assert ctrl.picklist_values[1].value == "Closed"
+    let dep = schema_field(desc, "LossReason__c", [], false) ?? SchemaField { name: "", kind: "" }
+    assert dep.picklist_values.len() == 1
+    assert !valid_for_matches(dep.picklist_values[0].valid_for ?? "", 0)
+    assert valid_for_matches(dep.picklist_values[0].valid_for ?? "", 1)
+}
+
 test "didYouMean ranks transpositions and hides exact, distant, and excluded names" {
     let desc = sample_opportunity()
     assert suggest_fields(desc, "StgaeName", []) == ["StageName"]

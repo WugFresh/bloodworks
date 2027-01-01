@@ -1,0 +1,270 @@
+namespace bsf_engine
+
+test "speculative spotter strips punctuation and conversational filler before 4-hash intent digest" {
+    let clean = spot_entities(SpotEntitiesInput { text: "open deals for acme" })
+    let noisy = spot_entities(SpotEntitiesInput { text: "Um, can you show open deals for Acme?" })
+    let noisy2 = spot_entities(SpotEntitiesInput { text: "  Uh... hey, please show me open deals for ACME! Thanks… " })
+
+    assert clean.normalized_text == "open deals for acme"
+    assert noisy.normalized_text == "open deals for acme"
+    assert noisy2.normalized_text == "open deals for acme"
+
+    // Exact 4-sub-hash invariance -> 0 duplicate REST calls!
+    assert clean.hashes == noisy.hashes
+    assert clean.hashes == noisy2.hashes
+    assert clean.hashes.h_intent != 0
+    assert clean.hashes.h_entity != 0
+    assert clean.hashes.h_contract == 0
+    assert clean.hashes.h_slots == 0
+
+    assert clean.hints.len() == 1
+    assert clean.hints[0].effect == "Read"
+    assert clean.hints[0].sobject == "Opportunity"
+    assert clean.hints[0].term == "acme"
+}
+
+test "editing scalar slot 140k -> 180k mutates only h_slots while Closed Won surfaces h_contract" {
+    let v1 = spot_entities(SpotEntitiesInput {
+        text: "Um, please move Acme deal in Texas to Closed Won at 140k!",
+    })
+    let v2 = spot_entities(SpotEntitiesInput {
+        text: "move acme deal in tx to closed won at 180k…",
+    })
+
+    // Intent, entity (including TX <-> Texas normalization!), and Closed Won write contract stay identical!
+    assert v1.hashes.h_intent == v2.hashes.h_intent
+    assert v1.hashes.h_entity == v2.hashes.h_entity
+    assert v1.hashes.h_contract == v2.hashes.h_contract
+    assert v1.hashes.h_contract != 0
+
+    // Only `h_slots` changes when editing 140k -> 180k!
+    assert v1.hashes.h_slots != 0 && v2.hashes.h_slots != 0
+    assert v1.hashes.h_slots != v2.hashes.h_slots
+
+    // Contract hint is Read-only and names Opportunity StageName = Closed Won for pre-Send validFor preflight
+    let ch = v1.contract_hint ?? ContractPrefetchHint { sobject: "", op: "" }
+    assert ch.effect == "Read"
+    assert ch.sobject == "Opportunity"
+    assert ch.op == "update"
+    assert ch.trigger_field == "StageName"
+    assert ch.trigger_value == "Closed Won"
+    assert v1.hints[0].location_hint == "TX"
+
+    // Explicit `StageName="Closed Won"` syntax also surfaces `h_contract`
+    let explicit = spot_entities(SpotEntitiesInput {
+        text: r#"Opportunity StageName="Closed Won" for Acme"#,
+    })
+    assert explicit.hashes.h_contract != 0
+    assert (explicit.contract_hint ?? ContractPrefetchHint { sobject: "", op: "" }).trigger_value == "Closed Won"
+}
+
+test "5-second Org Cartographer ranks working set, classifies DAG edges, and builds glossary + contextualStrings" {
+    let map = build_cartographer_map(CartographerInput {
+        recent_counts: [
+            RecentCount { sobject: "Opportunity", count: 14 },
+            RecentCount { sobject: "Custom_Renewal__c", count: 9 },
+            RecentCount { sobject: "Account", count: 6 },
+        ],
+        tabs: [
+            TabSignal { sobject: "Opportunity", label: "Deal", plural_label: "Deals" },
+            TabSignal { sobject: "Custom_Renewal__c", label: "Renewal", plural_label: "Renewals", custom: true },
+        ],
+        app_menu_objects: ["Account", "Opportunity"],
+        recent_entity_names: ["Acme Industrial", "Globex North"],
+        objects: [
+            CartographerObjectInput {
+                name: "Custom_Renewal__c",
+                label: "Renewal",
+                plural_label: "Renewals",
+                custom: true,
+                hidden_fields: ["Internal_Secret_*"],
+                fields: [
+                    CartographerFieldInput {
+                        name: "Account__c",
+                        label: "Customer Account",
+                        kind: "reference",
+                        nillable: false,
+                        relationship_order: 0,
+                        reference_to: ["Account"],
+                    },
+                    CartographerFieldInput {
+                        name: "Executive_Sponsor__c",
+                        label: "Exec Sponsor",
+                        kind: "reference",
+                        nillable: true,
+                        reference_to: ["Contact"],
+                        inline_help_text: "Primary customer sponsor\napproving renewal.",
+                    },
+                    CartographerFieldInput {
+                        name: "Internal_Secret_Score__c",
+                        label: "Hidden Score",
+                        kind: "number",
+                        inline_help_text: "Must be stripped",
+                    },
+                ],
+            },
+            CartographerObjectInput {
+                name: "Task",
+                label: "Task",
+                fields: [
+                    CartographerFieldInput {
+                        name: "WhatId",
+                        label: "Related To",
+                        kind: "reference",
+                        reference_to: ["Account", "Opportunity"],
+                    },
+                ],
+            },
+        ],
+    })
+
+    assert map.working_set[0].sobject == "Opportunity"
+    assert map.working_set[1].sobject == "Custom_Renewal__c"
+    assert map.working_set[2].sobject == "Account"
+
+    // Verify MasterDetail vs Lookup vs Polymorphic DAG edges
+    assert map.dag_edges.len() == 4
+    assert map.dag_edges[0].rel_kind == "MasterDetail" && map.dag_edges[0].to_object == "Account"
+    assert map.dag_edges[1].rel_kind == "Lookup" && map.dag_edges[1].to_object == "Contact"
+    assert map.dag_edges[2].rel_kind == "Polymorphic" && map.dag_edges[2].field == "WhatId"
+
+    // Hidden field never leaks into glossary or contextualStrings
+    let encoded = std.json.encode(map)
+    assert !encoded.contains("Hidden Score") && !encoded.contains("Internal_Secret_Score__c")
+    assert map.contextual_strings.contains("Acme Industrial")
+    assert map.contextual_strings.contains("Renewals")
+}
+
+test "triangulation scorer normalizes US/CA regions and streets and reports differentiators when ambiguous" {
+    let candidates: Vec<TriangulateCandidate> = [
+        TriangulateCandidate {
+            id: "001000000000001AAA",
+            name: "Acme Industrial Supply",
+            street: "500 Congress Avenue Suite 200",
+            city: "Austin",
+            state: "Texas",
+            site: "HQ",
+            parent_name: "Acme Global",
+        },
+        TriangulateCandidate {
+            id: "001000000000002AAA",
+            name: "Acme Industrial Supply",
+            street: "120 Bay Street",
+            city: "Toronto",
+            state: "ON",
+            site: "Canada Branch",
+            parent_name: "Acme North America",
+        },
+    ]
+
+    // Ambiguous query without location facets surfaces differentiators
+    let amb = triangulate_candidates(TriangulateQuery {
+        name: "Acme Industrial",
+        candidates: candidates.clone(),
+    })
+    assert amb.ambiguous
+    assert amb.resolved_id.is_none()
+    assert amb.differentiators.contains("BillingState")
+    assert amb.differentiators.contains("BillingCity")
+    assert amb.differentiators.contains("Site")
+
+    // Adding `state: "TX"` and `street: "500 Congress Ave Ste 200"` resolves Austin HQ unambiguously!
+    let resolved_tx = triangulate_candidates(TriangulateQuery {
+        name: "Acme Industrial",
+        state: "TX",
+        street: "500 Congress Ave Ste 200",
+        candidates: candidates.clone(),
+    })
+    assert !resolved_tx.ambiguous
+    assert resolved_tx.resolved_id == .Some("001000000000001AAA")
+
+    // Canadian province `Ontario` matches `ON`
+    let resolved_on = triangulate_candidates(TriangulateQuery {
+        name: "Acme Industrial",
+        state: "Ontario",
+        candidates,
+    })
+    assert !resolved_on.ambiguous
+    assert resolved_on.resolved_id == .Some("001000000000002AAA")
+}
+
+test "factMap flattener projects TABULAR and SUMMARY reports, strips hidden_fields, and rejects MULTI_BLOCK" {
+    let summary_json = r#"{
+        "allData": false,
+        "reportMetadata": {
+            "reportFormat": "SUMMARY",
+            "detailColumns": ["OPPORTUNITY_NAME", "Opportunity.Amount", "Opportunity.Secret_Margin__c"],
+            "aggregates": ["s!Amount", "s!Secret_Margin__c", "RowCount"]
+        },
+        "reportExtendedMetadata": {
+            "detailColumnInfo": {
+                "OPPORTUNITY_NAME": {"label": "Opportunity Name", "dataType": "string", "entityColumnName": "Opportunity.Name"},
+                "Opportunity.Amount": {"label": "Amount", "dataType": "currency", "entityColumnName": "Opportunity.Amount"},
+                "Opportunity.Secret_Margin__c": {"label": "Margin", "dataType": "percent", "entityColumnName": "Opportunity.Secret_Margin__c"}
+            },
+            "aggregateColumnInfo": {
+                "s!Amount": {"label": "Sum of Amount", "entityColumnName": "Opportunity.Amount"},
+                "s!Secret_Margin__c": {"label": "Sum of Margin", "entityColumnName": "Opportunity.Secret_Margin__c"},
+                "RowCount": {"label": "Record Count"}
+            }
+        },
+        "factMap": {
+            "0!T": {
+                "rows": [
+                    {"dataCells": [
+                        {"label": "Acme Q1", "value": "Acme Q1"},
+                        {"label": "$140,000.00", "value": {"amount": 140000, "currency": "USD"}},
+                        {"label": "42%", "value": 42}
+                    ]}
+                ],
+                "aggregates": [{"value": 140000}, {"value": 42}, {"value": 1}]
+            },
+            "T!T": {
+                "rows": [],
+                "aggregates": [
+                    {"label": "$140,000.00", "value": {"amount": 140000, "currency": "USD"}},
+                    {"label": "42%", "value": 42},
+                    {"label": "1", "value": 1}
+                ]
+            }
+        }
+    }"#
+
+    let flat = flatten_factmap(FlattenFactMapInput {
+        report_json: summary_json,
+        hidden_fields: ["Secret_*"],
+        include_details: true,
+    })
+    assert flat.ok && flat.format == "SUMMARY" && flat.truncated
+    assert flat.cols.len() == 2
+    assert flat.cols[0].key == "OPPORTUNITY_NAME" && flat.cols[1].key == "Opportunity.Amount"
+    assert flat.rows.len() == 1
+    assert flat.rows[0].len() == 2
+    assert (flat.rows[0][1].as_i64() ?? 0) == 140000
+    assert flat.grand_totals.len() == 2
+    assert flat.grand_totals[0].key == "s!Amount" && flat.grand_totals[0].value == "140000"
+    assert !std.json.encode(flat).contains("Secret_Margin__c")
+
+    let joined = flatten_factmap(FlattenFactMapInput {
+        report_json: r#"{"reportMetadata":{"reportFormat":"MULTI_BLOCK"},"factMap":{}}"#,
+    })
+    assert !joined.ok && joined.code == "UNSUPPORTED_REPORT_FORMAT"
+
+    // Exercise C/WASM ABI exports `bsf_engine_abi_version` and `bsf_spot_entities`
+    assert bsf_engine_abi_version() == 1
+    let out_buf = Vec.filled<u8>(2048, 0u8)
+    let n = bsf_spot_entities(std.bytes.of_str(r#"{"text":"Um, can you show open deals for Acme?"}"#), mut out_buf)
+    assert n > 0
+    let spot_out: SpotEntitiesOutput = std.json.decode<SpotEntitiesOutput>(std.bytes.to_str(out_buf[0..n.to_u64()])?)?
+    assert spot_out.normalized_text == "open deals for acme"
+
+    // Pre-built Aho-Corasick automaton handles 100 incremental keystrokes deterministically
+    let auto = build_spotter_automaton(
+        [SpotterGlossaryTerm { term: "Enterprise Renewal", sobject: "Custom_Renewal__c" }],
+        ["Acme Industrial", "Globex Corp"],
+    )
+    for _ in 0u64..100u64 {
+        let hit = spot_entities_with(auto, "Hey, please show Enterprise Renewal for Globex Corp!")
+        assert hit.hints.len() == 1 && hit.hints[0].sobject == "Custom_Renewal__c"
+    }
+}

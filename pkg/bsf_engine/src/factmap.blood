@@ -1,0 +1,219 @@
+namespace bsf_engine
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ReportColumn {
+    pub key: str,
+    pub label: str,
+    pub data_type: str = "string",
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ReportAggregate {
+    pub key: str,
+    pub label: str = "",
+    pub value: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FlattenFactMapInput {
+    pub report_json: str,
+    @std.Json(omit_empty)
+    pub hidden_fields: Vec<str> = [],
+    pub include_details: bool = true,
+    pub max_rows: u64 = 2000,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FlattenedReport {
+    pub ok: bool = true,
+    @std.Json(omit_empty)
+    pub code: str = "",
+    pub format: str = "TABULAR",
+    pub cols: Vec<ReportColumn> = [],
+    pub rows: Vec<Vec<std.json.Value>> = [],
+    pub grand_totals: Vec<ReportAggregate> = [],
+    pub truncated: bool = false,
+}
+
+priv fn column_is_hidden(col_key: str, entity_col: str, hidden_fields: [str]) -> bool {
+    if is_hidden_by_globs(col_key, hidden_fields) { return true }
+    if !entity_col.is_empty() && is_hidden_by_globs(entity_col, hidden_fields) { return true }
+    // Strip leading `Object.` prefix (e.g. `Opportunity.Secret_Margin__c`) for field-level globs.
+    if (try col_key.find(".")) is .Ok(dot) {
+        if dot + 1 < col_key.len() && is_hidden_by_globs(col_key[dot + 1..col_key.len()], hidden_fields) {
+            return true
+        }
+    }
+    if (try entity_col.find(".")) is .Ok(edot) {
+        if edot + 1 < entity_col.len() && is_hidden_by_globs(entity_col[edot + 1..entity_col.len()], hidden_fields) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cell_projected_value(cell: std.json.Value) -> std.json.Value {
+    if (try cell.get("value")) is .Ok(val) {
+        if val.is_number() || val.is_bool() || val.as_str().is_some() {
+            return val
+        }
+        if val.is_object() {
+            // Currency objects `{ "amount": 120000, "currency": "USD" }` -> raw numeric `amount`!
+            if (try val.get("amount")) is .Ok(amt) {
+                if amt.is_number() { return amt }
+            }
+        }
+    }
+    if (try cell.get("label")) is .Ok(lbl) {
+        if lbl.as_str().is_some() { return lbl }
+    }
+    .Null
+}
+
+priv fn scalar_text(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    if v.as_i64() is .Some(n) { return "$n" }
+    if v.as_bool() is .Some(b) { return if b { "true" } else { "false" } }
+    std.json.encode(v)
+}
+
+/// Pure JSON projector turning Salesforce Analytics `TABULAR` / `SUMMARY` / `MATRIX` `factMap`
+/// payloads into compact `{cols, rows, grandTotals, truncated}` while stripping `hidden_fields`
+/// and rejecting `JOINED` / `MULTI_BLOCK` reports cleanly.
+pub fn flatten_factmap(input: FlattenFactMapInput) -> FlattenedReport {
+    let .Ok(root) = try std.json.Value.parse(input.report_json) else {
+        return FlattenedReport { ok: false, code: "INVALID_REPORT_JSON" }
+    }
+    if !root.is_object() {
+        return FlattenedReport { ok: false, code: "INVALID_REPORT_JSON" }
+    }
+
+    let meta = root.get("reportMetadata") ?? .Null
+    let ext_meta = root.get("reportExtendedMetadata") ?? .Null
+    let format = (meta.get("reportFormat") ?? .Null).as_str() ?? "TABULAR"
+    if format == "MULTI_BLOCK" || format == "JOINED" {
+        return FlattenedReport { ok: false, code: "UNSUPPORTED_REPORT_FORMAT", format }
+    }
+
+    let all_data = (root.get("allData") ?? .Null).as_bool() ?? true
+    let detail_names = meta.get("detailColumns") ?? .Null
+    let detail_info = ext_meta.get("detailColumnInfo") ?? .Null
+
+    let visible_indices = Vec.new<u64>()
+    let cols = Vec.new<ReportColumn>()
+
+    if detail_names.is_array() {
+        for idx in 0u64..detail_names.len() {
+            let key = (detail_names.at(idx) ?? .Null).as_str() ?? ""
+            if key.is_empty() { continue }
+            let info: std.json.Value = if detail_info.is_object() { detail_info.get(key) ?? .Null } else { .Null }
+            let entity_col = (info.get("entityColumnName") ?? .Null).as_str() ?? ""
+            if column_is_hidden(key, entity_col, input.hidden_fields) { continue }
+            let label = (info.get("label") ?? .Null).as_str() ?? key.clone()
+            let data_type = (info.get("dataType") ?? .Null).as_str() ?? "string"
+            visible_indices.push(idx)
+            cols.push(ReportColumn { key, label, data_type })
+        }
+    }
+
+    let agg_names = meta.get("aggregates") ?? .Null
+    let agg_info = ext_meta.get("aggregateColumnInfo") ?? .Null
+    let fact_map = root.get("factMap") ?? .Null
+
+    // Extract grand totals from `factMap["T!T"].aggregates`, filtering hidden aggregate targets.
+    let grand_totals = Vec.new<ReportAggregate>()
+    if fact_map.is_object() {
+        let tt = fact_map.get("T!T") ?? .Null
+        let tt_aggs = tt.get("aggregates") ?? .Null
+        if tt_aggs.is_array() {
+            for a_idx in 0u64..tt_aggs.len() {
+                let agg_key = if agg_names.is_array() && a_idx < agg_names.len() {
+                    (agg_names.at(a_idx) ?? .Null).as_str() ?? "agg_$a_idx"
+                } else {
+                    "agg_$a_idx"
+                }
+                let a_meta: std.json.Value = if agg_info.is_object() { agg_info.get(agg_key) ?? .Null } else { .Null }
+                let entity_col = (a_meta.get("entityColumnName") ?? .Null).as_str() ?? ""
+                // Strip aggregate modifier prefix like `s!Amount` -> `Amount` when checking hidden globs.
+                let stripped_key = if agg_key.len() > 2 && agg_key.byte(1) == '!' {
+                    agg_key[2..agg_key.len()].clone()
+                } else {
+                    agg_key.clone()
+                }
+                if column_is_hidden(stripped_key, entity_col, input.hidden_fields) { continue }
+                let a_label = (a_meta.get("label") ?? .Null).as_str() ?? agg_key.clone()
+                let cell = tt_aggs.at(a_idx) ?? .Null
+                let val = cell_projected_value(cell)
+                grand_totals.push(ReportAggregate {
+                    key: agg_key,
+                    label: a_label,
+                    value: scalar_text(val),
+                })
+            }
+        }
+    }
+
+    let rows = Vec.new<Vec<std.json.Value>>()
+    let row_cap = std.num.clamp(input.max_rows, 1u64, 2000u64)
+    let hit_cap = false
+
+    // Collect detail rows across `factMap` buckets in deterministic sorted key order
+    // (on TABULAR reports `T!T` holds rows; on SUMMARY/MATRIX leaf buckets `0!T`, `0_0!0` hold rows;
+    // skip `T!T` rows when non-`T!T` buckets already hold leaf rows so rows are never duplicated!).
+    if input.include_details && fact_map.is_object() && !visible_indices.is_empty() {
+        let stream = std.json.Cursor.new(input.report_json)
+        if (try stream.next_doc()) is .Ok(.Some(doc)) {
+            if (try doc.field("factMap")) is .Ok(fm_cur) {
+                let bucket_keys = Vec.new<str>()
+                let fm_iter = fm_cur
+                loop {
+                    let .Ok(.Some(entry)) = try fm_iter.next_field() else { break }
+                    if (try entry.key_str()) is .Ok(k) { bucket_keys.push(k) }
+                }
+                bucket_keys.sort()
+                let has_leaf_rows = false
+                for bk in bucket_keys {
+                    if bk == "T!T" { continue }
+                    let bucket = fact_map.get(bk) ?? .Null
+                    let b_rows = bucket.get("rows") ?? .Null
+                    if b_rows.is_array() && b_rows.len() > 0 { has_leaf_rows = true }
+                }
+                for bk in bucket_keys {
+                    if bk == "T!T" && has_leaf_rows { continue }
+                    let bucket = fact_map.get(bk) ?? .Null
+                    let b_rows = bucket.get("rows") ?? .Null
+                    if !b_rows.is_array() { continue }
+                    for r_idx in 0u64..b_rows.len() {
+                        if rows.len() >= row_cap {
+                            hit_cap = true
+                            break
+                        }
+                        let row_obj = b_rows.at(r_idx) ?? .Null
+                        let cells = row_obj.get("dataCells") ?? .Null
+                        if !cells.is_array() { continue }
+                        let projected_row = Vec.with_capacity<std.json.Value>(visible_indices.len())
+                        for col_idx in visible_indices {
+                            let cell: std.json.Value = if col_idx < cells.len() { cells.at(col_idx) ?? .Null } else { .Null }
+                            projected_row.push(cell_projected_value(cell))
+                        }
+                        rows.push(move projected_row)
+                    }
+                    if hit_cap { break }
+                }
+            }
+        }
+    }
+
+    FlattenedReport {
+        ok: true,
+        format,
+        cols,
+        rows,
+        grand_totals,
+        truncated: (!all_data) || hit_cap,
+    }
+}
