@@ -71,12 +71,13 @@ priv fn valid_origin(url: str) -> bool {
 }
 
 priv fn valid_token(value: str, org_id: str) -> bool {
-    if value.len() == 0 || value.len() > MAX_TOKEN { return false }
-    if value.eq_ignore_ascii_case("redacted") { return false }
+    if value.len() == 0 || value.len() > MAX_TOKEN || !value.is_ascii() { return false }
     for i in 0..value.len() {
         let b = value.byte(i)
         if b < 33 || b > 126 { return false }
         if !std.text.is_ascii_alnum(b) && !"-._~+/=!".contains(value[i..i+1]) { return false }
+        if (b == 82 || b == 114) && i + 8 <= value.len()
+            && value[i..i+8].eq_ignore_ascii_case("redacted") { return false }
     }
     if value.starts_with("00D") && value.contains("!") {
         let pos = value.find("!") ?? 0

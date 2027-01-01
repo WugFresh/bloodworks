@@ -34,12 +34,22 @@ priv fn unambiguous(move obj: std.json.Cursor, keys: [str]) -> bool fails { std.
     true
 }
 
-priv fn parse_display(body: str) -> Session fails { VaultError, std.json.Bad } {
-    let docs = std.json.Cursor.new(body)
+priv struct Display {
+    info: SessionInfo
+    alias: str
+    token: std.Redacted<str>
+}
+
+priv fn sf_result(mut docs: std.json.Cursor) -> std.json.Cursor from { docs } fails { VaultError, std.json.Bad } {
     let .Some(root) = docs.next_doc()? else { fail .InvalidSession }
     if !docs.at_end() || !unambiguous(root, ["status", "result"])?
         || root.field("status")?.as_u64()? != 0 { fail .InvalidSession }
-    let result = root.field("result")?
+    root.field("result")?
+}
+
+priv fn parse_display(body: str) -> Display fails { VaultError, std.json.Bad } {
+    let docs = std.json.Cursor.new(body)
+    let result = sf_result(mut docs)?
     if !unambiguous(result, ["id", "instanceUrl", "username", "apiVersion", "accessToken", "alias"])? {
         fail .InvalidSession
     }
@@ -47,32 +57,75 @@ priv fn parse_display(body: str) -> Session fails { VaultError, std.json.Bad } {
     let origin = result.field("instanceUrl")?.as_str()?
     let username = result.field("username")?.as_str()?
     let version = result.field("apiVersion")?.as_str()?
-    if !valid_org(id) || !valid_target(username) { fail .InvalidSession }
+    if !valid_org(id) || !valid_target(username) || !valid_origin(origin) || !valid_version(version) {
+        fail .InvalidSession
+    }
     let alias = result.str_or("alias", "")?
-    let token = std.Redacted.new(result.field("accessToken")?.as_str()?)
-    let s = session(.{ org_id: id, instance_url: origin, api_version: version, username }, move token)?
-    if valid_target(alias) && !s.token.eq_str(alias) { s.alias = alias }
-    s
+    let token = std.Redacted.new(result.opt_str("accessToken")? ?? "")
+    Display { info: .{ org_id: id, instance_url: origin, api_version: version, username }, alias, token }
 }
 
-priv fn consume_display(move output: std.sys.Output) -> Session fails { VaultError } {
+priv fn checked_stdout(move output: std.sys.Output) -> str fails { VaultError } {
     output.stderr.zeroize()
     if output.timed_out || !(output.status is .Code { code: 0 }) {
         output.stdout.zeroize()
         fail .BridgeUnavailable
     }
-    let parsed: Option<Session> = if output.stdout.len() <= 1_048_576 {
-        try parse_display(output.stdout)
-    } else {
-        .None
+    if output.stdout.len() > 1_048_576 {
+        output.stdout.zeroize()
+        fail .InvalidSession
     }
-    output.stdout.zeroize()
-    let .Some(s) = move parsed else { fail .InvalidSession }
+    move output.stdout
+}
+
+priv fn parse_access(body: str) -> std.Redacted<str> fails { VaultError, std.json.Bad } {
+    let docs = std.json.Cursor.new(body)
+    let result = sf_result(mut docs)?
+    if !unambiguous(result, ["accessToken"])? { fail .InvalidSession }
+    std.Redacted.new(result.field("accessToken")?.as_str()?)
+}
+
+// 2.162.7 always redacts display. Only the resolved username is stable
+// across the two calls, not a mutable alias or an implicit default.
+priv fn access_for(username: str) -> std.Redacted<str> needs { std.sys.Process } fails { VaultError } {
+    if !valid_target(username) || !username.contains("@") { fail .InvalidSession }
+    let cmd = std.sys.command("sf")
+    for arg in ["org", "auth", "show-access-token", "--target-org", username.clone(), "--json"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 30_000_000_000)
+    let result = std.sys.Process.run_status(cmd) catch { _ => fail .BridgeUnavailable }
+    let body = checked_stdout(move result)?
+    let parsed: Option<std.Redacted<str>> = try parse_access(body)
+    body.zeroize()
+    let .Some(token) = move parsed else { fail .InvalidSession }
+    token
+}
+
+priv fn consume_display(move output: std.sys.Output, target: str = "") -> Session
+    needs { std.sys.Process } fails { VaultError }
+{
+    let body = checked_stdout(move output)?
+    let parsed: Option<Display> = try parse_display(body)
+    body.zeroize()
+    let .Some(display) = move parsed else { fail .InvalidSession }
+    if (target.contains("@") && !target.eq_ignore_ascii_case(display.info.username))
+        || (valid_org(target) && target[0..15] != display.info.org_id[0..15]) {
+        wipe_header(move display.token)
+        fail .InvalidSession
+    }
+    if !valid_token(display.token.expose(), display.info.org_id) {
+        wipe_header(move display.token)
+        display.token = access_for(display.info.username)?
+    }
+    let s = session(display.info, move display.token)?
+    if valid_target(display.alias) && !s.token.eq_str(display.alias) { s.alias = display.alias }
     s
 }
 
 priv fn bridge(target: str) -> Session needs { std.sys.Process } fails { VaultError } {
     let cmd = display_command(target)?
     let result = std.sys.Process.run_status(cmd) catch { _ => fail .BridgeUnavailable }
-    consume_display(move result)?
+    consume_display(move result, target)?
 }
