@@ -1,0 +1,65 @@
+name: Tests
+
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: tests (unit + property + sim)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bloodlang/cache
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ops/toolchain/toolchain.lock.json') }}
+      - run: bash ops/toolchain/install-blood.sh
+      - run: blood test --all-reaching
+
+  sqlite-state-init:
+    name: sqlite-state-init (fresh + idempotent)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash ops/toolchain/install-blood.sh
+      - run: blood build bsf.main -o ./bsf
+      - name: Check doctor initialization twice under an isolated BSF_HOME
+        shell: python
+        run: |
+          import json, os, sqlite3, subprocess, tempfile
+          from contextlib import closing
+          from pathlib import Path
+
+          home = Path(tempfile.mkdtemp()) / "bsf"
+          db = home / "state.db"
+
+          def doctor():
+              output = subprocess.check_output(["./bsf", "doctor", "--json"],
+                                               env={**os.environ, "BSF_HOME": str(home)})
+              assert isinstance(json.loads(output), dict)
+
+          def schema():
+              with closing(sqlite3.connect(f"file:{db}?mode=rw", uri=True)) as conn:
+                  assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+                  assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+                  objects = conn.execute("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").fetchall()
+                  assert any(kind == "table" and name == "bsf_meta" for kind, name, _ in objects)
+                  return objects, conn.execute("PRAGMA schema_version").fetchone()
+
+          doctor()
+          before = schema()
+          with closing(sqlite3.connect(db)) as conn:
+              conn.execute("INSERT INTO bsf_meta(key,value) VALUES ('ci_fixture','preserved')")
+              conn.commit()
+          doctor()
+          assert schema() == before, "Second initialization changed the schema"
+          with closing(sqlite3.connect(db)) as conn:
+              assert conn.execute("SELECT value FROM bsf_meta WHERE key='ci_fixture'").fetchone() == ("preserved",)

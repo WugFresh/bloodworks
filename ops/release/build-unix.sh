@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Usage: bash ops/release/build-unix.sh bsf linux-x64
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+app=${1:?app required}
+target=${2:?target required}
+[[ $app =~ ^[a-z][a-z0-9_]*$ ]] || exit 2
+version=$(jq -er --arg app "$app" --arg target "$target" \
+    '.apps[] | select(.name == $app and (.targets | index($target))) | .version' \
+    ops/release/apps.json)
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $version == "$(tr -d '\r\n' < "apps/$app/VERSION")" ]]
+
+build=$(mktemp -d)
+trap 'rm -rf "$build"' EXIT
+export BSF_HOME="$build/home" BLOOD_OBJ_CACHE=0
+exe="$build/$app"
+flags=(--release --lto=thin)
+run=("$exe")
+case "$(uname -sm):$target" in
+    "Linux x86_64:linux-x64") export BLOOD_CPU=x86-64-v3 ;;
+    "Linux x86_64:linux-x64-baseline") export BLOOD_CPU=x86-64 ;;
+    "Linux x86_64:linux-arm64")
+        export BLOOD_CPU=generic BLOOD_DIRECT_LD=0
+        flags+=(--target aarch64-unknown-linux-gnu)
+        run=(qemu-aarch64 -L /usr/aarch64-linux-gnu "$exe")
+        ;;
+    "Darwin arm64:macos-arm64") export BLOOD_CPU=generic ;;
+    *) echo "Unsupported host/target pair: $(uname -sm):$target" >&2; exit 2 ;;
+esac
+
+blood build "${flags[@]}" "$app.main" -o "$exe"
+"${run[@]}" --version | grep -F -- "$version"
+"${run[@]}" --help > "$build/help"
+test -s "$build/help"
+if [[ $app == bsf ]]; then
+    "${run[@]}" doctor --json | jq -e 'type == "object"' > /dev/null
+fi
+
+mkdir -p dist
+tar -czf "dist/$app-$version-$target.tar.gz" LICENSE NOTICE THIRD_PARTY_NOTICES.md \
+    -C "$build" "$app"

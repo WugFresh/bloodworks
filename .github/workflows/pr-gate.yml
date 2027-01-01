@@ -1,0 +1,49 @@
+name: PR Gate
+
+on:
+  # Stacked PRs target another feature branch before they reach dev/main.
+  pull_request:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  guardrails:
+    name: guardrails (strict)
+    runs-on: ubuntu-24.04
+    env:
+      WF_GUARDRAILS_STRICT: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # Check every commit message introduced by this PR.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest==9.2.0
+      - run: python -m pytest tests/invariants
+        env:
+          GUARDRAIL_PR_EVENT: ${{ github.event_path }}
+
+  quality-gates:
+    name: quality-gates
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bloodlang/cache
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ops/toolchain/toolchain.lock.json') }}
+      - run: bash ops/toolchain/install-blood.sh
+      - run: blood check --all-errors
+      - run: blood lint
+      - run: blood lint --dead
+      - run: python -m pip install pre-commit==4.7.0
+      - run: pre-commit run --all-files
