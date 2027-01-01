@@ -1,0 +1,145 @@
+namespace wug_vault
+
+// Linux Secret Service only. No PATH search, shell, plaintext backup or
+// fallback to a different store when a collection is locked or unavailable.
+pub fn keyring_enabled() -> bool needs { std.sys.Env } {
+    std.os.linux() && std.sys.Env.var("BSF_SESSION_CACHE") == .Some("keyring")
+}
+
+pub fn keyring_alias(target: str) -> bool {
+    valid_target(target) && !target.contains("@")
+}
+
+priv const RECORD_LIMIT: u64 = MAX_TOKEN + 320
+
+priv fn ring_command(action: str, target: str) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/secret-tool")
+    std.sys.arg(mut cmd, action)
+    if action == "store" { std.sys.arg(mut cmd, "--label=Bloodforce session") }
+    for part in ["application", "bsf", "schema", "session-v1", "target", target.clone()] {
+        std.sys.arg(mut cmd, part)
+    }
+    cmd.stderr = .Null
+    if action != "lookup" { cmd.stdout = .Null }
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    cmd
+}
+
+priv fn valid_record(target: str, entry: KeyringEntry) -> bool {
+    if !keyring_alias(target) || !valid_org(entry.org_id) || !valid_origin(entry.instance_url)
+        || !valid_version(entry.api_version) || entry.expires_at <= 0
+        || !valid_token(entry.access_token.expose(), entry.org_id) { return false }
+    if valid_org(target) && target[0..15] != entry.org_id[0..15] { return false }
+    let host = entry.instance_url[8..entry.instance_url.len()].clone()
+    for label in host.split_views(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+    }
+    true
+}
+
+// All five validated fields exclude '|', CR and LF. Reserve up front and
+// append the token last, without interpolation or an unwiped temporary.
+priv fn ring_payload(entry: KeyringEntry) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.with_capacity(RECORD_LIMIT)
+    data.push_str("${entry.org_id}|${entry.instance_url}|${entry.api_version}|${entry.expires_at}|")
+    data.push_str(entry.access_token.expose())
+    data
+}
+
+priv fn decode_record(target: str, data: str) -> Option<KeyringEntry> {
+    if data.len() > RECORD_LIMIT { return .None }
+    let end = data.len()
+    if data.ends_with("\n") { end -= 1 }
+    decode_payload(target, data[0..end])
+}
+
+priv fn decode_payload(target: str, data: str) -> Option<KeyringEntry> {
+    let parts = data.split_views("|")
+    if parts.len() != 5 { return .None }
+    let expiry = std.num.parse_i64(parts[3]) ?? return .None
+    if parts[3] != "$expiry" { return .None }
+    let entry = KeyringEntry {
+        org_id: parts[0].to_owned(), instance_url: parts[1].to_owned(),
+        api_version: parts[2].to_owned(), expires_at: expiry,
+        access_token: std.Redacted.new(parts[4].to_owned())
+    }
+    if !valid_record(target, entry) {
+        wipe_header(move entry.access_token)
+        return .None
+    }
+    .Some(move entry)
+}
+
+priv fn ring_lookup(target: str, move out: std.sys.BytesOutput) -> Option<KeyringEntry> {
+    out.stderr.zeroize()
+    defer out.stdout.zeroize()
+    if out.truncated || out.timed_out || !(out.status is .Code(0)) || out.stdout.len() > RECORD_LIMIT {
+        return .None
+    }
+    let data = std.bytes.to_str_ascii(out.stdout) ?? return .None
+    defer data.zeroize()
+    decode_record(target, data)
+}
+
+pub layer SystemKeyring: Keyring needs { std.sys.Env, std.sys.Process } {
+    fn load(target: str) -> Option<KeyringEntry> {
+        if !keyring_enabled() || !keyring_alias(target) { return .None }
+        let out = std.sys.run_bytes(ring_command("lookup", target), RECORD_LIMIT) ?? return .None
+        ring_lookup(target, move out)
+    }
+
+    fn store(target: str, entry: KeyringEntry) {
+        if !keyring_enabled() || !valid_record(target, entry) { return }
+        let child = std.sys.spawn_stdin(ring_command("store", target)) ?? return
+        let data = ring_payload(entry)
+        let sent = try child.write_all(data)
+        data.zeroize()
+        if sent.is_err() { child.abort(); return }
+        // The Keyring hook is best effort; explicit logins verify by readback.
+        let _ = child.close_exit() ?? return
+    }
+
+    fn remove(target: str) {
+        if !keyring_enabled() || !keyring_alias(target) { return }
+        let out = std.sys.Process.run_status(ring_command("clear", target)) ?? return
+        out.stdout.zeroize()
+        out.stderr.zeroize()
+    }
+}
+
+// Use the same lock and generation ordering as SessionProvider's 401 path.
+// The caller has already confirmed the org via an authenticated identity GET.
+pub fn persist_session(target: str, lock_dir: str, move s: Session)
+    needs { Keyring, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { VaultError }
+{
+    defer s.wipe()
+    if !keyring_enabled() { fail .Unauthorized }
+    if !keyring_alias(target) { fail .InvalidTarget }
+    if !valid_org(s.org_id) || !matches_target(target, s) || !valid_token(s.token.expose(), s.org_id) {
+        fail .InvalidSession
+    }
+    if !std.path.is_abs(lock_dir) { fail .LockUnavailable }
+    std.sys.Fs.make_dir_all(lock_dir) catch { _ => fail .LockUnavailable }
+    let path = std.path.join(lock_dir, "auth-$target")
+    let guard = std.sys.Fs.lock_path_within(path, std.time.seconds(35)) catch {
+        _ => fail .LockUnavailable
+    }
+    defer guard.release()
+    let now = std.sys.Clock.wall().ns
+    if now < 0 || now > std.i64.MAX - MAX_TTL_NS { fail .Unauthorized }
+    let previous: i64 = -1
+    if keyring_hit(target, -1, now) is .Some(old) {
+        previous = old.session.generation
+        old.session.wipe()
+    }
+    if previous >= now + MAX_TTL_NS { fail .Unauthorized }
+    s.generation = std.num.max(now + MAX_TTL_NS - 1_000_000, previous + 1)
+    save(target, mut s)
+    let .Some(check) = keyring_hit(target, previous, std.sys.Clock.wall().ns) else { fail .Unauthorized }
+    defer check.session.wipe()
+    if check.session.generation != s.generation || check.session.org_id != s.org_id
+        || check.session.instance_url != s.instance_url || check.session.api_version != s.api_version
+        || !check.session.token.eq_str(s.token.expose()) { fail .Unauthorized }
+}

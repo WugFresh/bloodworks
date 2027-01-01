@@ -1,0 +1,84 @@
+namespace bsf
+
+// Validation-rule messages can contain arbitrary field values. Return
+// machine-actionable identifiers, not those messages or the raw response.
+priv fn data_errors(row: std.json.Value) -> std.json.Value {
+    let errors = std.buf.new<std.json.Value>()
+    if row.get_view("errors") is .Some(list) && list is .List { items } {
+        for i in 0..items.len() {
+            let error = items.get(i)
+            let public = std.json.object()
+            let code = (error.get("statusCode") ?? .Null).as_str() ?? ""
+            if schema_name(code) { public.push("statusCode", .Str(code.clone())) }
+            let names = std.buf.new<std.json.Value>()
+            if error.get_view("fields") is .Some(fields) && fields is .List { items: values } {
+                for j in 0..values.len() {
+                    if values.get(j) is .Str(field) && schema_name(field) { names.push(.Str(field.clone())) }
+                }
+            }
+            if names.len() > 0 { public.push("fields", .List(names)) }
+            errors.push(public.finish())
+        }
+    }
+    .List(errors)
+}
+
+priv fn data_item(row: std.json.Value, index: Option<u64>) -> Option<std.json.Value> {
+    let .Object { keys, .. } = row else { return .None }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        if !seen.insert(keys.get(i).clone()) { return .None }
+    }
+    let success = (row.get("success") ?? .Null).as_bool()?
+    let item = std.json.object()
+    if index is .Some(n) { item.push("index", std.json.Value.from_u64(n)) }
+    item.push("success", .Bool(success))
+    if row.get_view("id") is .Some(id) && id is .Str(text) && data_id(text) {
+        item.push("id", id)
+    }
+    if row.get_view("created") is .Some(flag) && flag is .Bool { .. } {
+        item.push("created", flag)
+    }
+    if !success { item.push("errors", data_errors(row)) }
+    .Some(item.finish())
+}
+
+// A malformed success response is not a retryable server error. The write
+// may already have committed, so keep the intent ID for reconciliation.
+priv fn data_unknown(ctx: Context, reply: sfdc_core.Response) -> wug_cli.Response {
+    failed(ctx, .{ exit: 77, code: "OUTCOME_UNKNOWN", intent_id: reply.intent_id.clone() })
+}
+
+priv fn data_result(ctx: Context, reply: sfdc_core.Response, batch: bool, key: str) -> wug_cli.Response {
+    if reply.code == "INVALID_COMPOSITE_RESPONSE" { return data_unknown(ctx, reply) }
+    if !batch && reply.status == 204 && reply.body.is_empty() {
+        let item = std.json.object()
+        item.push("success", .Bool(true))
+        if data_id(key) { item.push("id", .Str(key.clone())) }
+        return ok(ctx, item.finish(), .{ rows: 1 })
+    }
+    let root = std.json.Value.parse(reply.body) ?? return data_unknown(ctx, reply)
+    let rows = 1u64
+    let partial = reply.exit == 8
+    let result = if batch {
+        let .List { items } = root else { return data_unknown(ctx, reply) }
+        rows = items.len()
+        let results = std.buf.new<std.json.Value>()
+        for i in 0..rows {
+            let item = data_item(items.get(i), .Some(i)) ?? return data_unknown(ctx, reply)
+            results.push(move item)
+        }
+        std.json.Value.List(results)
+    } else {
+        let item = data_item(root, .None) ?? return data_unknown(ctx, reply)
+        partial = (item.get("success") ?? .Null) == .Bool(false)
+        item
+    }
+    if partial {
+        return wug_cli.failure(.Partial, .Some(ctx.org.clone()), .{
+            code: "PARTIAL_FAILURE", message: "Inspect record results before retrying any writes.",
+            details: .Some(result),
+        }, .{ rows })
+    }
+    ok(ctx, move result, .{ rows })
+}

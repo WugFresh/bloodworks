@@ -3,8 +3,18 @@ Package {
     version: "0.1.0"
     entry: "bsf.main"
     src: "src"
-    caps: [.Env, .Stdio, .Clock, .Fs, .Random]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
+        Dep { name: "wug_cli", caps: [.Stdio] }
+        Dep { name: "wug_vault" }
+        Dep { name: "sfdc_project", caps: [.Env, .Stdio, .Clock, .Fs, .Random] }
+        Dep { name: "sfdc_core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "sfdc_api", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        // Blood requires direct root approval for the native layers in sfdc_core.Native.
+        Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]

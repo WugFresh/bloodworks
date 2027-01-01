@@ -5,6 +5,7 @@ namespace wug_cli
 pub struct Annotations {
     read_only_hint: bool,
     destructive_hint: bool,
+    idempotent_hint: bool,
 }
 
 @derive(std.Json)
@@ -44,13 +45,17 @@ pub fn tools() -> Vec<Tool> fails { std.json.Bad } {
     for group in move groups {
         let input = r#"{"type":"object","properties":{"command":{"enum":"#
         input.push(std.json.encode(group.names))
-        input.push(r#"},"args":{"type":"array","items":{"type":"string"}}},"required":["command"],"additionalProperties":false}"#)
+        input.push(r#"},"args":{"type":"array","items":{"type":"string"}}"#)
+        if group.name == "bsf_data" || group.name == "bsf_apex" || group.name == "bsf_query" {
+            input.push(r#","input":{"type":"string"}"#)
+        }
+        input.push(r#"},"required":["command"],"additionalProperties":false}"#)
         let output = r#"{"type":"object","properties":{"ok":{"type":"boolean"},"v":{"const":"bsf/1"}},"required":["ok","v","org","meta"]}"#
         result.push(.{
             name: group.name,
             input_schema: std.json.Value.parse(input)?,
             output_schema: std.json.Value.parse(output)?,
-            annotations: .{ read_only_hint: group.read_only, destructive_hint: group.destructive },
+            annotations: .{ read_only_hint: group.read_only, destructive_hint: group.destructive, idempotent_hint: group.read_only },
         })
     }
     result

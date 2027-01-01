@@ -19,6 +19,7 @@ pub struct CommandSpec {
     operands: Vec<str> = [],
     @std.Json(omit_empty)
     optional_operand: Option<str> = .None,
+    variadic: bool = false,
     switches: Vec<str> = [],
     options: Vec<str> = [],
 }
@@ -28,29 +29,33 @@ pub struct CommandSpec {
 pub fn catalog() -> Vec<CommandSpec> {
     let commands: Vec<CommandSpec> = [
         .{ name: "help", effect: .Read },
-        .{ name: "doctor", effect: .Read },
+        .{ name: "doctor", effect: .Read, options: ["--config"] },
+        .{ name: "mcp", effect: .Read },
+        .{ name: "org login jwt", effect: .Read,
+            options: ["--username", "--client-id", "--jwt-key-file", "--alias", "--instance-url"] },
         .{ name: "ctx", effect: .Read, tool: .Some("bsf_ctx") },
         .{ name: "org list", effect: .Read, tool: .Some("bsf_ctx") },
         .{ name: "org display", effect: .Read, tool: .Some("bsf_ctx") },
         .{ name: "org limits", effect: .Read, tool: .Some("bsf_limits") },
-        .{ name: "schema objects", effect: .Read, tool: .Some("bsf_schema"), options: ["--search"] },
+        .{ name: "schema objects", effect: .Read, tool: .Some("bsf_schema"), options: ["--search", "--match"] },
         .{ name: "schema fields", effect: .Read, tool: .Some("bsf_schema"), operands: ["object"], options: ["--match"] },
         .{ name: "schema field", effect: .Read, tool: .Some("bsf_schema"), operands: ["object", "field"] },
         .{ name: "schema rels", effect: .Read, tool: .Some("bsf_schema"), operands: ["object"] },
         .{ name: "schema path", effect: .Read, tool: .Some("bsf_schema"), operands: ["from", "to"] },
         .{ name: "q", effect: .Read, tool: .Some("bsf_query"), optional_operand: .Some("soql"),
-            switches: ["--stdin", "--select-defaults", "--query-all"],
+            switches: ["--stdin", "--select-defaults", "--query-all", "--include-deleted"],
             options: ["--file", "--preset", "--limit", "--cursor"] },
         .{ name: "data get", effect: .Read, tool: .Some("bsf_data"), operands: ["object", "id"] },
-        .{ name: "data create", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object"], options: ["--file"] },
-        .{ name: "data update", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object", "id"], options: ["--file"] },
-        .{ name: "data upsert", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object", "field", "key"], options: ["--file"] },
-        .{ name: "data delete", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object", "id"] },
-        .{ name: "code check", effect: .CheckOnly, tool: .Some("bsf_code"), operands: ["path"] },
-        .{ name: "code push", effect: .MutateCodeOrExec, tool: .Some("bsf_code"), operands: ["path"] },
-        .{ name: "apex run", effect: .MutateCodeOrExec, tool: .Some("bsf_apex"), switches: ["--rollback"],
+        .{ name: "data create", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object"] },
+        .{ name: "data update", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object"], optional_operand: .Some("id") },
+        .{ name: "data upsert", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object", "field"], optional_operand: .Some("key") },
+        .{ name: "data delete", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object"], optional_operand: .Some("id") },
+        .{ name: "code check", effect: .CheckOnly, tool: .Some("bsf_code"), operands: ["path"], variadic: true },
+        .{ name: "code push", effect: .MutateCodeOrExec, tool: .Some("bsf_code"), operands: ["path"], variadic: true },
+        .{ name: "apex run", effect: .MutateCodeOrExec, tool: .Some("bsf_apex"), switches: ["--rollback", "--stdin"],
             options: ["--file", "--log-filter"] },
-        .{ name: "apex test", effect: .MutateCodeOrExec, tool: .Some("bsf_apex"), options: ["--max-failed-tests"] },
+        .{ name: "apex test", effect: .MutateCodeOrExec, tool: .Some("bsf_apex"),
+            switches: ["--tests"], optional_operand: .Some("test"), variadic: true, options: ["--max-failed-tests"] },
         .{ name: "apex logs", effect: .Read, tool: .Some("bsf_apex") },
         .{ name: "apex log", effect: .Read, tool: .Some("bsf_apex"), operands: ["id"] },
     ]
@@ -64,9 +69,17 @@ pub fn catalog() -> Vec<CommandSpec> {
         }
         if spec.name.starts_with("schema ") {
             spec.switches.push("--include-hidden")
+            spec.switches.push("--refresh")
+            if spec.name == "schema fields" || spec.name == "schema objects" || spec.name == "schema rels" {
+                spec.options.push("--limit")
+                spec.options.push("--cursor")
+                if spec.name == "schema rels" { spec.options.push("--match") }
+            }
         }
         if spec.effect == .MutateData {
             spec.switches.push("--allow-partial")
+            spec.switches.push("--stdin")
+            spec.options.push("--file")
         }
     }
     commands

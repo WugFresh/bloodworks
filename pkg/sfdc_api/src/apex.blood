@@ -84,6 +84,7 @@ pub struct ApexTests {
     classes: Vec<str>
     asynchronous: bool = false
     max_failed_tests: u64 = 1
+    all_local: bool = false
 }
 
 priv fn tooling_test_failure(row: std.json.Value, async_result: bool) -> ToolingFailure {
@@ -116,20 +117,52 @@ priv fn tooling_test_summary(rows: std.json.Value, count: u64, async_result: boo
     result
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct TestSelection {
+    class_name: str
+    @std.Json(omit_empty)
+    test_methods: Vec<str> = []
+}
+
 pub fn apex_test(input: ApexTests) -> ToolingResult needs { sfdc_core.Transport } {
-    if input.classes.is_empty() || (!input.asynchronous && input.classes.len() != 1) {
+    if input.classes.is_empty() != input.all_local || (input.all_local && !input.asynchronous)
+        || input.classes.len() > 200 {
         return ToolingResult { exit: 2, code: "INVALID_TEST_SELECTION" }
     }
-    let tests: Vec<str> = []
-    for name in input.classes {
-        if !tooling_name(name) { return ToolingResult { exit: 2, code: "INVALID_CLASS_NAME" } }
-        tests.push("{\"className\":\"$name\"}")
+    let tests = Vec.new<TestSelection>()
+    for selection in input.classes {
+        let parts = selection.split(".")
+        if parts.is_empty() || parts.len() > 2 || !tooling_name(parts[0])
+            || (parts.len() == 2 && !tooling_name(parts[1])) {
+            return ToolingResult { exit: 2, code: "INVALID_CLASS_NAME" }
+        }
+        let found = for test_class in mut tests {
+            if !std.text.eq_ignore_ascii_case(test_class.class_name, parts[0]) { continue }
+            if parts.len() == 1 || test_class.test_methods.is_empty() || test_class.test_methods.contains(parts[1]) {
+                return ToolingResult { exit: 2, code: "INVALID_TEST_SELECTION" }
+            }
+            test_class.test_methods.push(parts[1].clone())
+            break true
+        } else { false }
+        if !found {
+            let item = TestSelection { class_name: parts[0].clone() }
+            if parts.len() == 2 { item.test_methods.push(parts[1].clone()) }
+            tests.push(item)
+        }
+    }
+    if !input.asynchronous && tests.len() != 1 {
+        return ToolingResult { exit: 2, code: "INVALID_TEST_SELECTION" }
     }
     let endpoint = if input.asynchronous { "runTestsAsynchronous" } else { "runTestsSynchronous" }
-    let selected = std.text.join(tests, ",")
+    let selected = if input.all_local {
+        "\"testLevel\":\"RunLocalTests\""
+    } else {
+        "\"tests\":${std.json.encode(tests)}"
+    }
     let reply = sfdc_core.Transport.request(.{
         method: .Post, path: "tooling/$endpoint"
-        body: "{\"tests\":[$selected],\"maxFailedTests\":${input.max_failed_tests}}"
+        body: "{$selected,\"maxFailedTests\":${input.max_failed_tests}}"
     })
     if !tooling_ok(reply) { return tooling_failure(reply) }
     let value = std.json.Value.parse(reply.body) ?? .Null

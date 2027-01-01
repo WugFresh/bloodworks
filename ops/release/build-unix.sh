@@ -3,7 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 app=${1:?app required}
-target=${2:?target required}
+target=${2:-}
+if [[ -z $target ]]; then
+    case "$(uname -sm)" in
+        "Linux x86_64") target=linux-x64 ;;
+        "Darwin arm64") target=macos-arm64 ;;
+        *) echo "Specify a supported release target" >&2; exit 2 ;;
+    esac
+fi
 [[ $app =~ ^[a-z][a-z0-9_]*$ ]] || exit 2
 version=$(jq -er --arg app "$app" --arg target "$target" \
     '.apps[] | select(.name == $app and (.targets | index($target))) | .version' \

@@ -1,0 +1,125 @@
+namespace bsf
+
+priv fn run_query(ctx: Context, args: [str]) -> wug_cli.Response
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let call = wug_cli.parse(args) ?? return issue(2, "USAGE")
+    query_command(ctx, call)
+}
+
+test "query command compacts sparse reordered rows and flags unfinished child pages" {
+    let first = r#"{"totalSize":3,"done":false,"nextRecordsUrl":"query/two",
+        "records":[{"attributes":{},"Id":"a","N":1234567890123456789.1234}]}"#
+    let second = r#"{"totalSize":3,"done":true,"records":[
+        {"N":null,"Id":"b","Contacts":{"done":false,"records":[{"attributes":{},"Id":1}]}},
+        {"Id":"c"}]}"#
+    let replies: Vec<sfdc_core.Response> = [.{ body: first }, .{ body: second.clone() }, .{ body: second }]
+    provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
+        let ctx = slice_context()
+        ctx.lens.limits.max_rows = 2
+        let soql = "SELECT Id,N,(SELECT Id FROM Contacts) FROM Account"
+        let response = run_query(ctx, ["q", soql.clone(), "--limit", "99"])
+        let compact = response.compact()
+        assert response.exit_code() == 0 && !compact.contains("attributes")
+        assert compact.contains(r#""cols":["Id","N","Contacts"]"#)
+        assert compact.contains(r#"["a",1234567890123456789.1234,null],["b",null,{"done":false,"records":[{"Id":1}]}]"#)
+        assert compact.contains(r#""total":3"#) && compact.contains(r#""truncatedSubqueries":true"#)
+        assert compact.contains(r#""next_cursor":"1:query/two""#)
+        let resume = run_query(ctx, ["q", soql, "--cursor", "1:query/two"])
+        assert sfdc_core.Recorder.calls() == 3 && sfdc_core.Recorder.last().path == "query/two"
+        assert resume.compact().contains(r#""rows":[["c"]]"#) && resume.compact().contains(r#""truncatedSubqueries":false"#)
+    }
+}
+
+test "query command applies curated defaults and presets and accepts file stdin and MCP payloads" {
+    let replies = Vec.filled<sfdc_core.Response>(4, .{ body: r#"{"totalSize":0,"records":[],"done":true}"# })
+    provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
+        let ctx = slice_context()
+        let result = run_query(ctx, ["q", "Account", "--select-defaults", "--preset", "active", "--include-deleted"])
+        assert result.exit_code() == 0 && result.compact().contains(r#""total":0"#)
+        assert sfdc_core.Recorder.last().path == "queryAll?q=SELECT%20Name%2CId%20FROM%20Account%20WHERE%20Active__c%20%3D%20true"
+        let text = "SELECT Id\nFROM Account WHERE Name='Q + A'"
+        std.sys.Stdio.Capture.feed_text(text)
+        assert run_query(ctx, ["q", "--stdin"]).exit_code() == 0
+        let path = sfdc_core.Recorder.last().path
+        assert path == "query?q=SELECT%20Id%0AFROM%20Account%20WHERE%20Name%3D%27Q%20%2B%20A%27"
+        std.sys.Fs.write("query.soql", std.bytes.of_str(text))?
+        assert run_query(ctx, ["q", "--file", "query.soql"]).exit_code() == 0
+        assert sfdc_core.Recorder.last().path == path
+        let call = wug_cli.parse_tool("bsf_query", "q", ["--query-all"])
+        assert call.is_some()
+        if call is .Some(invocation) {
+            invocation.input = .Some(text)
+            assert query_command(ctx, invocation).exit_code() == 0
+            assert sfdc_core.Recorder.last().path == path.replace("query?", "queryAll?")
+        }
+        assert std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "query command validates sources limits and cursors before transport" {
+    provide { SliceHarness, sfdc_core.StubTransport([]) } {
+        let ctx = slice_context()
+        let invalid: Vec<Vec<str>> = [
+            ["q"], ["q", " "], ["q", "SELECT Id FROM Account", "--stdin"],
+            ["q", "SELECT Id FROM Account", "--preset", "active"], ["q", "Account", "--preset", "missing"],
+            ["q", "Account;bad", "--select-defaults"], ["q", "SELECT Id FROM Account", "--limit", "0"],
+            ["q", "SELECT Id FROM Account", "--limit", "18446744073709551616"],
+            ["q", "SELECT Id FROM Account", "--cursor", "0:query/../evil"],
+            ["q", "SELECT Id FROM Account", "--cursor", "0:https://foreign.test/"],
+        ]
+        for args in invalid { assert run_query(ctx, args).exit_code() == 2 }
+        assert sfdc_core.Recorder.calls() == 0
+    }
+}
+
+test "query command preflights flat projections with precise hints and invalidates on server errors" {
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: SLICE_ACCOUNT }, .{ body: r#"{"totalSize":5,"records":[],"done":true}"# },
+        .{ status: 400, code: "INVALID_FIELD" }, .{ body: r#"{"totalSize":0,"records":[],"done":true}"# },
+    ]
+    provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
+        let ctx = slice_context()
+        use_slice_cache(mut ctx)
+        assert run_schema(ctx, ["schema", "fields", "Account"]).exit_code() == 0
+        let typo = run_query(ctx, ["q", "select Id,\n Nmae FROM Account"])
+        assert typo.exit_code() == 5 && typo.compact().contains(r#""didYouMean":["Name"]"#)
+        assert typo.compact().contains(r#""line":2,"col":2"#) && sfdc_core.Recorder.calls() == 1
+        assert run_query(ctx, ["q", "SELECT COUNT() FROM Account"]).exit_code() == 0
+        assert run_query(ctx, ["q", "SELECT Id FROM Account"]).exit_code() == 5
+        assert run_query(ctx, ["q", "SELECT NewField FROM Account"]).exit_code() == 0
+        assert sfdc_core.Recorder.calls() == 4
+    }
+}
+
+test "query command budgets full UTF-8 envelopes and resumes without skipping an oversized suffix" {
+    let value = "é".repeat(75)
+    let body = "{\"totalSize\":2,\"records\":[{\"Name\":\"$value\"},{\"Name\":\"$value\",\"Links\":{\"records\":[],\"done\":false}}],\"done\":true}"
+    let replies = Vec.filled<sfdc_core.Response>(3, .{ body })
+    provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
+        let ctx = slice_context()
+        ctx.lens.limits.max_output_bytes = 480
+        let result = run_query(ctx, ["q", "SELECT Name FROM Account"])
+        assert result.exit_code() == 0 && result.compact().len() < 480
+        assert result.compact().contains(r#""next_cursor":"1:""#) && result.compact().contains(r#""truncatedSubqueries":false"#)
+        let resumed = run_query(ctx, ["q", "SELECT Name FROM Account", "--cursor", "1:"])
+        assert resumed.exit_code() == 0 && resumed.compact().contains(r#""truncatedSubqueries":true"#)
+        ctx.lens.limits.max_output_bytes = 100
+        let tiny = run_query(ctx, ["q", "SELECT Name FROM Account"])
+        assert tiny.exit_code() == 2 && tiny.compact().contains("OUTPUT_LIMIT_TOO_SMALL")
+    }
+}
+
+test "query command refuses ambiguous columns and server locator loops" {
+    let duplicate = r#"{"totalSize":1,"done":true,"records":[{"Id":1,"Id":2}]}"#
+    let looped = r#"{"totalSize":3,"done":false,"nextRecordsUrl":"query/repeated","records":[{"Id":1}]}"#
+    let replies: Vec<sfdc_core.Response> = [.{ body: duplicate }, .{ body: looped.clone() }, .{ body: looped }]
+    provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
+        let ctx = slice_context()
+        let invalid = run_query(ctx, ["q", "SELECT Id FROM Account"])
+        assert invalid.exit_code() == 7 && invalid.compact().contains("INVALID_QUERY_RESPONSE")
+        let cycle = run_query(ctx, ["q", "SELECT Id FROM Account"])
+        assert cycle.exit_code() == 7 && cycle.compact().contains("QUERY_CURSOR_LOOP")
+        assert sfdc_core.Recorder.calls() == 3
+    }
+}

@@ -1,0 +1,124 @@
+namespace bsf
+
+test "apex command inline MCP rollback correlates debug output and omits unrelated traces" {
+    provide { ToolingHarness } {
+        let marker = "bsf_${std.enc.hex_str(std.sys.Random.bytes(12)?)}"
+        for correlation in [marker.clone(), "another"] {
+            let log = "t|USER_DEBUG|[3]|ERROR|$correlation\nt|USER_DEBUG|[4]|DEBUG|hello\nt|SOQL_EXECUTE_BEGIN|[5]"
+            provide { sfdc_core.StubTransport([
+                .{ body: r#"{"compiled":true,"success":true}"#, intent_id: "once" }
+                .{ body: r#"{"records":[{"Id":"07L000000000001"}]}"# }
+                .{ body: log }
+            ]) } {
+                let .Some(call) = wug_cli.parse_tool("bsf_apex", "apex run", ["--rollback"]) else { assert false; return }
+                call.input = .Some("System.debug('hello');")
+                let response = apex_command(tooling_context(), call)
+                assert response.exit_code() == 0
+                assert !response.compact().contains(marker)
+                assert response.compact().contains("hello") == (correlation == marker)
+                assert response.compact().contains("APEX_LOG_UNAVAILABLE") == (correlation != marker)
+                assert sfdc_core.Recorder.calls() == 3
+                assert sfdc_core.Recorder.last().path == "tooling/sobjects/ApexLog/07L000000000001/Body"
+            }
+        }
+    }
+}
+
+test "apex command rejects callouts and invalid filters without execution and never retries mutations" {
+    provide { ToolingHarness, sfdc_core.StubTransport([
+        .{ exit: 77, code: "OUTCOME_UNKNOWN", intent_id: "once" }
+    ]) } {
+        assert wug_cli.parse_tool("bsf_apex", "apex run", ["--file", "private"]).is_none()
+        let .Some(invalid) = wug_cli.parse(["apex", "run", "--stdin", "--log-filter", "raw"]) else { assert false; return }
+        assert apex_command(tooling_context(), invalid).exit_code() == 2
+        let .Some(call) = wug_cli.parse(["apex", "run", "--stdin", "--rollback", "--log-filter", "none"]) else { assert false; return }
+        std.sys.Stdio.Capture.feed_text("new Http().send(req);")
+        assert apex_command(tooling_context(), call).compact().contains("ROLLBACK_CALLOUT_CONFLICT")
+        assert sfdc_core.Recorder.calls() == 0
+        std.sys.Stdio.Capture.feed_text("Service.run();")
+        let result = apex_command(tooling_context(), call)
+        assert result.exit_code() == 77
+        assert result.compact().contains("once")
+        assert sfdc_core.Recorder.calls() == 1
+        let req = sfdc_core.Recorder.last()
+        assert req.path.contains("Database.rollback") && req.path.contains("Service.run")
+    }
+}
+
+test "apex command preserves file coordinates after marker and savepoint wrapping" {
+    provide { ToolingHarness, sfdc_core.StubTransport([
+        .{ body: r#"{"compiled":false,"success":false,"compileProblem":"Unexpected token","line":5,"column":6}"# }
+    ]) } {
+        std.sys.write_text("script.apex", "x();\ny();")?
+        let .Some(call) = wug_cli.parse(["apex", "run", "--file", "script.apex", "--rollback"]) else { assert false; return }
+        let response = apex_command(tooling_context(), call)
+        assert response.exit_code() == 8
+        let error = std.json.Value.parse(response.compact())?.get("error")?
+        assert error.get("span")?.encode() == r#"{"file":"script.apex","line":2,"col":6}"#
+        assert sfdc_core.Recorder.calls() == 1
+    }
+}
+
+test "apex command single method selection projects failure-only diagnostics to local source" {
+    provide { ToolingHarness, sfdc_core.StubTransport([
+        .{ body: r#"{"numFailures":1,"successes":[{"name":"ignored"}],"failures":[{"methodName":"bad","message":"Oops","stackTrace":"Class.Demo.bad: line 3, column 2"}]}"# }
+    ]) } {
+        std.sys.Fs.make_dir_all("repo/pkg/main/default/classes")?
+        std.sys.write_text("repo/sfdx-project.json", r#"{"packageDirectories":[{"path":"pkg"}]}"#)?
+        std.sys.write_text("repo/pkg/main/default/classes/Demo.cls", "class Demo {}")?
+        let .Some(call) = wug_cli.parse(["apex", "test", "--tests", "Demo.bad", "--max-failed-tests", "3"]) else { assert false; return }
+        let response = apex_command(tooling_context(), call)
+        assert response.exit_code() == 8 && !response.compact().contains("ignored")
+        let error = std.json.Value.parse(response.compact())?.get("error")?
+        assert error.get("code")? == .Str("APEX_TEST_FAILED")
+        assert error.get("span")?.get("file")? == .Str("pkg/main/default/classes/Demo.cls")
+        let req = sfdc_core.Recorder.last()
+        assert req.path == "tooling/runTestsSynchronous"
+        assert req.body == r#"{"tests":[{"className":"Demo","testMethods":["bad"]}],"maxFailedTests":3}"#
+    }
+}
+
+test "apex command validates selections before dispatch and waits for delayed asynchronous results" {
+    provide { ToolingHarness, sfdc_core.StubTransport([
+        .{ body: r#""707000000000001""# }
+        .{ body: r#"{"records":[]}"# }
+        .{ body: r#"{"records":[{"Status":"Processing"}]}"# }
+        .{ body: r#"{"records":[{"Status":"Completed","MethodsFailed":0}]}"# }
+    ]) } {
+        for bad in ["A.B.C", "Bad'", "A,", "A,A.test"] {
+            let .Some(call) = wug_cli.parse(["apex", "test", "--tests", bad.clone()]) else { assert false; return }
+            assert apex_command(tooling_context(), call).exit_code() == 2
+        }
+        let .Some(invalid) = wug_cli.parse(["apex", "test", "--max-failed-tests", "bogus"]) else { assert false; return }
+        assert apex_command(tooling_context(), invalid).exit_code() == 2
+        assert sfdc_core.Recorder.calls() == 0
+        let .Some(call) = wug_cli.parse(["apex", "test", "--tests", "First", "Second"]) else { assert false; return }
+        let response = apex_command(tooling_context(), call)
+        assert response.exit_code() == 0 && response.compact().contains("707000000000001")
+        assert sfdc_core.Recorder.calls() == 4
+        assert sfdc_core.Recorder.last().method == .Get
+    }
+}
+
+test "apex command local suite sends one asynchronous request and logs stay bounded" {
+    provide { ToolingHarness, sfdc_core.StubTransport([
+        .{ exit: 4, code: "READ_ONLY" }
+        .{ body: r#"{"records":[{"Id":"07L000000000001"},{"Id":"07L000000000002"}]}"# }
+        .{ body: "t|METHOD_ENTRY|unrelated\nt|USER_DEBUG|[3]|DEBUG|sample" }
+    ]) } {
+        let ctx = tooling_context()
+        ctx.lens.limits.max_rows = 1
+        let .Some(all_tests) = wug_cli.parse(["apex", "test"]) else { assert false; return }
+        let suite = apex_command(ctx, all_tests)
+        assert suite.exit_code() == 4
+        assert sfdc_core.Recorder.last().body.contains("RunLocalTests")
+        let .Some(logs) = wug_cli.parse(["apex", "logs"]) else { assert false; return }
+        let list = apex_command(ctx, logs)
+        assert list.exit_code() == 0 && !list.compact().contains("07L000000000002")
+        assert std.json.Value.parse(list.compact())?.get("meta")?.get("truncated")? == .Bool(true)
+        let .Some(log) = wug_cli.parse(["apex", "log", "07L000000000001"]) else { assert false; return }
+        let body = apex_command(ctx, log)
+        assert body.exit_code() == 0 && body.compact().contains("sample") && !body.compact().contains("unrelated")
+        assert sfdc_core.Recorder.calls() == 3
+    }
+}

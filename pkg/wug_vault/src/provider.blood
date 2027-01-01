@@ -87,8 +87,8 @@ priv fn matches_target(target: str, s: Session) -> bool {
 }
 
 priv fn keyring_hit(target: str, rejected: i64, now: i64) -> Option<CacheEntry> needs { Keyring } {
-    // Usernames remain in memory only, even as lookup keys.
-    if target.contains("@") { return .None }
+    // Usernames and project-dependent sf defaults are memory-only.
+    if target.is_empty() || target.contains("@") { return .None }
     let .Some(item) = Keyring.load(target) else { return .None }
     if item.expires_at <= rejected || !fresh(item.expires_at, now) || !valid_org(item.org_id) {
         wipe_header(move item.access_token)
@@ -108,7 +108,7 @@ priv fn keyring_hit(target: str, rejected: i64, now: i64) -> Option<CacheEntry> 
 }
 
 priv fn save(target: str, mut s: Session) needs { Keyring } {
-    if target.contains("@") { return }
+    if target.is_empty() || target.contains("@") { return }
     // Lend the existing credential to the hook, without cloning its bytes.
     let record = KeyringEntry {
         access_token: move s.token, instance_url: s.instance_url.clone(),
@@ -132,7 +132,7 @@ priv fn locked_session(target: str, lock_dir: str, rejected: i64) -> CacheEntry
     // A different process may have refreshed while this process waited.
     let now = std.sys.Clock.wall().ns
     if keyring_hit(target, rejected, now) is .Some(hit) { return hit }
-    if !target.contains("@") { Keyring.remove(target) }
+    if !target.is_empty() && !target.contains("@") { Keyring.remove(target) }
     if now < 0 || now > std.i64.MAX - MAX_TTL_NS || rejected >= now + MAX_TTL_NS {
         fail .Unauthorized
     }
@@ -150,7 +150,7 @@ priv fn locked_session(target: str, lock_dir: str, rejected: i64) -> CacheEntry
 priv fn cached_session(mut provider: SessionProvider, target: str, lock_dir: str, rejected: i64) -> Session
     needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } fails { VaultError }
 {
-    if !valid_target(target) { fail .InvalidTarget }
+    if !target.is_empty() && !valid_target(target) { fail .InvalidTarget }
     let now = std.sys.Clock.wall().ns
     if recall(mut provider, target, rejected, now) is .Some(hit) { return hit }
     if keyring_hit(target, rejected, now) is .Some(item) {
@@ -166,6 +166,10 @@ pub fn SessionProvider.resolve(mut provider: SessionProvider, target: str, lock_
     fails { VaultError }
 {
     if explicit_session(token_stdin)? is .Some(s) {
+        if !target.is_empty() && !valid_target(target) {
+            s.wipe()
+            fail .InvalidTarget
+        }
         if valid_org(target) && !matches_target(target, s) {
             s.wipe()
             fail .InvalidSession

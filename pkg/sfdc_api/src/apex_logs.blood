@@ -48,6 +48,37 @@ pub fn apex_log(id: str) -> ApexLogs needs { sfdc_core.Transport } {
     apex_log_slice(reply.body)
 }
 
+// Trace flags are host-managed. Never enable one or assume the latest log
+// belongs to our run: other callers can share the same Salesforce principal.
+pub fn apex_run_log(user_id: str, marker: str) -> ApexLogs needs { sfdc_core.Transport } {
+    let unavailable = ApexLogs { exit: 5, code: "APEX_LOG_UNAVAILABLE" }
+    if !tooling_id(user_id) || !user_id.starts_with("005") || !tooling_name(marker) {
+        return unavailable
+    }
+    let latest = tooling_query("SELECT Id FROM ApexLog WHERE LogUserId='$user_id' ORDER BY StartTime DESC LIMIT 1")
+    if !tooling_ok(latest) { return tooling_log_error(latest) }
+    let data = std.json.Value.parse(latest.body) ?? .Null
+    let rows = data.get("records") ?? .Null
+    let row = rows.at(0) ?? .Null
+    let id = tooling_text(row, "Id")
+    if !tooling_id(id) || !id.starts_with("07L") { return unavailable }
+    let reply = sfdc_core.Transport.request(.{ path: "tooling/sobjects/ApexLog/$id/Body" })
+    if !tooling_ok(reply) { return tooling_log_error(reply) }
+    let needle = "|USER_DEBUG|["
+    let suffix = "]|ERROR|$marker"
+    loop (start: u64 = 0) {
+        if start >= reply.body.len() { break }
+        let end = reply.body.find_from("\n", start) ?? reply.body.len()
+        let line = reply.body[start..end].trim_end()
+        if line.contains(needle) && line.ends_with(suffix) {
+            // The marker is an implementation detail, not user debug output.
+            return apex_log_slice(reply.body[end..reply.body.len()])
+        }
+        continue(end + 1)
+    }
+    unavailable
+}
+
 priv fn tooling_governor(line: str) -> bool {
     line.starts_with("Number of SOQL queries:") || line.starts_with("Number of query rows:")
         || line.starts_with("Number of DML statements:") || line.starts_with("Number of DML rows:")

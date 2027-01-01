@@ -1,0 +1,124 @@
+namespace bsf
+
+// Both kinds of asynchronous job return a continuation, never success, at
+// submission time. Only read status here. Preserve the original intent and
+// job ID on timeout, missing status or a failed poll so agents can reconcile.
+fn tooling_poll(submission: sfdc_api.ToolingResult, tests: bool) -> sfdc_api.ToolingResult
+    needs { sfdc_core.Transport, std.sys.Clock }
+{
+    if submission.exit != 0 || submission.job_id.is_empty() { return submission.clone() }
+    let started = std.sys.Clock.now()
+    let pending = submission.clone()
+    pending.exit = 77
+    pending.code = "POLL_LIMIT"
+    let delay = 100i64
+    for attempt in 0..12 {
+        if attempt > 0 {
+            if std.sys.Clock.now() - started >= 15_000_000_000 { break }
+            std.sys.Clock.sleep(std.time.millis(delay))
+            if delay < 1000 { delay = std.num.min(delay * 2, 1000) }
+            if std.sys.Clock.now() - started >= 15_000_000_000 { break }
+        }
+        let poll = if tests {
+            sfdc_api.apex_test_status(submission.job_id)
+        } else {
+            sfdc_api.code_status(submission.job_id)
+        }
+        // The ApexTestRunResult row may not be visible immediately.
+        if tests && poll.code == "APEX_TEST_NOT_FOUND" { continue }
+        if poll.exit == 8 || (poll.exit == 0 && poll.state == "Completed") {
+            return sfdc_api.ToolingResult {
+                intent_id: submission.intent_id.clone(), container_id: submission.container_id.clone(),
+                job_id: submission.job_id.clone(), ..poll
+            }
+        }
+        if poll.exit != 0 {
+            pending.code = poll.code
+            break
+        }
+        pending.state = poll.state
+    }
+    pending
+}
+
+struct ToolingExtra {
+    cleanup_error: Option<str> = .None
+    cleanup_intent: Option<str> = .None
+    log: Option<str> = .None
+    log_error: Option<str> = .None
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ToolingDetails {
+    state: str
+    @std.Json(omit_empty)
+    job_id: str
+    @std.Json(omit_empty)
+    container_id: str
+    @std.Json(omit_empty)
+    intent_id: str
+    @std.Json(omit_empty)
+    failures: Vec<sfdc_api.ToolingFailure>
+    @std.Json(omit_empty)
+    cause: str
+    @std.Json(omit_empty)
+    cleanup_error: Option<str>
+    @std.Json(omit_empty)
+    cleanup_intent: Option<str>
+    @std.Json(omit_empty)
+    log: Option<str>
+    @std.Json(omit_empty)
+    log_error: Option<str>
+}
+
+fn tooling_response(ctx: Context, result: sfdc_api.ToolingResult, extra: ToolingExtra) -> wug_cli.Response {
+    // A server/network fault with a journaled submission cannot safely be
+    // retried, even when the same failure on an ordinary GET would be.
+    let unknown = result.exit == 77 || ((result.exit == 6 || result.exit == 7) && !result.intent_id.is_empty())
+    if result.exit != 0 && result.exit != 8 && !unknown && extra.cleanup_error.is_none() {
+        return failed(ctx, .{ exit: result.exit, code: result.code.clone(), intent_id: result.intent_id.clone() })
+    }
+    let details = ToolingDetails {
+        state: result.state.clone()
+        job_id: result.job_id.clone()
+        container_id: result.container_id.clone()
+        intent_id: result.intent_id.clone()
+        failures: result.failures.clone()
+        cause: if unknown { result.code.clone() } else { "" }
+        cleanup_error: extra.cleanup_error.clone()
+        cleanup_intent: extra.cleanup_intent.clone()
+        log: extra.log.clone()
+        log_error: extra.log_error.clone()
+    }
+    let data = std.json.Value.parse(std.json.encode(details)) ?? .Null
+    let meta = wug_cli.Meta { rows: result.failures.len(), truncated: result.truncated }
+    if result.exit == 0 { return ok(ctx, move data, move meta) }
+    let diagnostic = wug_cli.Diagnostic {
+        code: result.code.clone()
+        message: if unknown {
+            "Outcome unknown. Reconcile the original job or intent before resubmitting."
+        } else {
+            "Tooling operation failed."
+        }
+        details: .Some(data)
+    }
+    if !result.failures.is_empty() {
+        let first = result.failures[0]
+        if !first.message.is_empty() { diagnostic.message = first.message.clone() }
+        if first.line > 0 || !first.path.is_empty() {
+            diagnostic.span = .Some(.{
+                file: if first.path.is_empty() { .None } else { .Some(first.path.clone()) }
+                line: first.line, col: first.column
+            })
+        }
+    }
+    let kind = if unknown {
+        wug_cli.FailureKind.Unknown
+    } else if result.exit == 8 {
+        if result.code == "APEX_TEST_FAILED" { wug_cli.FailureKind.TestFailure } else { wug_cli.FailureKind.Compile }
+    } else {
+        kind_for(result.exit)
+    }
+    wug_cli.failure(kind, .Some(ctx.org.clone()), move diagnostic, move meta)
+}

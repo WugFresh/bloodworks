@@ -1,0 +1,213 @@
+namespace bsf
+
+// Only cache the validated describe, never lens-dependent output or SOQL rows.
+priv const SCHEMA_TTL_SECONDS: i64 = 900
+
+fn schema_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        if !std.text.is_ascii_alnum(name.byte(i)) && name.byte(i) != '_' { return false }
+    }
+    true
+}
+
+fn slice_number(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 20 { return .None }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { return .None }
+    }
+    try std.num.parse_u64(text)
+}
+
+fn cached_schema(ctx: Context, object: str) -> Option<sfdc_project.Describe>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if ctx.scope.user_id.is_empty() { return .None }
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    sfdc_project.cache_get(ctx.scope, object, now, SCHEMA_TTL_SECONDS) ?? .None
+}
+
+fn forget_schema(ctx: Context, object: str, reply: sfdc_core.Response)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if ctx.scope.user_id.is_empty() { return }
+    // Live collapses SF error bodies to sanitized categories. Stubs and other
+    // transports can instead supply the precise Salesforce code.
+    if reply.code == "E_SCHEMA" || reply.code == "E_ACCESS" {
+        sfdc_project.cache_invalidate(ctx.scope, object) ?? return
+    } else {
+        sfdc_project.cache_on_error(ctx.scope, object, reply.code) ?? return
+    }
+}
+
+fn missing_field(ctx: Context, desc: sfdc_project.Describe, field: str, hidden: [str], move span: Option<wug_cli.Span>) -> wug_cli.Response {
+    let suggestions = sfdc_project.suggest_fields(desc, field, hidden)
+    let next = Vec.new<wug_cli.Hint>()
+    if !suggestions.is_empty() {
+        next.push(.Fields { object: desc.name.clone(), prefix: suggestions[0].clone() })
+    }
+    wug_cli.failure(.Schema, .Some(ctx.org.clone()), .{
+        code: "SF_INVALID_FIELD", sf_code: .Some("INVALID_FIELD"),
+        message: "Field not found in the visible schema. Check spelling or refresh the schema.",
+        span, did_you_mean: suggestions, next,
+    }, .{})
+}
+
+struct SliceGrid {
+    cols: Vec<str>,
+    rows: Vec<Vec<std.json.Value>> = [],
+    domain_notes: str = "",
+}
+
+fn grid_reply(ctx: Context, grid: SliceGrid, move meta: wug_cli.Meta) -> wug_cli.Response {
+    let cols = std.buf.new<std.json.Value>()
+    for name in grid.cols { cols.push(.Str(name.clone())) }
+    let rows = std.buf.new<std.json.Value>()
+    for row in grid.rows {
+        let values = std.buf.new<std.json.Value>()
+        for value in row { values.push(value.clone()) }
+        rows.push(.List(values))
+    }
+    let data = std.json.object()
+    data.push("cols", .List(cols))
+    data.push("rows", .List(rows))
+    if !grid.domain_notes.is_empty() { data.push("domainNotes", .Str(grid.domain_notes.clone())) }
+    ok(ctx, data.finish(), move meta)
+}
+
+// Count the complete compact envelope and its line terminator. Offsets refer
+// to matching, visible entries; a byte cutoff must not skip a single item.
+priv fn schema_slice(ctx: Context, move grid: SliceGrid, offset: u64, total: u64) -> wug_cli.Response {
+    if offset > total { return problem(ctx, 2, "INVALID_SCHEMA_CURSOR") }
+    loop {
+        let rows = grid.rows.len()
+        let end = offset + rows
+        let meta = wug_cli.Meta { rows, total: .Some(total), truncated: end < total }
+        if end < total { meta.next_cursor = .Some("$end") }
+        let result = grid_reply(ctx, grid, move meta)
+        if result.compact().len() < ctx.lens.limits.max_output_bytes { return result }
+        if rows <= 1 { return problem(ctx, 2, "OUTPUT_LIMIT_TOO_SMALL") }
+        grid.rows = grid.rows.slice(0, rows / 2)
+    }
+}
+
+priv fn schema_detail(ctx: Context, text: str, rows: u64) -> wug_cli.Response {
+    let .Ok(data) = try std.json.Value.parse(text) else { return problem(ctx, 7, "INVALID_SCHEMA") }
+    let result = ok(ctx, move data, .{ rows })
+    if result.compact().len() >= ctx.lens.limits.max_output_bytes {
+        return problem(ctx, 2, "OUTPUT_LIMIT_TOO_SMALL")
+    }
+    result
+}
+
+priv fn object_slice(ctx: Context, page: sfdc_project.SchemaPage) -> wug_cli.Response
+    needs { sfdc_core.Transport }
+{
+    let reply = sfdc_api.objects()
+    if reply.exit != 0 { return failed(ctx, reply) }
+    let .Some(slice) = sfdc_project.schema_objects(reply.body, page) else {
+        return problem(ctx, 7, "INVALID_SCHEMA")
+    }
+    let grid = SliceGrid { cols: ["name", "queryable"] }
+    for item in slice.items { grid.rows.push([.Str(item.name.clone()), .Bool(item.queryable)]) }
+    schema_slice(ctx, move grid, page.offset, slice.total)
+}
+
+priv fn relationship_path(ctx: Context, desc: sfdc_project.Describe, target: str, include_hidden: bool) -> wug_cli.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let lens = ctx.lens.object_for(desc.name)
+    let edges = sfdc_project.schema_edges(desc, lens.hidden_fields, include_hidden)
+    if !ctx.scope.user_id.is_empty() {
+        let hidden = Map.new<str, Vec<str>>()
+        for object in ctx.lens.objects {
+            hidden.insert(std.text.ascii_lower_str(object.name), object.hidden_fields.clone())
+        }
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let cached = sfdc_project.cache_edges(ctx.scope, now, SCHEMA_TTL_SECONDS, hidden, include_hidden) ?? []
+        for edge in cached {
+            // A refreshed source wins even if its cache write failed.
+            if !std.text.eq_ignore_ascii_case(edge.source, desc.name) { edges.push(edge.clone()) }
+        }
+    }
+    let .Some(path) = sfdc_project.schema_path(edges, desc.name, target, 5) else {
+        return problem(ctx, 5, "SCHEMA_PATH_NOT_CACHED")
+    }
+    schema_detail(ctx, std.json.encode(path), path.len())
+}
+
+priv fn describe_slice(ctx: Context, call: wug_cli.Invocation, desc: sfdc_project.Describe, page: sfdc_project.SchemaPage) -> wug_cli.Response
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let lens = ctx.lens.object_for(desc.name)
+    if call.spec.name == "schema fields" {
+        let slice = sfdc_project.schema_fields(desc, lens.hidden_fields, lens.default_fields, page)
+        let grid = SliceGrid { cols: ["name", "type"], domain_notes: lens.domain_notes }
+        for field in slice.items { grid.rows.push([.Str(field.name.clone()), .Str(field.kind.clone())]) }
+        return schema_slice(ctx, move grid, page.offset, slice.total)
+    }
+    if call.spec.name == "schema rels" {
+        let slice = sfdc_project.schema_rels(desc, lens.hidden_fields, page)
+        let grid = SliceGrid { cols: ["name", "target", "child"] }
+        for edge in slice.items { grid.rows.push([.Str(edge.name.clone()), .Str(edge.target.clone()), .Bool(edge.child)]) }
+        return schema_slice(ctx, move grid, page.offset, slice.total)
+    }
+    if call.spec.name == "schema path" {
+        return relationship_path(ctx, desc, call.operands[1], page.include_hidden)
+    }
+    let field = call.operands[1]
+    let hidden: Vec<str> = if page.include_hidden { [] } else { lens.hidden_fields }
+    let .Some(detail) = sfdc_project.schema_field(desc, field, hidden, page.include_hidden) else {
+        return missing_field(ctx, desc, field, hidden, .None)
+    }
+    schema_detail(ctx, std.json.encode(detail), 1)
+}
+
+fn schema_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let required = match call.spec.name {
+        "schema objects" => 0u64
+        "schema fields" | "schema rels" => 1u64
+        "schema field" | "schema path" => 2u64
+        _ => return problem(ctx, 2, "INVALID_SCHEMA_COMMAND")
+    }
+    if call.operands.len() != required { return problem(ctx, 2, "INVALID_SCHEMA_ARGUMENTS") }
+    if call.options.contains("--match") && call.options.contains("--search") {
+        return problem(ctx, 2, "AMBIGUOUS_SCHEMA_SEARCH")
+    }
+    let page = sfdc_project.SchemaPage {
+        search: call.options.lookup("--match") ?? (call.options.lookup("--search") ?? ""),
+        include_hidden: call.switches.contains("--include-hidden"),
+    }
+    if call.options.lookup("--limit") is .Some(text) {
+        page.limit = slice_number(text) ?? 0
+        if page.limit == 0 { return problem(ctx, 2, "INVALID_LIMIT") }
+    }
+    page.limit = std.num.min(page.limit, ctx.lens.limits.max_rows)
+    if call.options.lookup("--cursor") is .Some(text) {
+        page.offset = slice_number(text) ?? return problem(ctx, 2, "INVALID_SCHEMA_CURSOR")
+    }
+    if call.spec.name == "schema objects" { return object_slice(ctx, page) }
+    for name in call.operands {
+        if !schema_name(name) { return problem(ctx, 2, "INVALID_SCHEMA_NAME") }
+    }
+    let object = call.operands[0]
+    if !call.switches.contains("--refresh") {
+        if cached_schema(ctx, object) is .Some(hit) { return describe_slice(ctx, call, hit, page) }
+    }
+    let reply = sfdc_api.describe(object)
+    if reply.exit != 0 {
+        forget_schema(ctx, object, reply)
+        return failed(ctx, reply)
+    }
+    let .Some(desc) = sfdc_project.parse_describe(object, reply.body) else {
+        return problem(ctx, 7, "INVALID_SCHEMA")
+    }
+    if !ctx.scope.user_id.is_empty() {
+        // Local state is optional. Never fail a live describe because the
+        // cache directory is unavailable or another process holds a lock.
+        sfdc_project.cache_put(ctx.scope, desc, std.sys.Clock.wall().ns / 1_000_000_000) ?? ()
+    }
+    describe_slice(ctx, call, desc, page)
+}

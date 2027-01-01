@@ -1,0 +1,136 @@
+namespace bsf
+
+// Look up from nested package directories. Never allow a sibling config
+// supplied on the command line to remove the project's org policy.
+fn project_root() -> Option<str> needs { std.sys.Fs } {
+    let cwd = std.sys.Fs.resolve(".") ?? return .None
+    let dir = cwd.clone()
+    let nearest = ""
+    loop {
+        if (std.sys.Fs.exists(std.path.join(dir, "sfdx-project.json")) ?? return .None)
+            || (std.sys.Fs.exists(std.path.join(dir, ".git")) ?? return .None) { return .Some(dir) }
+        if nearest.is_empty() && ((std.sys.Fs.exists(std.path.join(dir, "bloodforce.toml")) ?? return .None)
+            || (std.sys.Fs.exists(std.path.join(dir, ".bloodforce.local.toml")) ?? return .None)) {
+            nearest = dir.clone()
+        }
+        let parent = std.path.parent(dir) ?? break
+        if parent == dir || parent.is_empty() { break }
+        dir = move parent
+    }
+    if nearest.is_empty() { .Some(cwd) } else { .Some(nearest) }
+}
+
+fn state_dir() -> str needs { std.sys.Env } {
+    let cache = sfdc_project.schema_cache_path() ?? return ""
+    std.path.parent(cache) ?? ""
+}
+
+fn tier_name(tier: sfdc_core.Tier) -> str {
+    match tier {
+        .Production => "production"
+        .Sandbox => "sandbox"
+        .Trial => "trial"
+        .Unknown => "unknown"
+    }
+}
+
+// A missing userinfo scope may disable caching but must never cause a
+// fallback to org-wide, username- or alias-keyed schema entries.
+fn principal_id(org_id: str) -> str needs { sfdc_core.Transport } {
+    let reply = sfdc_core.Transport.request(.{ path: "userinfo" })
+    if reply.exit != 0 { return "" }
+    let doc = std.json.Cursor.new(reply.body)
+    if (doc.str_or("organization_id", "") ?? "") != org_id { return "" }
+    let user = doc.str_or("user_id", "") ?? ""
+    if user.len() != 18 || !user.starts_with("005") { return "" }
+    for i in 3..user.len() { if !std.text.is_ascii_alnum(user.byte(i)) { return "" } }
+    user
+}
+
+fn command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let name = call.spec.name
+    if name.starts_with("schema ") { return schema_command(ctx, call) }
+    if name == "q" { return query_command(ctx, call) }
+    if name.starts_with("data ") { return data_command(ctx, call) }
+    if name.starts_with("code ") { return code_command(ctx, call) }
+    if name.starts_with("apex ") { return apex_command(ctx, call) }
+    org_command(ctx, name)
+}
+
+fn execute(session: wug_vault.Session, call: wug_cli.Invocation, lens: sfdc_project.Lens,
+    root: str, alias: str, state: str) -> wug_cli.Response
+    needs { sfdc_core.Gateway, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let journal = if state.is_empty() { "" } else { std.path.join(state, "intents") }
+    let target = sfdc_core.Target { org_id: "", journal_dir: journal, lens: lens.clone() }
+    let identity = sfdc_core.Gateway.send(session, target, sfdc_core.identity_request())
+    if identity.exit != 0 { return issue(identity.exit, identity.code) }
+    let .Some(org) = sfdc_core.organization(identity.body) else { return issue(3, "E_IDENTITY") }
+    if !session.org_id.is_empty() && session.org_id != org.id && session.org_id != org.id[0..15] {
+        return issue(3, "E_ORIGIN_OR_ORG")
+    }
+    target.org_id = org.id.clone()
+    let policy = lens.policy_for(org.id)
+    let ctx = Context {
+        org: .{ id: org.id.clone(), tier: tier_name(org.tier), read_only: policy.read_only },
+        scope: .{ org_id: org.id.clone(), instance_url: session.instance_url.clone(),
+            api_version: session.api_version.clone(), user_id: "" },
+        lens: lens.clone(), root: root.clone(),
+        alias: if !alias.is_empty() { alias.clone() } else if !session.alias.is_empty() {
+            session.alias.clone()
+        } else { policy.alias_hint.clone() },
+    }
+    // Gate even check-only Tooling requests: MetadataContainer creates
+    // remote state. The transport revalidates identity before every write.
+    if call.spec.effect != .Read && !sfdc_core.permitted(target, org, call.spec.name == "apex run") {
+        return problem(ctx, 4, "E_PROD_WRITE_BLOCKED")
+    }
+    provide { sfdc_core.Bound(session, target) } {
+        if call.spec.name == "q" || (call.spec.name.starts_with("schema ") && call.spec.name != "schema objects")
+            || call.spec.name == "apex run" {
+            ctx.scope.user_id = principal_id(org.id)
+        }
+        command(ctx, call)
+    }
+}
+
+fn dispatch(mut provider: wug_vault.SessionProvider, call: wug_cli.Invocation) -> wug_cli.Response
+    needs { sfdc_core.Gateway, wug_vault.Keyring, std.sys.Env, std.sys.Fs, std.sys.Clock,
+        std.sys.Random, std.sys.Process, std.sys.Stdio }
+{
+    let root = project_root() ?? return issue(2, "E_PROJECT_ROOT")
+    let config = call.options.lookup("--config") ?? ""
+    let dir = std.sys.Env.var("BSF_CONFIG_DIR") ?? ""
+    let lens = sfdc_project.load_lens(config, root, dir) catch {
+        error => return issue(2, error.code())
+    }
+    if call.spec.name == "doctor" { return doctor(lens) }
+    if call.spec.name.starts_with("code ") {
+        if code_handoff(call) is .Some(result) { return result }
+    }
+    let state = state_dir()
+    let locks = if state.is_empty() { "" } else { std.path.join(state, "locks") }
+    if call.spec.name == "org login jwt" { return login_jwt(call, locks) }
+    let alias = call.options.lookup("--target-org") ?? (std.sys.Env.var("BSF_TARGET_ORG") ?? (std.sys.Env.var("SF_TARGET_ORG") ?? ""))
+    let stdin = call.switches.contains("--token-stdin")
+    let explicit = stdin || std.sys.Env.var("BSF_ACCESS_TOKEN_FILE").is_some()
+    if !explicit && call.spec.name == "org list" && alias.is_empty() { return list_orgs() }
+    let session = provider.resolve(alias, locks, stdin) catch {
+        error => return issue(3, error.code())
+    }
+    let result = execute(session, call, lens, root, alias, state)
+    let generation = session.generation
+    session.wipe()
+    // Never replay any part of a mutation, or reread a consumed stdin.
+    if !result.session_expired() || generation < 0 || call.spec.effect != .Read || call.switches.contains("--stdin") {
+        return result
+    }
+    let fresh = provider.refresh_after_401(alias, locks, generation) catch {
+        error => return issue(3, error.code())
+    }
+    let retried = execute(fresh, call, lens, root, alias, state)
+    fresh.wipe()
+    retried
+}

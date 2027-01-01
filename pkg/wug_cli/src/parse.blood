@@ -5,6 +5,7 @@ pub struct Invocation {
     operands: Vec<str> = [],
     switches: Vec<str> = [],
     options: Map<str, str> = Map.new<str, str>(),
+    input: Option<str> = .None,
     priv output: Format = .Auto,
 }
 
@@ -42,8 +43,15 @@ priv fn route(move spec: CommandSpec, args: [str]) -> Option<Invocation> {
         continue(i + 1)
     }
     let required = call.spec.operands.len()
-    if call.switches.contains("--stdin") && call.switches.contains("--token-stdin") { return .None }
-    if call.operands.len() != required && !(call.spec.optional_operand.is_some() && call.operands.len() == required + 1) {
+    if call.switches.contains("--stdin") && (call.switches.contains("--token-stdin") || call.options.contains("--file")) { return .None }
+    if call.spec.name == "schema field" && call.operands.len() == 1 {
+        let parts = call.operands[0].split(".")
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+        call.operands = move parts
+    }
+    if call.spec.name == "apex test" && call.switches.contains("--tests") == call.operands.is_empty() { return .None }
+    if call.operands.len() < required || (!call.spec.variadic && call.operands.len() > required
+        && !(call.spec.optional_operand.is_some() && call.operands.len() == required + 1)) {
         return .None
     }
     .Some(call)
@@ -65,9 +73,10 @@ pub fn parse(args: [str]) -> Option<Invocation> {
 /// A tool may only dispatch operations assigned to it. The effect comes
 /// from the catalog even if the client ignores the advertised JSON schema.
 pub fn parse_tool(tool: str, command: str, args: [str]) -> Option<Invocation> {
-    // Stdio belongs to MCP framing; config paths are selected by the host.
+    // Stdio belongs to framing. The host owns target, files and policy.
     for arg in args {
-        if arg == "--token-stdin" || arg == "--stdin" || arg == "--config" { return .None }
+        if arg == "--token-stdin" || arg == "--stdin" || arg == "--config"
+            || arg == "--target-org" || arg == "--file" { return .None }
     }
     let .Some(spec) = lookup(command) else { return .None }
     let .Some(name) = spec.tool else { return .None }

@@ -1,0 +1,189 @@
+namespace bsf
+
+priv const JWT_ORG: str = "00D000000000001AAA"
+priv const JWT_INSTANCE: str = "https://fixture--dev.sandbox.my.salesforce.com"
+
+// Deliberately not an RSA key: the envelope ends with a single dummy
+// INTEGER. Only the stub gateway accepts this in place of a real signature.
+priv fn jwt_envelope() -> Vec<u8> {
+    [0x30, 25, 2, 1, 0, 0x30, 13, 6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7,
+        13, 1, 1, 1, 5, 0, 4, 5, 0x30, 3, 2, 1, 0]
+}
+
+priv fn jwt_sample() -> str { "q".repeat(40) }
+
+priv fn jwt_body() -> str {
+    "{\"access_token\":\"${jwt_sample()}\",\"instance_url\":\"$JWT_INSTANCE\",\"token_type\":\"Bearer\"}"
+}
+
+priv fn jwt_call() -> Option<wug_cli.Invocation> {
+    wug_cli.parse(["org", "login", "jwt", "--alias", "dev", "--username", "user@example.test",
+        "--instance-url", "https://test.salesforce.com", "--client-id", "demo", "--jwt-key-file", "input.der"])
+}
+
+layer JwtPrivateFile: std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let stat = std.sys.Fs.stat_fd(fd)?
+        std.sys.Stat { mode: 0o100600, ..stat }
+    }
+    ..
+}
+
+layer JwtStub: sfdc_core.Gateway needs { std.sys.Env, std.sys.Env.TestControl } {
+    fn exchange(claims: sfdc_core.JwsClaims, move key: std.Redacted<Vec<u8>>) -> sfdc_core.Response {
+        let bytes = key.into_inner()
+        let valid = bytes == jwt_envelope() && claims.iss == "demo" && claims.sub == "user@example.test"
+            && claims.aud == "https://test.salesforce.com" && claims.exp == 120
+        bytes.zeroize()
+        std.sys.Env.Test.set("EXCHANGED", "yes")
+        if !valid || std.sys.Env.var("FAIL") == .Some("exchange") {
+            return .{ exit: 6, status: 0, code: jwt_sample(), body: jwt_body() }
+        }
+        if std.sys.Env.var("FAIL") == .Some("session") {
+            return .{ body: jwt_body().replace(JWT_INSTANCE, "https://example.test") }
+        }
+        if std.sys.Env.var("FAIL") == .Some("mismatch") {
+            return .{ body: jwt_body().replace(jwt_sample(), "00D000000000002!${jwt_sample()}") }
+        }
+        .{ body: jwt_body() }
+    }
+    fn send(session: wug_vault.Session, target: sfdc_core.Target, req: sfdc_core.Request) -> sfdc_core.Response {
+        std.sys.Env.Test.set("CONFIRMED", "yes")
+        if session.instance_url != JWT_INSTANCE || !target.org_id.is_empty() || req.method != .Get
+            || req.path != sfdc_core.identity_request().path || std.sys.Env.var("FAIL") == .Some("identity") {
+            return .{ exit: 3, status: 401, code: jwt_sample(), body: jwt_body() }
+        }
+        let sandbox = std.sys.Env.var("FAIL") != .Some("production")
+        .{ body: "{\"records\":[{\"Id\":\"$JWT_ORG\",\"IsSandbox\":$sandbox}]}" }
+    }
+}
+
+layer JwtStore: wug_vault.Keyring needs { std.sys.Env, std.sys.Env.TestControl } {
+    fn load(target: str) -> Option<wug_vault.KeyringEntry> {
+        let .Some(value) = std.sys.Env.var("STORED") else { return .None }
+        if target != "dev" || std.sys.Env.var("FAIL") == .Some("store") { return .None }
+        .Some(.{
+            org_id: JWT_ORG, instance_url: JWT_INSTANCE, api_version: "63.0",
+            expires_at: std.num.parse_i64(value) ?? 0, access_token: std.Redacted.new(jwt_sample())
+        })
+    }
+    fn store(target: str, entry: wug_vault.KeyringEntry) {
+        if target == "dev" && entry.org_id == JWT_ORG && entry.instance_url == JWT_INSTANCE
+            && entry.api_version == "63.0" && entry.access_token.eq_str(jwt_sample()) {
+            std.sys.Env.Test.set("STORED", "${entry.expires_at}")
+        }
+    }
+    fn remove(_target: str) {}
+}
+
+layer JwtOffline = {
+    std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.MemFs, JwtPrivateFile, JwtStub, JwtStore
+}
+
+test "jwt DER requires the exact RSA envelope, bounded regular file and private mode" {
+    let bytes = jwt_envelope()
+    assert jwt_der(bytes)
+    // Exercise the two-byte lengths used by real 2048+ bit RSA keys.
+    let long: Vec<u8> = [0x30, 0x82, 1, 26]
+    long.push_bytes(bytes[2..20])
+    long.push_bytes([4, 0x82, 1, 4, 0x30, 0x82, 1, 0])
+    long.push_bytes(Vec.filled<u8>(256, 0))
+    assert jwt_der(long)
+    long.push(0)
+    assert !jwt_der(long)
+    for end in 0..bytes.len() { assert !jwt_der(bytes[0..end]) }
+    for pos in [0u64, 1, 4, 11, 20, 21, 22, 23] {
+        let bad = bytes.clone()
+        bad[pos] = 0x80
+        assert !jwt_der(bad)
+    }
+    assert !jwt_der(b"not a DER key")
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("input.der", bytes)?
+        assert jwt_key("input.der") is .None
+    }
+    provide { std.sys.MemFs, JwtPrivateFile } {
+        std.sys.Fs.write("input.der", bytes)?
+        std.sys.Fs.symlink("input.der", "linked")?
+        assert jwt_key("linked") is .None
+        assert jwt_key("absent") is .None
+        std.sys.Fs.write("empty", b"")?
+        assert jwt_key("empty") is .None
+        std.sys.Fs.write("oversize", Vec.filled<u8>(JWT_KEY_LIMIT + 1, 0))?
+        assert jwt_key("oversize") is .None
+        std.sys.Fs.write("bad", b"not a key")?
+        assert jwt_key("bad") is .None
+    }
+}
+
+test "jwt ignores unused fields and rejects inconsistent or ambiguous OAuth data" {
+    let body = jwt_body()
+    defer body.zeroize()
+    let valid = body.replace("{", "{\"id\":\"https://test.salesforce.com/id/$JWT_ORG/005000000000001AAA\",\"ignored\":[],")
+    let .Some(s) = jwt_session(valid, "63.0") else { assert false; return }
+    assert s.org_id == JWT_ORG && s.instance_url == JWT_INSTANCE
+    s.wipe()
+    for bad in ["", "{}", "$body{}", body.replace("{", "{\"access_token\":\"\","),
+        body.replace("{", "{\"access_\\u0074oken\":\"\","),
+        body.replace("{", "{\"instance_url\":\"\","),
+        body.replace("{", "{\"error\":\"bad\","),
+        body.replace("Bearer", "Basic"), body.replace(jwt_sample(), "a b"),
+        body.replace(JWT_INSTANCE, "https://evil.test"), valid.replace(jwt_sample(), "00D000000000002!x"),
+        valid.replace("test.salesforce.com", "example.test"), body.repeat(1024)] {
+        assert jwt_session(bad, "63.0") is .None
+    }
+    assert jwt_session(body, "bad") is .None
+}
+
+test "jwt rejects missing arguments, unsafe audience or cache opt-out before exchange" {
+    let .Some(call) = jwt_call() else { assert false; return }
+    assert jwt_audience(JWT_INSTANCE)
+    provide { JwtOffline } {
+        for flag in ["--username", "--alias", "--instance-url", "--jwt-key-file", "--client-id"] {
+            let .Some(incomplete) = jwt_call() else { assert false; return }
+            incomplete.options.insert(flag.clone(), "")
+            assert login_jwt(incomplete, "/locks").exit_code() == 2
+        }
+        assert login_jwt(call, "/locks").compact().contains("E_KEYRING_REQUIRED")
+        std.sys.Env.Test.set("BSF_SESSION_CACHE", "keyring")
+        if std.os.linux() {
+            assert login_jwt(call, "relative").compact().contains("E_AUTH_LOCK")
+            assert login_jwt(call, "/locks").compact().contains("E_JWT_KEY")
+        }
+        for origin in ["https://login.salesforce.com", "https://test.salesforce.com.evil.test",
+            "https://test.salesforce.com/path", "http://test.salesforce.com", "https://bad@x.sandbox.my.salesforce.com"] {
+            call.options.insert("--instance-url", origin.clone())
+            assert login_jwt(call, "/locks").compact().contains("E_JWT_AUDIENCE")
+        }
+        assert std.sys.Env.var("EXCHANGED") is .None
+        assert std.sys.Env.var("STORED") is .None
+    }
+}
+
+test "jwt requires authenticated sandbox confirmation and exact keyring readback" {
+    if !std.os.linux() { return }
+    let .Some(call) = jwt_call() else { assert false; return }
+    for failure in ["exchange", "session", "identity", "mismatch", "production", "store", "none"] {
+        provide { JwtOffline } {
+            std.sys.Env.Test.set("BSF_SESSION_CACHE", "keyring")
+            std.sys.Env.Test.set("FAIL", failure)
+            std.sys.Fs.write("input.der", jwt_envelope())?
+            let reply = login_jwt(call, "/locks")
+            let text = reply.compact()
+            assert !text.contains(jwt_sample()) && !text.contains("access_token")
+            assert !text.contains("input.der") && !text.contains("user@example.test")
+            assert std.sys.Env.var("EXCHANGED").is_some()
+            assert std.sys.Env.var("CONFIRMED").is_some() == (failure != "exchange" && failure != "session")
+            assert std.sys.Env.var("STORED").is_some() == (failure == "store" || failure == "none")
+            if failure == "none" {
+                assert reply.exit_code() == 0 && text.contains(JWT_ORG) && text.contains("\"authenticated\":true")
+                assert std.sys.Fs.list("/locks")?.len() == 1
+                assert std.sys.Fs.stat("/locks/.auth-dev.lock")?.len == 0
+            } else if failure == "exchange" {
+                assert reply.exit_code() == 6 && text.contains("E_JWT_EXCHANGE")
+            } else {
+                assert reply.exit_code() == 3
+            }
+        }
+    }
+}

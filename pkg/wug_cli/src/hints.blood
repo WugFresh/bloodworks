@@ -18,12 +18,33 @@ pub fn deploy_hint(metadata_type: str, api_name: str) -> Option<str> {
     .Some("sf project deploy start --metadata $metadata_type:$api_name")
 }
 
+// Accept only portable, relative, shell-safe path components. Drop the whole
+// suggestion on invalid input: omitting one source or a target changes scope.
+priv fn source_hint(paths: [str], check_only: bool, target: Option<str>) -> Option<str> {
+    if paths.is_empty() || paths.len() > 50 { return .None }
+    let command = "sf project deploy start"
+    if check_only { command.push(" --dry-run") }
+    for path in paths {
+        if path.len() > 512 { return .None }
+        for part in path.split("/") {
+            if !is_api_name(part) || part.ends_with(".") { return .None }
+        }
+        command.push(" --source-dir $path")
+    }
+    if target is .Some(alias) {
+        if !is_api_name(alias) || alias.len() > 128 { return .None }
+        command.push(" --target-org $alias")
+    }
+    .Some(command)
+}
+
 /// No free-form command variant: data from an org cannot become shell syntax.
 pub enum Hint {
     Doctor,
     Context,
     Fields { object: str, prefix: str },
     Deploy { metadata_type: str, api_name: str },
+    DeploySources { paths: Vec<str>, check_only: bool, target: Option<str> },
 }
 
 pub fn Hint.render(hint: Hint) -> Option<str> {
@@ -35,6 +56,7 @@ pub fn Hint.render(hint: Hint) -> Option<str> {
             .Some("bsf schema fields $object --match $prefix")
         },
         .Deploy { metadata_type, api_name } => deploy_hint(metadata_type, api_name),
+        .DeploySources { paths, check_only, target } => source_hint(paths, check_only, target),
     }
 }
 

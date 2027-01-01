@@ -7,7 +7,7 @@ Keep host capabilities explicit and expose services instead of wiring a live hos
 
 ## Bloodforce host integration
 
-These are libraries, not new commands in the bootstrap executable. The Blood
+The [Bloodforce host](../apps/bsf) wires these libraries for CLI and MCP. The Blood
 0.0.30 AWS-LC bindings are experimental and unaudited. Use synthetic data only.
 
 1. Use `wug_cli.catalog()` for dispatch, help and tool discovery. Pass only
@@ -18,12 +18,13 @@ These are libraries, not new commands in the bootstrap executable. The Blood
    lift a read-only veto. Key schema cache entries by the confirmed principal,
    not the target alias; `hidden_fields` curates output, not permissions.
 3. Keep one `wug_vault.SessionProvider` per host. Provide `MemoryOnly` or
-   implement the `Keyring` service against the OS credential store. Supply a
+   `SystemKeyring` (opt-in Linux Secret Service). Supply a
    private absolute lock directory. Explicit stdin or `BSF_ACCESS_TOKEN_FILE`
    inputs require `BSF_INSTANCE_URL`, bypass caching and never fall back to
    `sf`. Use stdin where file mode 0600 cannot be verified.
 4. At the application root, provide `std.sys.Host`, `sfdc_core.Native` and
-   `sfdc_core.Live(session, target)` around `sfdc_api` calls. Set the target's
+   `sfdc_core.SalesCloud`. Provide `sfdc_core.Bound(session, target)` around
+   `sfdc_api` calls so multiple requests can share one client. Set the target's
    lens and a private, host-local journal directory. An empty target org ID
    allows only the identity query. Bind the confirmed 18-character ID before
    other requests. Only the parent environment can approve production writes

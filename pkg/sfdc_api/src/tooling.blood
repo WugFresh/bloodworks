@@ -95,6 +95,40 @@ pub struct CodeEdit {
     body: str
 }
 
+pub struct CodeTarget {
+    exit: u8 = 0
+    code: str = ""
+    content_id: str = ""
+}
+
+// A member edit must bind to exactly one existing, unmanaged entity. Neither
+// the object nor the literal in the query may contain user-supplied syntax.
+pub fn code_lookup(kind: str, name: str) -> CodeTarget needs { sfdc_core.Transport } {
+    if (kind != "ApexClass" && kind != "ApexTrigger") || !tooling_name(name) {
+        return CodeTarget { exit: 2, code: "INVALID_CODE_NAME" }
+    }
+    let reply = tooling_query("SELECT Id FROM $kind WHERE Name='$name' AND NamespacePrefix=null LIMIT 2")
+    if !tooling_ok(reply) {
+        let error = tooling_failure(reply)
+        return CodeTarget { exit: error.exit, code: error.code }
+    }
+    let data = std.json.Value.parse(reply.body) ?? .Null
+    let rows = data.get("records") ?? .Null
+    let done = data.get("done") ?? .Null
+    if !rows.is_array() || done.as_bool() is .Some(false) {
+        return CodeTarget { exit: 7, code: "TOOLING_RESPONSE_INVALID" }
+    }
+    if rows.len() == 0 { return CodeTarget { exit: 5, code: "CODE_NOT_FOUND" } }
+    if rows.len() != 1 { return CodeTarget { exit: 5, code: "AMBIGUOUS_CODE" } }
+    let row = rows.at(0) ?? .Null
+    let id = tooling_text(row, "Id")
+    let prefix = if kind == "ApexClass" { "01p" } else { "01q" }
+    if !tooling_id(id) || !id.starts_with(prefix) {
+        return CodeTarget { exit: 7, code: "TOOLING_RESPONSE_INVALID" }
+    }
+    CodeTarget { content_id: id }
+}
+
 pub struct CodeSubmission {
     // Caller supplies a fresh, unique name for each submission.
     container: str
@@ -161,7 +195,11 @@ pub fn code_status(job_id: str) -> ToolingResult needs { sfdc_core.Transport } {
     if state == "Completed" || state == "Queued" || state == "Pending" || state == "InProgress" {
         return result
     }
-    if state.is_empty() { return tooling_failure(reply) }
+    // An unrecognized state isn't proof the job stopped. The caller must
+    // not release its container until a terminal state has been observed.
+    if state != "Failed" && state != "Error" && state != "Aborted" && state != "Invalidated" {
+        return tooling_failure(reply)
+    }
     result.exit = 8
     result.code = "CODE_COMPILE_FAILED"
     let details = value.get("DeployDetails") ?? .Null
@@ -173,8 +211,17 @@ pub fn code_status(job_id: str) -> ToolingResult needs { sfdc_core.Transport } {
                 break
             }
             let row = failures.at(i) ?? .Null
+            let path = tooling_short(tooling_text(row, "fileName"), 256)
+            if path.is_empty() {
+                let name = tooling_text(row, "fullName")
+                let kind = tooling_text(row, "componentType")
+                if tooling_name(name) {
+                    if kind == "ApexClass" { path = "$name.cls" }
+                    if kind == "ApexTrigger" { path = "$name.trigger" }
+                }
+            }
             result.failures.push(.{
-                path: tooling_short(tooling_text(row, "fileName"), 256)
+                path
                 line: tooling_number(row, "lineNumber")
                 column: tooling_number(row, "columnNumber")
                 message: tooling_short(tooling_text(row, "problem"), 512)

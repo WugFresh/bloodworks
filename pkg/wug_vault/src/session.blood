@@ -27,6 +27,7 @@ pub struct Session {
     instance_url: str,
     api_version: str,
     username: str,
+    alias: str = "",
     generation: i64 = -1,
     priv token: std.Redacted<str>
 }

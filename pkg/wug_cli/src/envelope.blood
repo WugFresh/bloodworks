@@ -33,9 +33,13 @@ pub struct Org {
 @derive(std.Json)
 pub struct Meta {
     rows: u64 = 0,
+    @std.Json(omit_empty)
+    total: Option<u64> = .None,
     truncated: bool = false,
     next_cursor: Option<str> = .None,
     elapsed_ms: u64 = 0,
+    @std.Json(rename: "truncatedSubqueries")
+    truncated_subqueries: bool = false,
 }
 
 @derive(std.Json)
@@ -64,6 +68,8 @@ priv struct Details {
     span: Option<Span>,
     did_you_mean: Vec<str>,
     next: Vec<str>,
+    @std.Json(omit_empty)
+    details: Option<std.json.Value>,
 }
 
 @derive(std.Json)
@@ -83,12 +89,14 @@ pub struct Diagnostic {
     span: Option<Span> = .None,
     did_you_mean: Vec<str> = [],
     next: Vec<Hint> = [],
+    details: Option<std.json.Value> = .None,
 }
 
 /// Share the same compact bytes between CLI stdout and a tool response.
 pub struct Response {
     priv json: str,
     priv status: u8,
+    priv code: str = "",
 }
 
 pub fn Response.compact(response: Response) -> str {
@@ -97,6 +105,10 @@ pub fn Response.compact(response: Response) -> str {
 
 pub fn Response.exit_code(response: Response) -> u8 {
     response.status
+}
+
+pub fn Response.session_expired(response: Response) -> bool {
+    response.status == 3 && response.code == "E_SESSION"
 }
 
 pub fn success(move org: Option<Org>, move data: std.json.Value, move meta: Meta) -> Response {
@@ -119,9 +131,11 @@ pub fn failure(kind: FailureKind, move org: Option<Org>, move diagnostic: Diagno
         span: diagnostic.span,
         did_you_mean: diagnostic.did_you_mean,
         next: render_hints(diagnostic.next),
+        details: diagnostic.details,
     }
+    let failure_code = error.code.clone()
     let json = std.json.encode(Failure { org, error, meta })
-    Response { json, status: kind.exit_code() }
+    Response { json, status: kind.exit_code(), code: failure_code }
 }
 
 /// Machine defaults to compact bsf/1. Explicit flags take precedence over TTY detection.
