@@ -1,0 +1,141 @@
+namespace wug_cli
+
+/// Domain outcomes only. The runtime owns exits 1 (uncaught) and 101 (trap).
+@derive(Copy, Eq)
+pub enum FailureKind {
+    Usage, Validation, Auth, Safety, ProdWriteBlocked, NotFound, Schema,
+    Network, Tls, Timeout, RateLimit, Server, Partial, Compile, TestFailure,
+    Handoff, Unknown,
+}
+
+pub fn FailureKind.exit_code(kind: FailureKind) -> u8 {
+    match kind {
+        .Usage | .Validation => 2,
+        .Auth => 3,
+        .Safety | .ProdWriteBlocked => 4,
+        .NotFound | .Schema => 5,
+        .Network | .Tls | .Timeout => 6,
+        .RateLimit | .Server => 7,
+        .Partial | .Compile | .TestFailure => 8,
+        .Handoff => 10,
+        .Unknown => 77,
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Org {
+    id: str,
+    tier: str,
+    read_only: bool,
+}
+
+@derive(std.Json)
+pub struct Meta {
+    rows: u64 = 0,
+    truncated: bool = false,
+    next_cursor: Option<str> = .None,
+    elapsed_ms: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Span {
+    file: Option<str> = .None,
+    line: u64,
+    col: u64,
+}
+
+@derive(std.Json)
+priv struct Success {
+    ok: bool = true,
+    v: str = "bsf/1",
+    org: Option<Org>,
+    data: std.json.Value,
+    meta: Meta,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Details {
+    code: str,
+    sf_code: Option<str>,
+    message: str,
+    retryable: bool,
+    span: Option<Span>,
+    did_you_mean: Vec<str>,
+    next: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct Failure {
+    ok: bool = false,
+    v: str = "bsf/1",
+    org: Option<Org>,
+    error: Details,
+    meta: Meta,
+}
+
+/// Only public, sanitized diagnostics belong here. Never pass a raw HTTP response.
+pub struct Diagnostic {
+    code: str,
+    message: str,
+    sf_code: Option<str> = .None,
+    span: Option<Span> = .None,
+    did_you_mean: Vec<str> = [],
+    next: Vec<Hint> = [],
+}
+
+/// Share the same compact bytes between CLI stdout and a tool response.
+pub struct Response {
+    priv json: str,
+    priv status: u8,
+}
+
+pub fn Response.compact(response: Response) -> str {
+    response.json.clone()
+}
+
+pub fn Response.exit_code(response: Response) -> u8 {
+    response.status
+}
+
+pub fn success(move org: Option<Org>, move data: std.json.Value, move meta: Meta) -> Response {
+    let json = std.json.encode(Success { org, data, meta })
+    Response { json, status: 0 }
+}
+
+pub fn failure(kind: FailureKind, move org: Option<Org>, move diagnostic: Diagnostic, move meta: Meta) -> Response {
+    let code = match kind {
+        .Unknown => "OUTCOME_UNKNOWN",
+        .Partial => "PARTIAL_FAILURE",
+        .Handoff => "HANDOFF_TO_SF",
+        _ => diagnostic.code,
+    }
+    let error = Details {
+        code,
+        sf_code: diagnostic.sf_code,
+        message: diagnostic.message,
+        retryable: kind is .Network | .Timeout | .RateLimit | .Server,
+        span: diagnostic.span,
+        did_you_mean: diagnostic.did_you_mean,
+        next: render_hints(diagnostic.next),
+    }
+    let json = std.json.encode(Failure { org, error, meta })
+    Response { json, status: kind.exit_code() }
+}
+
+/// Machine defaults to compact bsf/1. Explicit flags take precedence over TTY detection.
+pub fn Response.emit(response: Response, format: Format) -> u8
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let interactive = format == .Auto && std.sys.Stdio.is_tty(1)
+    let text = match format {
+        .Auto if interactive => human_table(response),
+        .Json => "${std.json.format_pretty(response.json) ?? response.json.clone()}\n",
+        .Jsonl if response.status == 0 => json_lines(response),
+        .Compact | .Auto | .Jsonl => "${response.json}\n",
+    }
+    std.sys.Stdio.write_out(text)?
+    response.status
+}

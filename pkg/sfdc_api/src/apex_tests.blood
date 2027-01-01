@@ -1,0 +1,206 @@
+namespace sfdc_api
+
+test "Apex executeAnonymous encodes source and wraps rollback in finally" {
+    provide { sfdc_core.StubTransport([
+        sfdc_core.Response { body: r#"{"compiled":true,"success":true}"# }
+        sfdc_core.Response { body: r#"{"compiled":true,"success":true}"# }
+    ]) } {
+        let source = "System.debug('x&y+z'); // comment"
+        assert apex_run(source, true).exit == 0
+        let req = sfdc_core.Recorder.last()
+        assert req.method == .Get
+        assert req.path.starts_with("tooling/executeAnonymous/?anonymousBody=Savepoint")
+        assert req.path.contains("Database.setSavepoint")
+        assert req.path.contains("x%26y%2Bz")
+        assert req.path.contains("%0A%7D%20finally")
+        assert req.path.contains("Database.rollback")
+        assert apex_run(source, false).exit == 0
+        assert !sfdc_core.Recorder.last().path.contains("Savepoint")
+    }
+}
+
+test "Apex rollback detects direct and indirect callout conflicts" {
+    provide { sfdc_core.StubTransport([
+        sfdc_core.Response { body: r#"{"compiled":true,"success":false,"exceptionMessage":"System.CalloutException: uncommitted work pending","exceptionStackTrace":"AnonymousBlock: line 5, column 8"}"# }
+    ]) } {
+        assert apex_run("new Http().SeNd (req);", true).exit == 2
+        assert sfdc_core.Recorder.calls() == 0
+        let result = apex_run("Service.invoke();", true)
+        assert result.exit == 8
+        assert result.code == "ROLLBACK_CALLOUT_CONFLICT"
+        assert result.failures.len() == 1
+        assert result.failures[0].line == 3
+        assert result.failures[0].column == 8
+    }
+}
+
+test "Apex failures preserve policy and intent, remap compiler lines and never replay GET mutations" {
+    provide { sfdc_core.StubTransport([
+        sfdc_core.Response { exit: 4, code: "BLOCKED" }
+        sfdc_core.Response { exit: 77, code: "OUTCOME_UNKNOWN", intent_id: "intent-7" }
+        sfdc_core.Response { body: r#"{"compiled":false,"success":false,"compileProblem":"Missing expression","line":3,"column":4}"# }
+        sfdc_core.Response { body: "{}" }
+    ]) } {
+        assert apex_run("x();", true).exit == 4
+        let unknown = apex_run("x();", false)
+        assert unknown.exit == 77
+        assert unknown.intent_id == "intent-7"
+        let result = apex_run("x();", true)
+        assert result.exit == 8
+        assert result.code == "APEX_COMPILE_FAILED"
+        assert result.failures.len() == 1
+        assert result.failures[0].line == 1
+        assert result.failures[0].column == 4
+        assert apex_run("x();", false).exit == 77
+        assert sfdc_core.Recorder.calls() == 4
+    }
+}
+
+test "Apex synchronous run carries failure threshold and emits only failing source spans" {
+    provide { sfdc_core.StubTransport([
+        sfdc_core.Response { body: r#"{"numFailures":1,"successes":[{"name":"Passing"}],"failures":[{"methodName":"bad","message":"Assertion Failed","stackTrace":"Class.Example.bad: line 23, column 9\nClass.Other.run: line 12, column 1"}]}"# }
+        sfdc_core.Response { body: r#"{"numFailures":0,"failures":[]}"# }
+    ]) } {
+        let result = apex_test(.{ classes: ["Example"], max_failed_tests: 3 })
+        let req = sfdc_core.Recorder.last()
+        assert req.path == "tooling/runTestsSynchronous"
+        assert req.method == .Post
+        assert req.body == r#"{"tests":[{"className":"Example"}],"maxFailedTests":3}"#
+        assert result.exit == 8
+        assert result.failures.len() == 1
+        assert result.failures[0].path == "Example.cls"
+        assert result.failures[0].method == "bad"
+        assert result.failures[0].line == 23
+        assert result.failures[0].column == 9
+        assert !std.json.encode(result).contains("Passing")
+        assert apex_test(.{ classes: ["Example"] }).exit == 0
+    }
+}
+
+test "Apex asynchronous continuation fetches only failed test results" {
+    provide { sfdc_core.StubTransport([
+        sfdc_core.Response { body: r#""707000000000001""# }
+        sfdc_core.Response { body: r#"{"records":[{"Status":"Processing"}]}"# }
+        sfdc_core.Response { body: r#"{"records":[{"Status":"Completed","MethodsFailed":2}]}"# }
+        sfdc_core.Response { body: r#"{"records":[{"ApexClass":{"Name":"Second"},"MethodName":"testB","Message":"Failed"}]}"# }
+    ]) } {
+        let job = apex_test(.{ classes: ["First", "Second"], asynchronous: true })
+        assert job.state == "Queued"
+        assert job.job_id == "707000000000001"
+        assert sfdc_core.Recorder.last().path == "tooling/runTestsAsynchronous"
+        assert apex_test_status(job.job_id).state == "Processing"
+        let result = apex_test_status(job.job_id)
+        assert result.exit == 8
+        assert result.truncated
+        assert result.failures.len() == 1
+        assert result.failures[0].path == "Second.cls"
+        assert result.failures[0].method == "testB"
+        let req = sfdc_core.Recorder.last()
+        assert req.method == .Get
+        assert req.path.starts_with("tooling/query/?q=SELECT%20")
+        assert req.path.contains("ApexTestResult")
+        assert req.path.contains("707000000000001")
+    }
+}
+
+test "Apex rejects invalid IDs and class names without dispatch" {
+    provide { sfdc_core.StubTransport([]) } {
+        assert apex_run("  ", false).exit == 2
+        assert apex_test(.{ classes: ["bad\"name"] }).exit == 2
+        assert apex_test_status("7070000'0000001").exit == 2
+        assert apex_log("../logs").exit == 2
+        assert apex_logs(51).exit == 2
+        assert sfdc_core.Recorder.calls() == 0
+    }
+}
+
+test "Apex rejects malformed successes and keeps core errors out of diagnostic data" {
+    provide { sfdc_core.StubTransport([
+        sfdc_core.Response { body: r#"{"successes":[]}"# }
+        sfdc_core.Response { body: "not a job id", intent_id: "intent-3" }
+        sfdc_core.Response { body: r#"{"records":[{"Status":"Completed"}]}"# }
+        sfdc_core.Response { body: r#"{"records":[{"Status":"Completed","MethodsFailed":0}]}"# }
+        sfdc_core.Response { exit: 6, code: "TIMEOUT", body: "t|USER_DEBUG|unexpected" }
+    ]) } {
+        assert apex_test(.{ classes: ["Example"] }).exit == 7
+        let job = apex_test(.{ classes: ["Example"], asynchronous: true })
+        assert job.exit == 77
+        assert job.intent_id == "intent-3"
+        assert apex_test_status("707000000000001").exit == 7
+        assert apex_test_status("707000000000001").exit == 0
+        let log = apex_log("07L000000000001")
+        assert log.exit == 6
+        assert log.slice.is_empty()
+        assert log.code == "TIMEOUT"
+        assert sfdc_core.Recorder.calls() == 5
+    }
+}
+
+test "Apex preserves distinct auth, not-found, rate-limit and test failure exits" {
+    provide { sfdc_core.StubTransport([
+        sfdc_core.Response { exit: 3, code: "SESSION_UNAVAILABLE" }
+        sfdc_core.Response { body: r#"{"records":[]}"# }
+        sfdc_core.Response { exit: 7, code: "RATE_LIMITED" }
+        sfdc_core.Response { body: r#"{"records":[{"Status":"Failed"}]}"# }
+    ]) } {
+        assert apex_run("x();", false).exit == 3
+        assert apex_test_status("707000000000001").exit == 5
+        assert apex_logs(5).exit == 7
+        assert apex_test_status("707000000000001").exit == 8
+    }
+}
+
+test "ApexLog fetch uses bounded rows and strips trace noise from the body" {
+    provide { sfdc_core.StubTransport([
+        sfdc_core.Response { body: r#"{"records":[{"Id":"07L000000000001","StartTime":"synthetic","LogLength":100},{"Id":"07L000000000002"}]}"# }
+        sfdc_core.Response { body: "t|METHOD_ENTRY|noise\nt|USER_DEBUG|[2]|DEBUG|useful\nt|DML_BEGIN|[3]\nt|SOQL_EXECUTE_BEGIN|[4]\nt|EXCEPTION_THROWN|[5]|problem\n  Number of DML rows: 2 out of 10000" }
+    ]) } {
+        let listed = apex_logs(1)
+        assert listed.logs.len() == 1
+        assert listed.truncated
+        assert sfdc_core.Recorder.last().path.ends_with("LIMIT%202")
+        let result = apex_log(listed.logs[0].id)
+        assert sfdc_core.Recorder.last().path == "tooling/sobjects/ApexLog/07L000000000001/Body"
+        assert !result.truncated
+        assert !result.slice.contains("noise")
+        assert result.slice.contains("USER_DEBUG|[2]|DEBUG|useful")
+        assert result.slice.contains("EXCEPTION_THROWN|[5]|problem")
+        assert result.slice.contains("Number of DML rows: 2")
+        assert result.slice.contains("DML=1 SOQL=1")
+    }
+}
+
+test "ApexLog UTF-8 budget reserves exception space and masks sensitive debug lines" {
+    let log = "t|USER_DEBUG|sessionId: withheld\nt|USER_DEBUG|"
+    for _ in 0..500 { log.push("🍎") }
+    log.push("\nt|FATAL_ERROR|late failure")
+    let result = apex_log_slice(log)
+    assert result.truncated
+    assert !result.slice.contains("withheld")
+    assert result.slice.contains("[REDACTED]")
+    assert result.slice.contains("late failure")
+    assert result.slice.len() < 300
+}
+
+test "ApexLog keeps final cumulative limit block with independent event budgets" {
+    let log = "t|LIMIT_USAGE_FOR_NS|(default)|\nNumber of query rows: 3 out of 50000\n"
+    for event in ["EXCEPTION_THROWN", "USER_DEBUG", "FATAL_ERROR"] {
+        log.push("t|$event|${"a".repeat(500)}\n")
+    }
+    log.push("t|LIMIT_USAGE_FOR_NS|(default)|\nNumber of query rows: 7 out of 50000\n")
+    let result = apex_log_slice(log)
+    assert result.truncated && result.slice.len() < 300
+    for event in ["EXCEPTION_THROWN", "USER_DEBUG", "FATAL_ERROR", "LIMIT_USAGE_FOR_NS", "rows: 7"] {
+        assert result.slice.contains(event)
+    }
+    assert !result.slice.contains("rows: 3")
+}
+
+test "arbitrary UTF-8 debug output cannot exhaust the fatal event budget" {
+    verify.property(seed: 391, trials: 256) { mut tape =>
+        let payload = tape.utf8(256).replace("\n", " ")
+        let log = "t|USER_DEBUG|$payload\nt|EXCEPTION_THROWN|$payload\nt|FATAL_ERROR|late\nt|LIMIT_USAGE_FOR_NS|$payload"
+        let result = apex_log_slice(log)
+        result.slice.len() < 300 && result.slice.contains("FATAL_ERROR|late")
+    }
+}

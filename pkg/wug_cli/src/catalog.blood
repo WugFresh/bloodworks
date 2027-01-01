@@ -1,0 +1,84 @@
+namespace wug_cli
+
+@derive(Copy, Eq, std.Json)
+pub enum EffectClass { Read, CheckOnly, MutateData, MutateCodeOrExec }
+
+@derive(Copy, Eq)
+pub enum Format { Auto, Compact, Json, Jsonl }
+
+priv fn output_flags() -> Vec<(str, Format)> {
+    [("--compact", .Compact), ("--json", .Json), ("--jsonl", .Jsonl)]
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CommandSpec {
+    name: str,
+    effect: EffectClass,
+    tool: Option<str> = .None,
+    operands: Vec<str> = [],
+    @std.Json(omit_empty)
+    optional_operand: Option<str> = .None,
+    switches: Vec<str> = [],
+    options: Vec<str> = [],
+}
+
+/// CLI and tool discovery must not infer permissions from spelling or user flags.
+/// A rollback request does not downgrade anonymous execution.
+pub fn catalog() -> Vec<CommandSpec> {
+    let commands: Vec<CommandSpec> = [
+        .{ name: "help", effect: .Read },
+        .{ name: "doctor", effect: .Read },
+        .{ name: "ctx", effect: .Read, tool: .Some("bsf_ctx") },
+        .{ name: "org list", effect: .Read, tool: .Some("bsf_ctx") },
+        .{ name: "org display", effect: .Read, tool: .Some("bsf_ctx") },
+        .{ name: "org limits", effect: .Read, tool: .Some("bsf_limits") },
+        .{ name: "schema objects", effect: .Read, tool: .Some("bsf_schema"), options: ["--search"] },
+        .{ name: "schema fields", effect: .Read, tool: .Some("bsf_schema"), operands: ["object"], options: ["--match"] },
+        .{ name: "schema field", effect: .Read, tool: .Some("bsf_schema"), operands: ["object", "field"] },
+        .{ name: "schema rels", effect: .Read, tool: .Some("bsf_schema"), operands: ["object"] },
+        .{ name: "schema path", effect: .Read, tool: .Some("bsf_schema"), operands: ["from", "to"] },
+        .{ name: "q", effect: .Read, tool: .Some("bsf_query"), optional_operand: .Some("soql"),
+            switches: ["--stdin", "--select-defaults", "--query-all"],
+            options: ["--file", "--preset", "--limit", "--cursor"] },
+        .{ name: "data get", effect: .Read, tool: .Some("bsf_data"), operands: ["object", "id"] },
+        .{ name: "data create", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object"], options: ["--file"] },
+        .{ name: "data update", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object", "id"], options: ["--file"] },
+        .{ name: "data upsert", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object", "field", "key"], options: ["--file"] },
+        .{ name: "data delete", effect: .MutateData, tool: .Some("bsf_data"), operands: ["object", "id"] },
+        .{ name: "code check", effect: .CheckOnly, tool: .Some("bsf_code"), operands: ["path"] },
+        .{ name: "code push", effect: .MutateCodeOrExec, tool: .Some("bsf_code"), operands: ["path"] },
+        .{ name: "apex run", effect: .MutateCodeOrExec, tool: .Some("bsf_apex"), switches: ["--rollback"],
+            options: ["--file", "--log-filter"] },
+        .{ name: "apex test", effect: .MutateCodeOrExec, tool: .Some("bsf_apex"), options: ["--max-failed-tests"] },
+        .{ name: "apex logs", effect: .Read, tool: .Some("bsf_apex") },
+        .{ name: "apex log", effect: .Read, tool: .Some("bsf_apex"), operands: ["id"] },
+    ]
+    let formats = output_flags()
+    for spec in mut commands {
+        for flag in formats { spec.switches.push(flag.0.clone()) }
+        if spec.tool.is_some() {
+            spec.options.push("--target-org")
+            spec.options.push("--config")
+            spec.switches.push("--token-stdin")
+        }
+        if spec.name.starts_with("schema ") {
+            spec.switches.push("--include-hidden")
+        }
+        if spec.effect == .MutateData {
+            spec.switches.push("--allow-partial")
+        }
+    }
+    commands
+}
+
+pub fn help_json() -> str {
+    std.json.encode(catalog())
+}
+
+pub fn lookup(name: str) -> Option<CommandSpec> {
+    for spec in move catalog() {
+        if spec.name == name { return .Some(spec) }
+    }
+    .None
+}

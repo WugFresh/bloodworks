@@ -1,0 +1,168 @@
+namespace sfdc_api
+
+test "lens query budgets cap explicit limits and control the default" {
+    let lens = sfdc_project.parse_lens("schema_version=1\n[limits]\ndefault_query_limit=1\nmax_rows=2\nmax_output_bytes=20")?
+    assert QueryOptions.from_lens(lens).max_rows == 1
+    let requested = QueryOptions.from_lens(lens, .Some(999))
+    assert requested.max_rows == 2 && requested.max_bytes == 20
+    provide { sfdc_core.StubTransport([.{ body: r#"{"totalSize":2,"done":true,"records":[{"Id":1},{"Id":20000}]}"# }]) } {
+        let page = query("SELECT Id FROM Case", requested)
+        assert page.rows == 1 && page.truncated && page.next_cursor.is_some()
+        assert page.response.body.len() <= 20
+    }
+}
+
+test "queryAll encodes SOQL as a single query component" {
+    let empty = r#"{"totalSize":0,"done":true,"records":[]}"#
+    provide { sfdc_core.StubTransport([.{ body: empty }]) } {
+        let result = query("SELECT Id\nFROM Account WHERE Name='a + é&x'", .{ include_deleted: true })
+        assert result.response.exit == 0 && result.response.body == "[]"
+        assert result.rows == 0 && !result.truncated && result.next_cursor.is_none()
+        let req = sfdc_core.Recorder.last()
+        assert req.method == .Get && req.body.is_empty()
+        assert req.path == "queryAll?q=SELECT%20Id%0AFROM%20Account%20WHERE%20Name%3D%27a%20%2B%20%C3%A9%26x%27"
+    }
+}
+
+test "query follows relative server locators and reports nested child truncation" {
+    let row = r#"{"Owner":{"Accounts":{"records":[{"Id":1}],"done":false,"nextRecordsUrl":"/services/data/v63.0/query/child-1"}}}"#
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: r#"{"totalSize":2,"done":false,"records":[{"Id":1}],"nextRecordsUrl":"/services/data/v63.0/query/parent-1"}"# },
+        .{ body: "{\"totalSize\":2,\"done\":true,\"records\":[$row]}" },
+    ]
+    provide { sfdc_core.StubTransport(move replies) } {
+        let result = query("SELECT Id FROM Account")
+        assert result.response.exit == 0 && result.rows == 2 && result.total_size == 2
+        assert result.response.body == "[{\"Id\":1},$row]"
+        assert !result.truncated && result.truncated_subqueries && result.next_cursor.is_none()
+        assert sfdc_core.Recorder.calls() == 2 && sfdc_core.Recorder.last().path == "query/parent-1"
+    }
+}
+
+test "query does not fetch beyond row or page budgets and resumes from the right page" {
+    let soql = "SELECT Id FROM Account"
+    let first = r#"{"totalSize":3,"done":false,"records":[{"Id":1}],"nextRecordsUrl":"queryAll/next-1"}"#
+    let last = r#"{"totalSize":3,"done":true,"records":[{"Id":2},{"Id":3}]}"#
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: first.clone() }, .{ body: first }, .{ body: last.clone() }, .{ body: last },
+    ]
+    provide { sfdc_core.StubTransport(move replies) } {
+        let limited = query(soql, .{ max_pages: 1 })
+        assert limited.truncated && limited.rows == 1 && sfdc_core.Recorder.calls() == 1
+        assert sfdc_core.Recorder.last().path == "query?q=SELECT%20Id%20FROM%20Account"
+        let one = query(soql, .{ max_rows: 1 })
+        assert one.truncated && one.rows == 1 && sfdc_core.Recorder.calls() == 2
+        let cursor = one.next_cursor ?? QueryCursor {}
+        assert cursor.locator == "queryAll/next-1" && cursor.skip == 0
+        let two = query(soql, .{ max_rows: 1, cursor: cursor.clone() })
+        assert two.truncated && two.response.body == r#"[{"Id":2}]"#
+        let resume = two.next_cursor ?? QueryCursor {}
+        assert resume.locator == cursor.locator && resume.skip == 1
+        let three = query(soql, .{ cursor: resume })
+        assert three.response.body == r#"[{"Id":3}]"# && !three.truncated && !three.truncated_subqueries
+        assert sfdc_core.Recorder.calls() == 4 && sfdc_core.Recorder.last().path == "queryAll/next-1"
+    }
+}
+
+test "query counts UTF-8 bytes, never splits rows and resumes within the first page" {
+    let body = r#"{"totalSize":2,"done":true,"records":[{"Name":"é"},{"N":1234567890123456789.1234}]}"#
+    let first = r#"[{"Name":"é"}]"#
+    let replies = Vec.filled<sfdc_core.Response>(3, .{ body })
+    provide { sfdc_core.StubTransport(move replies) } {
+        let small = query("SELECT Name FROM Account", .{ max_bytes: first.len() - 1 })
+        assert small.truncated && small.rows == 0 && small.response.body == "[]"
+        let result = query("SELECT Name FROM Account", .{ max_bytes: first.len() })
+        assert result.truncated && result.rows == 1 && result.response.body == first
+        let cursor = result.next_cursor ?? QueryCursor {}
+        assert cursor.locator.is_empty() && cursor.skip == 1
+        let resumed = query("SELECT Name FROM Account", .{ cursor })
+        assert resumed.rows == 1 && !resumed.truncated
+        assert resumed.response.body == r#"[{"N":1234567890123456789.1234}]"#
+    }
+}
+
+test "query strips recursive attributes before budgeting without rounding scalar tokens" {
+    let body = r#"{"totalSize":2,"done":true,"records":[
+        {"attributes":{"type":"Account","url":"/unused"},"Name":"attributes","Owner":{"attributes":{},"Id":9999999999999999999999}},
+        {"Contacts":{"done":false,"records":[{"N":1234567890123456789.123400,"attr\u0069butes":{"type":"Contact"}},{"attributes":{}}]},
+         "Values":[null,true,-1.000e+12,"a\"b"],"attributes":{}}
+    ]}"#
+    let first = r#"[{"Name":"attributes","Owner":{"Id":9999999999999999999999}}]"#
+    let expected = r#"[{"Name":"attributes","Owner":{"Id":9999999999999999999999}},{"Contacts":{"done":false,"records":[{"N":1234567890123456789.123400},{}]},"Values":[null,true,-1.000e+12,"a\"b"]}]"#
+    let replies = Vec.filled<sfdc_core.Response>(3, .{ body })
+    provide { sfdc_core.StubTransport(move replies) } {
+        let exact = query("SELECT Id FROM Account", .{ max_bytes: expected.len(), max_rows: 2 })
+        assert exact.response.body == expected && exact.rows == 2
+        assert !exact.truncated && exact.truncated_subqueries
+        let short = query("SELECT Id FROM Account", .{ max_bytes: expected.len() - 1 })
+        assert short.response.body == first && short.rows == 1
+        assert short.truncated && !short.truncated_subqueries
+        let limited = query("SELECT Id FROM Account", .{ max_rows: 1, max_bytes: first.len() })
+        assert limited.response.body == first && limited.rows == 1
+        assert limited.truncated && !limited.truncated_subqueries
+    }
+}
+
+test "query byte cutoff on the next page retains its first row for resume" {
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: r#"{"totalSize":2,"done":false,"records":[{"Id":1}],"nextRecordsUrl":"query/two"}"# },
+        .{ body: r#"{"totalSize":2,"done":true,"records":[{"Id":2}]}"# },
+    ]
+    provide { sfdc_core.StubTransport(move replies) } {
+        let result = query("SELECT Id FROM Account", .{ max_bytes: 15 })
+        assert result.response.exit == 0 && result.rows == 1 && result.truncated
+        let cursor = result.next_cursor ?? QueryCursor {}
+        assert cursor.locator == "query/two" && cursor.skip == 0
+        assert sfdc_core.Recorder.calls() == 2
+    }
+}
+
+test "query refuses invalid budgets and arbitrary resume routes before transport" {
+    provide { sfdc_core.StubTransport([]) } {
+        assert query(" ").response.exit == 2
+        assert query("SELECT Id FROM Account", .{ max_rows: 0 }).response.exit == 2
+        assert query("SELECT Id FROM Account", .{ max_bytes: 1 }).response.exit == 2
+        assert query("SELECT Id FROM Account", .{ max_pages: 65 }).response.exit == 2
+        let bad = ["query/", "query/..", "query/id?x", "query/foo%2Fbar", "query/id\n", "//host/query/id",
+                   "https://example.test/services/data/v60.0/query/next", "/services/data/vx.y/query/id",
+                   "tooling/executeAnonymous", "/services/data/v60.0/sobjects/Account"]
+        for path in bad {
+            let result = query("SELECT Id FROM Account", .{ cursor: .{ locator: path.clone() } })
+            assert result.response.exit == 2 && result.response.code == "INVALID_QUERY_CURSOR"
+        }
+        assert sfdc_core.Recorder.calls() == 0
+    }
+}
+
+test "query refuses malformed replies, foreign next URLs and cursor cycles" {
+    let looping = r#"{"done":false,"totalSize":3,"records":[],"nextRecordsUrl":"query/a"}"#
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: r#"{"done":false,"totalSize":2,"records":[],"nextRecordsUrl":"https://example.test/query/a"}"# },
+        .{ body: r#"{"done":false,"totalSize":2,"records":[]}"# },
+        .{ body: r#"{"done":true,"totalSize":1,"records":[null]}"# },
+        .{ body: r#"{"done":true,"totalSize":0,"records":[]} {}"# },
+        .{ body: looping.clone() }, .{ body: looping },
+    ]
+    provide { sfdc_core.StubTransport(move replies) } {
+        for i in 0..4 {
+            let bad = query("SELECT Id FROM Account")
+            assert bad.response.exit == 7 && bad.response.code == "INVALID_QUERY_RESPONSE"
+        }
+        assert sfdc_core.Recorder.calls() == 4
+        let cycle = query("SELECT Id FROM Account")
+        assert cycle.response.exit == 7 && cycle.response.code == "QUERY_CURSOR_LOOP"
+        assert sfdc_core.Recorder.calls() == 6
+    }
+}
+
+test "query propagates transport errors instead of claiming partial data is complete" {
+    let replies: Vec<sfdc_core.Response> = [
+        .{ body: r#"{"done":false,"totalSize":2,"records":[{}],"nextRecordsUrl":"query/a"}"# },
+        .{ status: 200, exit: 6, code: "TIMEOUT" },
+    ]
+    provide { sfdc_core.StubTransport(move replies) } {
+        let result = query("SELECT Id FROM Account")
+        assert result.response.exit == 6 && result.response.code == "TIMEOUT"
+        assert result.rows == 0 && sfdc_core.Recorder.calls() == 2
+    }
+}

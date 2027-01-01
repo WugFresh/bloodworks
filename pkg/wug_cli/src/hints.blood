@@ -1,0 +1,47 @@
+namespace wug_cli
+
+/// Safe single template argument: ^[A-Za-z0-9_.-]+$ with no leading dash.
+/// This is a shell-safety check, not validation against a particular org's schema.
+pub fn is_api_name(name: str) -> bool {
+    if name.is_empty() || name.starts_with("-") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { continue }
+        if c == 95 || c == 46 || c == 45 || (c >= 48 && c <= 57) { continue }
+        return false
+    }
+    true
+}
+
+pub fn deploy_hint(metadata_type: str, api_name: str) -> Option<str> {
+    if !is_api_name(metadata_type) || !is_api_name(api_name) { return .None }
+    .Some("sf project deploy start --metadata $metadata_type:$api_name")
+}
+
+/// No free-form command variant: data from an org cannot become shell syntax.
+pub enum Hint {
+    Doctor,
+    Context,
+    Fields { object: str, prefix: str },
+    Deploy { metadata_type: str, api_name: str },
+}
+
+pub fn Hint.render(hint: Hint) -> Option<str> {
+    match hint {
+        .Doctor => .Some("bsf doctor"),
+        .Context => .Some("bsf ctx"),
+        .Fields { object, prefix } => {
+            if !is_api_name(object) || !is_api_name(prefix) { return .None }
+            .Some("bsf schema fields $object --match $prefix")
+        },
+        .Deploy { metadata_type, api_name } => deploy_hint(metadata_type, api_name),
+    }
+}
+
+priv fn render_hints(hints: [Hint]) -> Vec<str> {
+    let commands = Vec.new<str>()
+    for hint in hints {
+        if hint.render() is .Some(command) { commands.push(move command) }
+    }
+    commands
+}

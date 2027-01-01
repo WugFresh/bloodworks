@@ -1,0 +1,76 @@
+namespace wug_cli
+
+pub struct Invocation {
+    spec: CommandSpec,
+    operands: Vec<str> = [],
+    switches: Vec<str> = [],
+    options: Map<str, str> = Map.new<str, str>(),
+    priv output: Format = .Auto,
+}
+
+pub fn Invocation.format(call: Invocation) -> Format {
+    call.output
+}
+
+/// Syntactic routing only. Operation handlers still validate payloads, input
+/// sources, paths and org policy before use. Never echo invalid arguments.
+priv fn route(move spec: CommandSpec, args: [str]) -> Option<Invocation> {
+    if (try wug_vault.reject_secret_args(args)).is_err() { return .None }
+    let call = Invocation { spec }
+    loop (i: u64 = 0) {
+        if i == args.len() { break }
+        let arg = args[i]
+        if call.spec.switches.contains(arg) {
+            if call.switches.contains(arg) { return .None }
+            for flag in output_flags() {
+                if arg == flag.0 {
+                    if call.output != .Auto { return .None }
+                    call.output = flag.1
+                }
+            }
+            call.switches.push(arg.clone())
+        } else if call.spec.options.contains(arg) {
+            if i + 1 >= args.len() || call.options.contains(arg) { return .None }
+            let value = args[i + 1]
+            if value.is_empty() || value.starts_with("-") { return .None }
+            call.options.insert(arg.clone(), value.clone())
+            continue(i + 2)
+        } else {
+            if arg.is_empty() || arg.starts_with("-") { return .None }
+            call.operands.push(arg.clone())
+        }
+        continue(i + 1)
+    }
+    let required = call.spec.operands.len()
+    if call.switches.contains("--stdin") && call.switches.contains("--token-stdin") { return .None }
+    if call.operands.len() != required && !(call.spec.optional_operand.is_some() && call.operands.len() == required + 1) {
+        return .None
+    }
+    .Some(call)
+}
+
+pub fn parse(args: [str]) -> Option<Invocation> {
+    for spec in move catalog() {
+        let parts = spec.name.split(" ")
+        if parts.len() > args.len() { continue }
+        let matches = true
+        for i in 0..parts.len() {
+            if parts[i] != args[i] { matches = false }
+        }
+        if matches { return route(move spec, args[parts.len()..args.len()]) }
+    }
+    .None
+}
+
+/// A tool may only dispatch operations assigned to it. The effect comes
+/// from the catalog even if the client ignores the advertised JSON schema.
+pub fn parse_tool(tool: str, command: str, args: [str]) -> Option<Invocation> {
+    // Stdio belongs to MCP framing; config paths are selected by the host.
+    for arg in args {
+        if arg == "--token-stdin" || arg == "--stdin" || arg == "--config" { return .None }
+    }
+    let .Some(spec) = lookup(command) else { return .None }
+    let .Some(name) = spec.tool else { return .None }
+    if name != tool { return .None }
+    route(move spec, args)
+}

@@ -1,0 +1,50 @@
+namespace sfdc_core
+
+priv fn sample(origin: str) -> wug_vault.Session fails { wug_vault.VaultError } {
+    wug_vault.session(.{ org_id: ORG, instance_url: origin.clone(), api_version: "63.0" }, std.Redacted.new("synthetic"))?
+}
+
+test "native composition rejects a foreign host before DNS" {
+    let session = sample("https://evil.test")?
+    let target = Target { org_id: ORG, journal_dir: "", lens: .{} }
+    provide { std.sys.Host, Native, Live(session, target) } {
+        assert Transport.request(.{ path: "limits" }).code == "E_ORIGIN_OR_ORG"
+    }
+    session.wipe()
+}
+
+test "stub HTTP receives a single authorized request; no redirect middleware" {
+    let session = sample("https://unit.my.salesforce.com")?
+    let lens = sfdc_project.parse_lens("schema_version = 1\n[orgs.\"$ORG\"]\nread_only = true")?
+    let target = Target { org_id: ORG, journal_dir: "intents", lens }
+    provide {
+        std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimEnvStore, std.sim.SimDisk,
+        std.sim.SimHost, std.tasks.Tasks.Deterministic, AwsLc, http.Client.Stub(.{}), Live(session, target)
+    } {
+        std.sim.Env.set_var("BSF_PROD_WRITES", "allow:$ORG")
+        let blocked = Transport.request(.{ method: .Post, path: "sobjects/Case", body: "{}" })
+        assert blocked.exit == 4 && http.ClientStubCtrl.request_count() == 0
+        http.ClientStubCtrl.on_get("/services/data/v63.0/limits", 302, "")
+        let reply = Transport.request(.{ path: "limits" })
+        assert reply.code == "E_REDIRECT"
+        assert http.ClientStubCtrl.request_count() == 1
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[0].headers.contains("Authorization")
+        assert sent[0].max_response_bytes == MAX_RESPONSE
+    }
+    session.wipe()
+}
+
+test "curl config is one URL and no user-controlled directives" {
+    let request = Request { method: .Post, path: "sobjects/Account", body: "\"\nurl = \\\"other\\\"\r" }
+    let header = sample("https://unit.force.com")?.bearer_header()
+    let config = curl_config(request, "https://unit.force.com", header)
+    wug_vault.wipe_header(move header)
+    let text = config.to_str()?
+    config.zeroize()
+    assert text.contains("\\\"\\nurl = ")
+    assert !text.contains("\nurl = ")
+    text.zeroize()
+    let out = std.sys.Output { status: .Code { code: 0 }, stdout: "{}\n200", stderr: "" }
+    assert curl_response(move out).body == "{}"
+}

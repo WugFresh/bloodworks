@@ -1,0 +1,119 @@
+namespace sfdc_api
+
+priv fn tooling_submission() -> CodeSubmission {
+    CodeSubmission {
+        container: "bsf_21"
+        edits: [
+            CodeEdit { path: "Example.cls", content_id: "01p000000000001", body: "class Example {\n// \"abc\"\n}" }
+            CodeEdit { path: "Example.trigger", content_id: "01q000000000002", body: "trigger Example on Case (before insert) {}" }
+        ]
+    }
+}
+
+priv fn tooling_created(id: str) -> sfdc_core.Response {
+    sfdc_core.Response { status: 201, body: "{\"id\":\"$id\",\"success\":true}" }
+}
+
+test "Tooling validates all code edits and hands off unsupported metadata before writes" {
+    provide { sfdc_core.StubTransport([]) } {
+        let input = tooling_submission()
+        input.edits[1].path = "object-meta.xml"
+        let handoff = code_submit(input)
+        assert handoff.exit == 10
+        assert handoff.code == "HANDOFF_TO_SF"
+        input.edits[1].path = "Other.cls"
+        assert code_submit(input).exit == 2
+        assert code_status("../escape").exit == 2
+        assert code_cleanup("01p000000000001").exit == 2
+        assert sfdc_core.Recorder.calls() == 0
+    }
+}
+
+test "Tooling respects refusal before first container write" {
+    provide { sfdc_core.StubTransport([sfdc_core.Response { exit: 4, code: "READ_ONLY" }]) } {
+        let result = code_submit(tooling_submission())
+        assert result.exit == 4
+        assert result.code == "READ_ONLY"
+        assert sfdc_core.Recorder.calls() == 1
+        let req = sfdc_core.Recorder.last()
+        assert req.method == .Post
+        assert req.path == "tooling/sobjects/MetadataContainer"
+        assert req.body == r#"{"Name":"bsf_21"}"#
+    }
+}
+
+test "Tooling JSON escapes class bodies and never retries an ambiguous member" {
+    provide { sfdc_core.StubTransport([
+        tooling_created("1dc000000000001")
+        sfdc_core.Response { exit: 77, code: "OUTCOME_UNKNOWN", intent_id: "intent-2" }
+    ]) } {
+        let input = tooling_submission()
+        let result = code_submit(input)
+        assert result.exit == 77
+        assert result.intent_id == "intent-2"
+        assert result.container_id == "1dc000000000001"
+        assert sfdc_core.Recorder.calls() == 2
+        let req = sfdc_core.Recorder.last()
+        assert req.path == "tooling/sobjects/ApexClassMember"
+        let body = std.json.Value.parse(req.body)?
+        assert tooling_text(body, "Body") == input.edits[0].body
+        assert tooling_text(body, "ContentEntityId") == input.edits[0].content_id
+        assert tooling_text(body, "MetadataContainerId") == result.container_id
+    }
+}
+
+test "Tooling rejected trigger does not enqueue a compile" {
+    provide { sfdc_core.StubTransport([
+        tooling_created("1dc000000000001")
+        tooling_created("1dm000000000002")
+        sfdc_core.Response { body: r#"{"success":false}"# }
+    ]) } {
+        let result = code_submit(tooling_submission())
+        assert result.exit == 8
+        assert sfdc_core.Recorder.calls() == 3
+        assert sfdc_core.Recorder.last().path == "tooling/sobjects/ApexTriggerMember"
+    }
+}
+
+test "Tooling defaults to check-only and requires explicit push" {
+    for check_only in [true, false] {
+        provide { sfdc_core.StubTransport([
+            tooling_created("1dc000000000001")
+            tooling_created("1dm000000000002")
+            tooling_created("1dm000000000003")
+            tooling_created("1dr000000000004")
+        ]) } {
+            let input = tooling_submission()
+            if !check_only { input.check_only = false }
+            let result = code_submit(input)
+            assert result.exit == 0
+            assert result.state == "Queued"
+            assert result.job_id == "1dr000000000004"
+            assert sfdc_core.Recorder.calls() == 4
+            let req = sfdc_core.Recorder.last()
+            assert req.method == .Post
+            assert req.path == "tooling/sobjects/ContainerAsyncRequest"
+            assert req.body == "{\"MetadataContainerId\":\"1dc000000000001\",\"IsCheckOnly\":$check_only}"
+        }
+    }
+}
+
+test "Tooling status returns compile spans with explicit cleanup" {
+    provide { sfdc_core.StubTransport([
+        sfdc_core.Response { body: r#"{"State":"Queued"}"# }
+        sfdc_core.Response { body: r#"{"State":"Failed","DeployDetails":{"componentFailures":[{"fileName":"classes/Example.cls","lineNumber":4,"columnNumber":3,"problem":"Invalid type"}]}}"# }
+        sfdc_core.Response { status: 204 }
+    ]) } {
+        assert code_status("1dr000000000004").state == "Queued"
+        assert sfdc_core.Recorder.last().path == "tooling/sobjects/ContainerAsyncRequest/1dr000000000004"
+        let result = code_status("1dr000000000004")
+        assert result.exit == 8
+        assert result.failures.len() == 1
+        assert result.failures[0].path == "classes/Example.cls"
+        assert result.failures[0].line == 4
+        assert result.failures[0].column == 3
+        assert code_cleanup("1dc000000000001").exit == 0
+        assert sfdc_core.Recorder.last().method == .Delete
+        assert sfdc_core.Recorder.last().path == "tooling/sobjects/MetadataContainer/1dc000000000001"
+    }
+}

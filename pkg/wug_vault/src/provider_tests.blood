@@ -1,0 +1,199 @@
+namespace wug_vault
+
+priv fn fixture() -> str {
+    "{\"status\":0,\"result\":{\"id\":\"$TEST_ORG\",\"instanceUrl\":\"$TEST_ORIGIN\",\"apiVersion\":\"63.0\",\"username\":\"test@example.test\",\"accessToken\":\"${sample()}\",\"ignored\":{\"field\":true}}}\n"
+}
+
+priv fn success(move body: str) -> std.sys.Output {
+    std.sys.Output { status: .Code { code: 0 }, stdout: move body, stderr: sample() }
+}
+
+test "bridge extracts only necessary fields and rejects ambiguous output" {
+    let s = consume_display(success(fixture()))?
+    assert s.org_id == TEST_ORG
+    assert s.instance_url == TEST_ORIGIN
+    assert s.username == "test@example.test"
+    assert s.api_version == "63.0"
+    s.wipe()
+    for body in ["", "{}", "${fixture()}{}", fixture().replace("\"status\":0", "\"status\":1"),
+        fixture().replace("\"accessToken\":", "\"accessToken\":\"\", \"accessToken\":"),
+        fixture().replace("accessToken", "missing"), fixture().replace("63.0", "bad")] {
+        let parsed = try consume_display(success(body.clone()))
+        assert parsed is .Err(.InvalidSession)
+    }
+    let timeout = success(fixture())
+    timeout.timed_out = true
+    let timed = try consume_display(move timeout)
+    assert timed is .Err(.BridgeUnavailable)
+    let error = success(fixture())
+    error.status = .Code { code: 1 }
+    let failed = try consume_display(move error)
+    assert failed is .Err(.BridgeUnavailable)
+}
+
+test "sf receives only fixed arguments and a safe target" {
+    let cmd = display_command("test@example.test")?
+    assert cmd.program == "sf"
+    assert cmd.args.len() == 6
+    assert cmd.args[0] == "org" && cmd.args[1] == "display"
+    assert cmd.args[2] == "--target-org" && cmd.args[3] == "test@example.test"
+    assert cmd.args[4] == "--verbose" && cmd.args[5] == "--json"
+    assert cmd.stdout is .Capture && cmd.stderr is .Null
+    assert cmd.timeout_ns > 0
+    for bad in ["", "--help", "../alias", "a;cmd", "a\nb", "a🙂", "alias\\foo"] {
+        let result = try display_command(bad)
+        assert result is .Err(.InvalidTarget)
+    }
+}
+
+shareable service Calls {
+    fn count() -> u64
+}
+
+layer FakeSf: std.sys.Process, Calls {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(counter, |mut n: u64| { n })
+    }
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output {
+        if cmd.program != "sf" || cmd.args.len() != 6 {
+            return success("")
+        }
+        std.sync.Shared.with_mutex<u64, ()>(counter, |mut n: u64| { n += 1 })
+        success(fixture())
+    }
+    fn self_path() -> str { "test" }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+layer Offline = {
+    std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed,
+    FakeSf
+}
+
+test "miss serializes bridge; memory hit and concurrent 401 reuse newer generation" {
+    provide { Offline, MemoryOnly } {
+        let p = SessionProvider.new()
+        let first = p.resolve("dev", "/locks", false)?
+        let stale = first.generation
+        first.wipe()
+        let again = p.resolve("dev", "/locks", false)?
+        assert again.generation == stale
+        again.wipe()
+        assert Calls.count() == 1
+        let next = p.refresh_after_401("dev", "/locks", stale)?
+        assert next.generation > stale
+        next.wipe()
+        let peer = p.refresh_after_401("dev", "/locks", stale)?
+        assert peer.generation > stale
+        peer.wipe()
+        assert Calls.count() == 2
+        assert std.sys.Fs.list("/locks")?.len() == 1
+        assert std.sys.Fs.stat("/locks/.auth-dev.lock")?.len == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        p.clear()
+        assert p.cache.len() == 0
+    }
+}
+
+test "CI never bridges or populates memory and 401 cannot change identity" {
+    provide { Offline, MemoryOnly } {
+        let p = SessionProvider.new()
+        std.sys.Env.Test.set("BSF_INSTANCE_URL", TEST_ORIGIN)
+        std.sys.Stdio.Capture.feed_text(sample())
+        let s = p.resolve("dev", "/locks", true)?
+        let denied = try p.refresh_after_401("dev", "/locks", s.generation)
+        assert denied is .Err(.Unauthorized)
+        s.wipe()
+        assert p.cache.len() == 0
+        assert Calls.count() == 0
+        assert !std.sys.Fs.exists("/locks")?
+    }
+}
+
+// Emulate a sibling process committing to a secure store after initial miss.
+layer RacingStore: Keyring needs { std.sys.Env, std.sys.Env.TestControl } {
+    fn load(_target: str) -> Option<KeyringEntry> {
+        if std.sys.Env.var("READ") is .None {
+            std.sys.Env.Test.set("READ", "yes")
+            return .None
+        }
+        .Some(KeyringEntry {
+            access_token: std.Redacted.new(sample()), instance_url: TEST_ORIGIN,
+            api_version: "63.0", org_id: TEST_ORG, expires_at: 2
+        })
+    }
+    fn store(target: str, entry: KeyringEntry) {
+        if target == "dev" && entry.org_id == TEST_ORG && entry.instance_url == TEST_ORIGIN
+            && entry.api_version == "63.0" && entry.access_token.eq_str(sample()) {
+            std.sys.Env.Test.set("SAVE", "${entry.expires_at}")
+        }
+    }
+    fn remove(_target: str) { std.sys.Env.Test.set("REMOVE", "yes") }
+}
+
+test "shared cache rechecked inside lock; newer generation avoids redundant sf" {
+    provide { Offline, RacingStore } {
+        let p = SessionProvider.new()
+        let session = p.refresh_after_401("dev", "/locks", 1)?
+        assert session.generation == 2
+        assert session.username == ""
+        session.wipe()
+        assert Calls.count() == 0
+        assert std.sys.Env.var("SAVE") is .None
+        assert std.sys.Env.var("REMOVE") is .None
+        let replacement = p.refresh_after_401("dev", "/locks", 2)?
+        assert replacement.generation > 2 && replacement.generation <= MAX_TTL_NS
+        assert std.sys.Env.var("SAVE") == .Some("${replacement.generation}")
+        replacement.wipe()
+        assert Calls.count() == 1
+        assert std.sys.Env.var("REMOVE") == .Some("yes")
+        p.clear()
+    }
+}
+
+test "expiry and clock rollback evict stale memory entries" {
+    let p = SessionProvider.new()
+    for now in [0i64, 5_400_000_000_001i64] {
+        let s = consume_display(success(fixture()))?
+        s.generation = MAX_TTL_NS + 1
+        p.cache.push(CacheEntry { target: "dev", session: move s })
+        assert recall(mut p, "dev", -1, now) is .None
+        assert p.cache.len() == 0
+    }
+}
+
+test "username targets never reach keyring or lock filenames" {
+    provide { Offline, RacingStore } {
+        let p = SessionProvider.new()
+        let s = p.resolve("test@example.test", "/locks", false)?
+        assert s.username == "test@example.test"
+        s.wipe()
+        assert std.sys.Env.var("READ") is .None
+        assert std.sys.Env.var("REMOVE") is .None
+        assert std.sys.Env.var("SAVE") is .None
+        assert std.sys.Fs.list("/locks")?.len() == 1
+        assert std.sys.Fs.stat("/locks/.auth-user.lock")?.len == 0
+        p.clear()
+    }
+}
+
+test "explicit and bridged sessions cannot contradict a requested org id" {
+    provide { Offline, MemoryOnly } {
+        let p = SessionProvider.new()
+        let other = "00D000000000002AAA"
+        let bridged = try p.resolve(other, "/locks", false)
+        assert bridged is .Err(.InvalidSession)
+        std.sys.Env.Test.set("BSF_INSTANCE_URL", TEST_ORIGIN)
+        std.sys.Env.Test.set("BSF_ORG_ID", TEST_ORG)
+        std.sys.Stdio.Capture.feed_text(sample())
+        let explicit = try p.resolve(other, "/locks", true)
+        assert explicit is .Err(.InvalidSession)
+        assert p.cache.len() == 0
+        assert Calls.count() == 1
+    }
+}

@@ -1,0 +1,186 @@
+namespace sfdc_project
+
+/// Use the server-confirmed org and principal IDs, never aliases or usernames.
+pub struct CacheScope {
+    pub instance_url: str,
+    pub org_id: str,
+    pub user_id: str,
+    pub api_version: str,
+}
+
+fn cache_location(os: std.os.Os) -> Option<str> needs { std.sys.Env } {
+    let base = match os {
+        .Windows => std.sys.Env.var("LOCALAPPDATA")?,
+        .MacOs => std.sys.Env.var("HOME")?,
+        .Linux => {
+            if std.sys.Env.var("XDG_CACHE_HOME") is .Some(root) {
+                if !root.is_empty() { root.clone() } else { std.path.join_in(.Posix, std.sys.Env.var("HOME")?, ".cache") }
+            } else {
+                std.path.join_in(.Posix, std.sys.Env.var("HOME")?, ".cache")
+            }
+        },
+        .Wasm => return .None,
+    }
+    // Never resolve missing/relative roots against the project directory.
+    // Reject UNC, verbatim/device names, and traversal components.
+    if base.is_empty() || base.contains("\0") || base.replace("\\", "/").split("/").contains("..") { return .None }
+    if os is .Windows {
+        if base.len() < 3 || !std.text.is_ascii_alpha(base.byte(0)) || base.byte(1) != 58
+            || (base.byte(2) != 47 && base.byte(2) != 92) { return .None }
+        return .Some(std.path.join_in(.Windows, base, "Bloodforce\\cache.db"))
+    }
+    if !base.starts_with("/") || base.starts_with("//") { return .None }
+    let suffix = if os is .MacOs { "Library/Caches/Bloodforce/cache.db" } else { "bloodforce/cache.db" }
+    .Some(std.path.join_in(.Posix, base, suffix))
+}
+
+/// Resolving the cache path never opens or creates a file.
+pub fn schema_cache_path() -> Option<str> needs { std.sys.Env } {
+    cache_location(std.os.target())
+}
+
+fn cache_id(id: str, prefix: str) -> bool {
+    if id.len() != 18 || !id.starts_with(prefix) { return false }
+    for i in 3u64..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) { return false }
+    }
+    true
+}
+
+fn cache_principal(scope: CacheScope) -> Vec<sql.Val> fails { sql.Error } {
+    if !cache_id(scope.org_id, "00D") || !cache_id(scope.user_id, "005") { fail .Usage }
+    // An origin only: no userinfo, ports, paths, query strings, or fragments.
+    let host = scope.instance_url.strip_prefix("https://") ?? ""
+    if host.is_empty() || host.len() > 253 { fail .Usage }
+    for i in 0u64..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 46 { fail .Usage }
+    }
+    let version = scope.api_version.strip_prefix("v") ?? scope.api_version
+    if version.len() < 3 || version.len() > 6 || version.byte(version.len() - 2) != 46 { fail .Usage }
+    for i in 0u64..version.len() {
+        if i != version.len() - 2 && !std.text.is_ascii_digit(version.byte(i)) { fail .Usage }
+    }
+    [
+        sql.Val.Text(scope.instance_url.clone()), sql.Val.Text(scope.org_id.clone()),
+        sql.Val.Text(scope.user_id.clone()), sql.Val.Text(scope.api_version.clone()),
+    ]
+}
+
+fn cache_key(scope: CacheScope, object: str) -> Vec<sql.Val> fails { sql.Error } {
+    if !api_name(object) { fail .Usage }
+    let params = cache_principal(scope)?
+    params.push(.Text(std.text.ascii_lower_str(object)))
+    params
+}
+
+fn init_schema_cache() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    // Open requests WAL. On mounts returning another mode, verify a real
+    // rollback journal instead of proceeding with OFF or MEMORY.
+    if sql.sqlite.Sqlite.pragma_str("journal_mode")? != "wal" {
+        sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+        if sql.sqlite.Sqlite.pragma_str("journal_mode")? != "delete" { fail .Connection }
+    }
+    sql.Db.exec_script(r#"CREATE TABLE IF NOT EXISTS schema_v1 (
+        instance_url TEXT NOT NULL, org_id TEXT NOT NULL, user_id TEXT NOT NULL,
+        api_version TEXT NOT NULL, sobject TEXT NOT NULL, fetched_at INTEGER NOT NULL,
+        projection TEXT NOT NULL,
+        PRIMARY KEY (instance_url, org_id, user_id, api_version, sobject)
+    );"#)?
+}
+
+const SCOPE_MATCH: str = "instance_url=? AND org_id=? AND user_id=? AND api_version=?"
+
+/// Only the typed allowlist is serializable here. No API accepts a raw
+/// Salesforce response, and no lens/config is stored in the database.
+pub fn cache_put(scope: CacheScope, desc: Describe, now_s: i64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error }
+{
+    if now_s < 0 || !valid_describe(desc) { fail .Usage }
+    let params = cache_key(scope, desc.name)?
+    params.push(.Int(now_s))
+    params.push(.Text(std.json.encode(desc)))
+    let .Some(path) = schema_cache_path() else { fail .Usage }
+    let parent = std.path.parent(path) catch { std.NotFound {} => fail .Usage }
+    std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => fail .Connection }
+    provide { sql.sqlite.Open(path, busy_ms: 5000) } {
+        init_schema_cache()?
+        let _ = sql.exec("INSERT OR REPLACE INTO schema_v1 (instance_url, org_id, user_id, api_version, sobject, fetched_at, projection) VALUES (?,?,?,?,?,?,?)", params)?
+    }
+}
+
+/// Expiry is exclusive. A clock rollback, disabled TTL, or corrupt row is a
+/// miss. An empty cache read does not materialize cache.db.
+pub fn cache_get(scope: CacheScope, object: str, now_s: i64, ttl_s: i64) -> Option<Describe>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.sys.IoError }
+{
+    if ttl_s <= 0 || now_s < 0 { return .None }
+    let params = cache_key(scope, object)?
+    params.push(.Int(now_s - ttl_s))
+    params.push(.Int(now_s))
+    let .Some(path) = schema_cache_path() else { return .None }
+    if !std.sys.Fs.exists(path)? { return .None }
+    provide { sql.sqlite.Open(path, busy_ms: 5000) } {
+        init_schema_cache()?
+        let row = sql.scalar_opt<str>("SELECT projection FROM schema_v1 WHERE $SCOPE_MATCH AND sobject=? AND fetched_at > ? AND fetched_at <= ?", params)?
+        let .Some(body) = row else { return .None }
+        parse_describe(object, body)
+    }
+}
+
+@derive(sql.Row)
+struct CachedObject {
+    sobject: str,
+    projection: str,
+}
+
+/// Use a single principal-scoped snapshot for multi-hop discovery. The lens
+/// map is keyed by lowercase object API name; it never enters SQLite.
+pub fn cache_edges(scope: CacheScope, now_s: i64, ttl_s: i64, hidden_by_object: Map<str, Vec<str>>, include_hidden: bool) -> Vec<Relationship>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.sys.IoError }
+{
+    if ttl_s <= 0 || now_s < 0 { return [] }
+    let params = cache_principal(scope)?
+    params.push(.Int(now_s - ttl_s))
+    params.push(.Int(now_s))
+    let .Some(path) = schema_cache_path() else { return [] }
+    if !std.sys.Fs.exists(path)? { return [] }
+    let rows = provide { sql.sqlite.Open(path, busy_ms: 5000) } {
+        init_schema_cache()?
+        sql.query_as<CachedObject>("SELECT sobject, projection FROM schema_v1 WHERE $SCOPE_MATCH AND fetched_at > ? AND fetched_at <= ? ORDER BY sobject", params)?
+    }
+    let edges: Vec<Relationship> = []
+    for row in rows {
+        let .Some(desc) = parse_describe(row.sobject, row.projection) else { continue }
+        let hidden = hidden_by_object.lookup(row.sobject) ?? []
+        for edge in schema_edges(desc, hidden, include_hidden) {
+            edges.push(edge.clone())
+        }
+    }
+    edges
+}
+
+pub fn cache_invalidate(scope: CacheScope, object: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.sys.IoError }
+{
+    let params = cache_key(scope, object)?
+    let .Some(path) = schema_cache_path() else { return }
+    if !std.sys.Fs.exists(path)? { return }
+    provide { sql.sqlite.Open(path, busy_ms: 5000) } {
+        init_schema_cache()?
+        let _ = sql.exec("DELETE FROM schema_v1 WHERE $SCOPE_MATCH AND sobject=?", params)?
+    }
+}
+
+pub fn cache_on_error(scope: CacheScope, object: str, sf_code: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    fails { sql.Error, std.sys.IoError }
+{
+    if sf_code == "INVALID_FIELD" || sf_code == "INSUFFICIENT_ACCESS" || sf_code == "INSUFFICIENT_ACCESS_OR_READONLY" {
+        cache_invalidate(scope, object)?
+    }
+}

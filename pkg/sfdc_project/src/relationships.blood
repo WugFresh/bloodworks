@@ -1,0 +1,79 @@
+namespace sfdc_project
+
+/// A child relationship is a subquery hop, not a dotted parent traversal.
+/// Always retain Salesforce's actual relationship name (including __r).
+@derive(std.Json)
+pub struct Relationship {
+    pub source: str,
+    pub target: str,
+    pub name: str,
+    pub child: bool,
+}
+
+/// Build the local graph from fresh describes for one principal. Apply each
+/// object's lens before combining these lists, not after path discovery.
+pub fn schema_edges(desc: Describe, hidden_fields: [str], include_hidden: bool) -> Vec<Relationship> {
+    let edges: Vec<Relationship> = []
+    for field in desc.fields {
+        let .Some(rel) = field.relationship_name else { continue }
+        if !include_hidden && (schema_hidden(field.name, hidden_fields) || schema_hidden(rel, hidden_fields)) { continue }
+        for target in field.reference_to {
+            edges.push(.{ source: desc.name.clone(), target: target.clone(), name: rel.clone(), child: false })
+        }
+    }
+    for child in desc.children {
+        let .Some(rel) = child.relationship_name else { continue }
+        if !include_hidden && (schema_hidden(child.field, hidden_fields) || schema_hidden(rel, hidden_fields)) { continue }
+        edges.push(.{ source: desc.name.clone(), target: child.child_object.clone(), name: rel.clone(), child: true })
+    }
+    edges
+}
+
+pub fn schema_rels(desc: Describe, hidden_fields: [str], page: SchemaPage) -> SchemaSlice<Relationship> {
+    let edges = schema_edges(desc, hidden_fields, page.include_hidden)
+    let items: Vec<Relationship> = []
+    let search = std.text.ascii_lower_str(page.search)
+    for edge in edges {
+        if std.text.ascii_lower_str(edge.name).contains(search) || std.text.ascii_lower_str(edge.target).contains(search) {
+            items.push(edge.clone())
+        }
+    }
+    project(items, page)
+}
+
+struct Visit {
+    object: str,
+    path: Vec<Relationship>,
+}
+
+/// Breadth-first search over the visible, local graph only. Input order
+/// resolves ties; no traversal may exceed five hops. None means unknown or
+/// unreachable within the budget, not that an unseen relationship is absent.
+pub fn schema_path(edges: [Relationship], source: str, target: str, max_hops: u64) -> Option<Vec<Relationship>> {
+    if !api_name(source) || !api_name(target) { return .None }
+    if std.text.eq_ignore_ascii_case(source, target) { return .Some([]) }
+    let outgoing = Map.new<str, Vec<u64>>()
+    for i in 0u64..edges.len() {
+        let slot = outgoing.ensure(std.text.ascii_lower_str(edges[i].source), [])
+        outgoing.with_value_mut(slot) { mut indices => indices.push(i) }
+    }
+    let seen = Set.new<str>()
+    let _ = seen.insert(std.text.ascii_lower_str(source))
+    let queue: Vec<Visit> = [Visit { object: std.text.ascii_lower_str(source), path: [] }]
+    let cursor = 0u64
+    while cursor < queue.len() {
+        let current = queue[cursor].clone()
+        cursor += 1
+        if current.path.len() >= std.num.min(max_hops, 5u64) { break }
+        let .Some(indices) = outgoing.get_view(current.object) else { continue }
+        for index in indices {
+            let next = std.text.ascii_lower_str(edges[index].target)
+            if !seen.insert(next.clone()) { continue }
+            let path = current.path.clone()
+            path.push(edges[index].clone())
+            if std.text.eq_ignore_ascii_case(next, target) { return .Some(path) }
+            queue.push(.{ object: next, path })
+        }
+    }
+    .None
+}

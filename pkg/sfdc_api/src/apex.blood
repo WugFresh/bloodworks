@@ -1,0 +1,177 @@
+namespace sfdc_api
+
+// A savepoint rolls back database work, not external effects. Reject common
+// direct callouts early and recognize indirect callouts in the server result.
+// This is not a sandbox: both execution modes require the core write gate.
+priv fn tooling_callout(source: str) -> bool {
+    let compact = std.text.join(std.text.split_whitespace(std.text.ascii_lower_str(source)), "")
+    compact.contains(".send(") || compact.contains("webservicecallout.invoke(")
+        || compact.contains(".getcontent(") || compact.contains(".getcontentaspdf(")
+}
+
+priv fn tooling_offset(line: u64, rollback: bool) -> u64 {
+    if !rollback { return line }
+    if line > 2 { line - 2 } else { 0 }
+}
+
+pub fn apex_run(source: str, rollback: bool) -> ToolingResult needs { sfdc_core.Transport } {
+    if source.trim().is_empty() { return ToolingResult { exit: 2, code: "EMPTY_APEX" } }
+    if rollback && tooling_callout(source) {
+        return ToolingResult { exit: 2, code: "ROLLBACK_CALLOUT_CONFLICT" }
+    }
+    let script = if rollback {
+        "Savepoint bsfRollbackPoint = Database.setSavepoint();\ntry {\n$source\n} finally { Database.rollback(bsfRollbackPoint); }"
+    } else {
+        source.clone()
+    }
+    let path = "tooling/executeAnonymous/?anonymousBody="
+    std.url.encode_component(mut path, script)
+    let reply = sfdc_core.Transport.request(.{ path })
+    if !tooling_ok(reply) { return tooling_failure(reply) }
+    let value = std.json.Value.parse(reply.body) ?? .Null
+    let compiled = value.get("compiled") ?? .Null
+    let success = value.get("success") ?? .Null
+    if compiled.as_bool() is .Some(false) {
+        return ToolingResult {
+            exit: 8, code: "APEX_COMPILE_FAILED", intent_id: reply.intent_id
+            failures: [ToolingFailure {
+                message: tooling_short(tooling_text(value, "compileProblem"), 512)
+                line: tooling_offset(tooling_number(value, "line"), rollback)
+                column: tooling_number(value, "column")
+            }]
+        }
+    }
+    if success.as_bool() is .Some(false) {
+        let message = tooling_text(value, "exceptionMessage")
+        let lower = std.text.ascii_lower_str(message)
+        let conflict = rollback && (lower.contains("calloutexception") || lower.contains("uncommitted work pending"))
+        let frame = tooling_frame(tooling_text(value, "exceptionStackTrace"))
+        if frame.path.is_empty() { frame.line = tooling_offset(frame.line, rollback) }
+        frame.message = tooling_short(message, 512)
+        return ToolingResult {
+            exit: 8
+            intent_id: reply.intent_id
+            code: if conflict { "ROLLBACK_CALLOUT_CONFLICT" } else { "APEX_EXCEPTION" }
+            failures: [frame]
+        }
+    }
+    if !compiled.as_bool().unwrap_or(false) || !success.as_bool().unwrap_or(false) {
+        return tooling_unknown(reply)
+    }
+    ToolingResult { state: "Completed", intent_id: reply.intent_id }
+}
+
+// Salesforce uses "Class.Example.test: line 8, column 1" or
+// "AnonymousBlock: line 8, column 1". Keep only the first source location.
+priv fn tooling_frame(stack: str) -> ToolingFailure {
+    let frame = ToolingFailure {}
+    let first = std.text.splitn(stack, "\n", 2)
+    if first.is_empty() { return frame }
+    let parts = std.text.splitn(first[0], ": line ", 2)
+    if parts.len() != 2 { return frame }
+    let names = parts[0].split(".")
+    if names.len() >= 2 && tooling_name(names[1]) {
+        if names[0] == "Class" { frame.path = "${names[1]}.cls" }
+        if names[0] == "Trigger" { frame.path = "${names[1]}.trigger" }
+    }
+    let position = std.text.splitn(parts[1], ", column ", 2)
+    if !position.is_empty() { frame.line = std.num.parse_u64(position[0].trim()) ?? 0 }
+    if position.len() == 2 { frame.column = std.num.parse_u64(position[1].trim()) ?? 0 }
+    frame
+}
+
+pub struct ApexTests {
+    classes: Vec<str>
+    asynchronous: bool = false
+    max_failed_tests: u64 = 1
+}
+
+priv fn tooling_test_failure(row: std.json.Value, async_result: bool) -> ToolingFailure {
+    let stack = if async_result { "StackTrace" } else { "stackTrace" }
+    let frame = tooling_frame(tooling_text(row, stack))
+    let name = if async_result {
+        let cls = row.get("ApexClass") ?? .Null
+        tooling_text(cls, "Name")
+    } else {
+        tooling_text(row, "name")
+    }
+    if frame.path.is_empty() && tooling_name(name) { frame.path = "$name.cls" }
+    let method = if async_result { "MethodName" } else { "methodName" }
+    let message = if async_result { "Message" } else { "message" }
+    frame.method = tooling_short(tooling_text(row, method), 128)
+    frame.message = tooling_short(tooling_text(row, message), 512)
+    frame
+}
+
+priv fn tooling_test_summary(rows: std.json.Value, count: u64, async_result: bool) -> ToolingResult {
+    let result = ToolingResult { state: "Completed" }
+    if count == 0 && rows.len() == 0 { return result }
+    result.exit = 8
+    result.code = "APEX_TEST_FAILED"
+    result.truncated = count > rows.len() || rows.len() > 50
+    for i in 0..std.num.min(rows.len(), 50) {
+        let row = rows.at(i) ?? .Null
+        result.failures.push(tooling_test_failure(row, async_result))
+    }
+    result
+}
+
+pub fn apex_test(input: ApexTests) -> ToolingResult needs { sfdc_core.Transport } {
+    if input.classes.is_empty() || (!input.asynchronous && input.classes.len() != 1) {
+        return ToolingResult { exit: 2, code: "INVALID_TEST_SELECTION" }
+    }
+    let tests: Vec<str> = []
+    for name in input.classes {
+        if !tooling_name(name) { return ToolingResult { exit: 2, code: "INVALID_CLASS_NAME" } }
+        tests.push("{\"className\":\"$name\"}")
+    }
+    let endpoint = if input.asynchronous { "runTestsAsynchronous" } else { "runTestsSynchronous" }
+    let selected = std.text.join(tests, ",")
+    let reply = sfdc_core.Transport.request(.{
+        method: .Post, path: "tooling/$endpoint"
+        body: "{\"tests\":[$selected],\"maxFailedTests\":${input.max_failed_tests}}"
+    })
+    if !tooling_ok(reply) { return tooling_failure(reply) }
+    let value = std.json.Value.parse(reply.body) ?? .Null
+    if input.asynchronous {
+        let id = value.as_str() ?? ""
+        if !tooling_id(id) { return tooling_unknown(reply) }
+        return ToolingResult { state: "Queued", job_id: id, intent_id: reply.intent_id }
+    }
+    let count = value.get("numFailures") ?? .Null
+    let rows = value.get("failures") ?? .Null
+    if count.as_u64().is_none() || (!rows.is_null() && !rows.is_array()) {
+        return tooling_failure(reply)
+    }
+    let result = tooling_test_summary(rows, count.as_u64() ?? 0, false)
+    ToolingResult { intent_id: reply.intent_id, ..result }
+}
+
+pub fn apex_test_status(job_id: str) -> ToolingResult needs { sfdc_core.Transport } {
+    if !tooling_id(job_id) { return ToolingResult { exit: 2, code: "INVALID_JOB_ID" } }
+    let reply = tooling_query("SELECT Status,MethodsFailed FROM ApexTestRunResult WHERE AsyncApexJobId='$job_id' LIMIT 1")
+    if !tooling_ok(reply) { return tooling_failure(reply) }
+    let value = std.json.Value.parse(reply.body) ?? .Null
+    let rows = value.get("records") ?? .Null
+    if rows.is_array() && rows.len() == 0 {
+        return ToolingResult { exit: 5, code: "APEX_TEST_NOT_FOUND", job_id: job_id.clone() }
+    }
+    let row = rows.at(0) ?? .Null
+    let state = tooling_text(row, "Status")
+    let result = ToolingResult { state: state.clone(), job_id: job_id.clone() }
+    if state == "Queued" || state == "Processing" || state == "Preparing" { return result }
+    if state == "Aborted" || state == "Failed" {
+        return ToolingResult { exit: 8, code: "APEX_TEST_FAILED", ..result }
+    }
+    let failed = row.get("MethodsFailed") ?? .Null
+    if state != "Completed" || failed.as_u64().is_none() { return tooling_failure(reply) }
+    let count = failed.as_u64() ?? 0
+    if count == 0 { return result }
+    let detail = tooling_query("SELECT ApexClass.Name,MethodName,Message,StackTrace FROM ApexTestResult WHERE AsyncApexJobId='$job_id' AND Outcome IN ('Fail','CompileFail') LIMIT 50")
+    if !tooling_ok(detail) { return tooling_failure(detail) }
+    let records = std.json.Value.parse(detail.body) ?? .Null
+    let failures = records.get("records") ?? .Null
+    if !failures.is_array() { return tooling_failure(detail) }
+    let summary = tooling_test_summary(failures, count, true)
+    ToolingResult { job_id: job_id.clone(), ..summary }
+}

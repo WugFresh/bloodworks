@@ -1,0 +1,106 @@
+namespace sfdc_api
+
+test "REST reads use relative paths and preserve conditional describe metadata" {
+    let modified = "Wed, 21 Oct 2015 07:28:00 GMT"
+    let replies: Vec<sfdc_core.Response> = [
+        .{}, .{}, .{ last_modified: modified.clone() }, .{ status: 304 },
+        .{ last_modified: modified.clone() }, .{ status: 304 },
+    ]
+    provide { sfdc_core.StubTransport(move replies) } {
+        assert limits().exit == 0
+        assert sfdc_core.Recorder.last().path == "limits"
+        assert organization().exit == 0
+        assert sfdc_core.Recorder.last().path == "query?q=SELECT%20Id%2C%20OrganizationType%2C%20IsSandbox%2C%20TrialExpirationDate%20FROM%20Organization%20LIMIT%201"
+        let list = objects()
+        assert list.exit == 0 && list.last_modified == modified
+        assert sfdc_core.Recorder.last().modified_since.is_empty()
+        let unchanged = objects(list.last_modified)
+        assert unchanged.exit == 0 && unchanged.status == 304
+        let global = sfdc_core.Recorder.last()
+        assert global.path == "sobjects" && global.method == .Get && global.modified_since == modified
+        let first = describe("Account")
+        assert first.last_modified == modified
+        assert sfdc_core.Recorder.last().modified_since.is_empty()
+        let cached = describe("Account", first.last_modified)
+        assert cached.status == 304 && cached.exit == 0
+        let req = sfdc_core.Recorder.last()
+        assert req.path == "sobjects/Account/describe" && req.method == .Get
+        assert req.modified_since == modified
+    }
+}
+
+test "REST CRUD uses the correct resource, body and verb" {
+    let id = "001000000000001AAA"
+    let fields = r#"{"Name":"Example"}"#
+    let replies: Vec<sfdc_core.Response> = [
+        .{}, .{ status: 201 }, .{ status: 204 }, .{ status: 201 }, .{ status: 204 },
+    ]
+    provide { sfdc_core.StubTransport(move replies) } {
+        assert get_record("Account", id, ["Id", "Name"]).exit == 0
+        assert sfdc_core.Recorder.last().path == "sobjects/Account/$id?fields=Id,Name"
+        assert create_record("Account", fields).status == 201
+        let create = sfdc_core.Recorder.last()
+        assert create.method == .Post && create.path == "sobjects/Account" && create.body == fields
+        assert update_record("Account", id, fields).status == 204
+        let update = sfdc_core.Recorder.last()
+        assert update.method == .Patch && update.path == "sobjects/Account/$id" && update.body == fields
+        assert upsert_record("Account", .{ key: "Ext_Id__c", value: "a+b c&d" }, fields).exit == 0
+        let upsert = sfdc_core.Recorder.last()
+        assert upsert.method == .Patch && upsert.body == fields
+        assert upsert.path == "sobjects/Account/Ext_Id__c/a%2Bb%20c%26d"
+        assert delete_record("Account", id).status == 204
+        let del = sfdc_core.Recorder.last()
+        assert del.method == .Delete && del.path == "sobjects/Account/$id" && del.body.is_empty()
+        assert sfdc_core.Recorder.calls() == 5
+    }
+}
+
+test "REST rejects malformed names, record bodies, ids and header injection before transport" {
+    provide { sfdc_core.StubTransport([]) } {
+        assert objects("now\r\nX: header").exit == 2
+        assert describe("Account/../limits").exit == 2
+        assert describe("Account", "now\r\nX: header").exit == 2
+        assert get_record("Account", "001000000000001", ["Name?x"]).exit == 2
+        assert delete_record("Account", "00100000000000/").exit == 2
+        for value in ["..", "a/b", "%2f", "a?b", "a#b"] {
+            assert upsert_record("Account", .{ key: "Id", value: value.clone() }, "{}").exit == 2
+        }
+        assert create_record("Account", "[]").exit == 2
+        assert create_record("Account", "{} {}").exit == 2
+        assert update_record("Account", "001000000000001", "{").exit == 2
+        assert sfdc_core.Recorder.calls() == 0
+    }
+}
+
+test "REST honors transport failures even on 200 and never repeats writes" {
+    let replies: Vec<sfdc_core.Response> = [
+        .{ exit: 4, code: "READ_ONLY" }, .{ status: 0, exit: 77, code: "OUTCOME_UNKNOWN", intent_id: "write-1" },
+        .{ status: 401 }, .{ status: 400, code: "INVALID_FIELD" },
+    ]
+    provide { sfdc_core.StubTransport(move replies) } {
+        assert create_record("Account", "{}").exit == 4
+        let lost = create_record("Account", "{}")
+        assert lost.exit == 77 && lost.code == "OUTCOME_UNKNOWN" && lost.intent_id == "write-1"
+        assert limits().exit == 3
+        let bad = describe("Account")
+        assert bad.exit == 5 && bad.code == "INVALID_FIELD"
+        assert sfdc_core.Recorder.calls() == 4
+    }
+}
+
+test "REST classifies unhandled HTTP errors and preserves transport handoffs" {
+    let replies: Vec<sfdc_core.Response> = [
+        .{ status: 400 }, .{ status: 403 }, .{ status: 404 }, .{ status: 408 },
+        .{ status: 403, code: "REQUEST_LIMIT_EXCEEDED" }, .{ status: 429 }, .{ status: 503 },
+        .{ status: 304 }, .{ exit: 10, code: "HANDOFF_TO_SF" },
+    ]
+    provide { sfdc_core.StubTransport(move replies) } {
+        assert limits().exit == 2
+        assert limits().exit == 3
+        assert limits().exit == 5
+        assert limits().exit == 6
+        for i in 0..3 { assert limits().exit == 7 }
+        assert objects().exit == 7
+        assert limits().exit == 10
+    }
+}

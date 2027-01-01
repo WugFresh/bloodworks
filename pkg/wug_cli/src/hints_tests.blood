@@ -1,0 +1,30 @@
+namespace wug_cli
+
+test "remediation templates accept API names only" {
+    assert deploy_hint("CustomObject", "ns__Thing2__c") == .Some("sf project deploy start --metadata CustomObject:ns__Thing2__c")
+    assert render_hints([.Doctor, .Context, .Fields { object: "Opportunity", prefix: "Stage" }]) == [
+        "bsf doctor", "bsf ctx", "bsf schema fields Opportunity --match Stage"
+    ]
+    for valid in ["_x", "0x", "X.Y", "org-test", "Account.Name__c", ".abc"] {
+        assert deploy_hint("CustomField", valid) == .Some("sf project deploy start --metadata CustomField:$valid")
+        assert render_hints([.Fields { object: valid.clone(), prefix: "Name" }]) == ["bsf schema fields $valid --match Name"]
+    }
+    for bad in ["", "-", "-o", "--help", "a:b", "a b", "a\nb", "a\tb", "a'c", "a\"c", "A`", "Äbc", "a$$()", "x;ls", "A&B", "A|B", "a/b"] {
+        assert deploy_hint(bad, "Account").is_none()
+        assert deploy_hint("Profile", bad).is_none()
+        assert render_hints([.Fields { object: bad.clone(), prefix: "Stage" }]).is_empty()
+        assert render_hints([.Fields { object: "Lead", prefix: bad.clone() }]).is_empty()
+    }
+}
+
+test "every emitted metadata argument has only safe ASCII characters" {
+    verify.property(.{ name: "deploy_hint", trials: 512 }) { mut tape =>
+        let value = if tape.bool() { tape.ascii(48) } else { tape.utf8(32) }
+        let allowed = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
+        let valid = !value.is_empty() && !value.starts_with("-")
+        for i in 0..value.len() {
+            if !allowed.contains(value.byte(i)) { valid = false }
+        }
+        deploy_hint("Profile", value).is_some() == valid && deploy_hint(value, "Admin").is_some() == valid
+    }
+}

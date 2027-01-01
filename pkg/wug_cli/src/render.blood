@@ -1,0 +1,138 @@
+namespace wug_cli
+
+/// Only treat a complete, rectangular set of tuples as a query result.
+/// Never zip mismatched rows or overwrite duplicate column names.
+@derive(std.Json)
+priv struct Grid {
+    cols: Vec<str>,
+    rows: Vec<Vec<std.json.Value>>,
+}
+
+priv fn grid(data: std.json.Value) -> Option<Grid> {
+    if data.get_view("cols").is_none() || data.get_view("rows").is_none() { return .None }
+    let .Ok(result) = try std.json.decode<Grid>(data.encode()) else { return .None }
+    if result.cols.is_empty() { return .None }
+    let seen = Set.new<str>()
+    for name in result.cols {
+        if !seen.insert(name.clone()) { return .None }
+    }
+    for row in result.rows {
+        if row.len() != result.cols.len() { return .None }
+    }
+    .Some(result)
+}
+
+/// One JSON value per record. Restore tuple column names so each line is
+/// independently usable. Errors use the original compact failure envelope.
+priv fn json_lines(response: Response) -> str {
+    let .Ok(root) = try std.json.Value.parse(response.json) else { return "${response.json}\n" }
+    let .Some(data) = root.get_view("data") else { return "${response.json}\n" }
+    let out = ""
+    if grid(data) is .Some(result) {
+        for row in result.rows {
+            let record = Map.new<str, std.json.Value>()
+            for i in 0..result.cols.len() {
+                record.insert(result.cols[i].clone(), row[i].clone())
+            }
+            out.push("${std.json.encode(record)}\n")
+        }
+    } else if data is .List { items } {
+        for i in 0..items.len() { out.push("${items.get(i).encode()}\n") }
+    } else {
+        out.push("${data.encode()}\n")
+    }
+    out
+}
+
+/// Retain JSON escapes for control characters, including newlines and ESC,
+/// but omit surrounding string quotes in human-readable columns.
+priv fn label(text: str) -> str {
+    let quoted = std.json.encode(text)
+    quoted[1..quoted.len() - 1].clone()
+}
+
+priv fn cell(value: std.json.Value) -> str {
+    if value is .Str(text) { return label(text) }
+    value.encode()
+}
+
+/// Use the first object's field order for homogeneous lists, even if a
+/// subsequent record supplies the same keys in a different order.
+priv fn object_rows(value: std.json.Value) -> Option<Vec<Vec<str>>> {
+    let .List { items } = value else { return .None }
+    if items.len() == 0 { return .None }
+    let .Object { keys, .. } = items.get(0) else { return .None }
+    if keys.len() == 0 { return .None }
+    let names = Set.new<str>()
+    let headers = Vec.new<str>()
+    for i in 0..keys.len() {
+        if !names.insert(keys.get(i).clone()) { return .None }
+        headers.push(label(keys.get(i)))
+    }
+    let rows: Vec<Vec<str>> = [headers]
+    for i in 0..items.len() {
+        let record = items.get(i)
+        if record.len() != keys.len() { return .None }
+        let row = Vec.new<str>()
+        for j in 0..keys.len() {
+            let .Some(entry) = record.get_view(keys.get(j)) else { return .None }
+            row.push(cell(entry))
+        }
+        rows.push(move row)
+    }
+    .Some(rows)
+}
+
+priv fn table_rows(value: std.json.Value) -> Vec<Vec<str>> {
+    let rows = Vec.new<Vec<str>>()
+    if grid(value) is .Some(result) {
+        let headers = Vec.new<str>()
+        for col in result.cols { headers.push(label(col)) }
+        rows.push(move headers)
+        for row in result.rows {
+            let line = Vec.new<str>()
+            for item in row { line.push(cell(item)) }
+            rows.push(move line)
+        }
+    } else if value is .Object { keys, values } {
+        rows.push(["Field", "Value"])
+        for i in 0..keys.len() {
+            rows.push([label(keys.get(i)), cell(values.get(i))])
+        }
+    } else if value is .List { items } {
+        if object_rows(value) is .Some(records) { return records }
+        rows.push(["#", "Value"])
+        for i in 0..items.len() {
+            rows.push(["${i + 1}", cell(items.get(i))])
+        }
+    } else {
+        rows.push(["Value"])
+        rows.push([cell(value)])
+    }
+    rows
+}
+
+priv fn human_table(response: Response) -> str {
+    let .Ok(root) = try std.json.Value.parse(response.json) else { return "${response.json}\n" }
+    let key = if response.status == 0 { "data" } else { "error" }
+    let .Some(value) = root.get_view(key) else { return "${response.json}\n" }
+    let rows = table_rows(value)
+    let widths = std.text.column_widths(rows)
+    let out = ""
+    let rule = Vec.new<str>()
+    for width in mut widths {
+        // One long cell must not amplify padding across the entire result.
+        if width > 64 { width = 64 }
+        rule.push(std.text.repeat("-", width))
+    }
+    for i in 0..rows.len() {
+        std.text.push_row(mut out, rows[i], widths)
+        if i == 0 { std.text.push_row(mut out, rule, widths) }
+    }
+    if root.get_view("meta") is .Some(meta) {
+        if (meta.get("truncated") ?? .Null) == .Bool(true) {
+            out.push("Results truncated\n")
+        }
+    }
+    out
+}

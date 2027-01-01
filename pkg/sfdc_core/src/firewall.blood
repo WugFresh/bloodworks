@@ -1,0 +1,245 @@
+namespace sfdc_core
+
+// Require the application to bind a host lens, not individual CLI/MCP flags.
+pub struct Target {
+    org_id: str
+    journal_dir: str
+    lens: sfdc_project.Lens
+}
+
+priv struct Policy {
+    org_id: str
+    journal_dir: str
+    read_only: bool = false
+    force_production: bool = false
+    allow_anonymous_apex: bool = false
+}
+
+priv fn bind_policy(target: Target) -> Policy {
+    let org = target.lens.policy_for(target.org_id)
+    Policy {
+        org_id: target.org_id.clone(), journal_dir: target.journal_dir.clone(),
+        read_only: org.read_only, force_production: org.tier == "production",
+        allow_anonymous_apex: org.allow_anonymous_apex
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Tier { Production, Sandbox, Trial, Unknown }
+
+pub struct Organization {
+    id: str
+    tier: Tier
+}
+
+priv fn alnum(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+pub fn valid_org_id(id: str) -> bool {
+    if id.len() != 18 || !id.starts_with("00D") { return false }
+    for i in 3..18 { if !alnum(id.byte(i)) { return false } }
+    true
+}
+
+// Accept a bare HTTPS origin only. Parsing a URL and comparing just the
+// apparent last component would admit credentials, ports or path delimiters.
+pub fn allowed_origin(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() > 261 { return false }
+    let host = std.text.ascii_lower_str(url[8..url.len()].clone())
+    if !(host.ends_with(".salesforce.com") || host.ends_with(".force.com")
+        || host.ends_with(".cloudforce.com") || host.ends_with(".salesforce-setup.com")) {
+        return false
+    }
+    for label in host.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") {
+            return false
+        }
+        for i in 0..label.len() {
+            if !alnum(label.byte(i)) && label.byte(i) != 45 { return false }
+        }
+    }
+    true
+}
+
+priv fn safe_ascii(value: str, allow_space: bool) -> bool {
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c < 32 || c > 126 || (!allow_space && c == 32) { return false }
+    }
+    true
+}
+
+/// Validate paths assembled from external IDs before handing off to any
+/// transport. Live also checks this at its boundary for every request.
+pub fn safe_path(req: Request) -> bool {
+    if !safe_ascii(req.path, false) || !safe_ascii(req.modified_since, true)
+        || req.path.contains("#") || req.path.contains("\\") || req.path.contains("\"")
+        || req.path.starts_with("/") || req.path.is_empty() { return false }
+    let route = req.path.split("?")[0].clone()
+    if route.is_empty() || route.contains("//") { return false }
+    for segment in route.split("/") {
+        if segment == "." || segment == ".." { return false }
+    }
+    // Reject encoded route delimiters and double encoding. Query text is
+    // encoded separately and may contain arbitrary SOQL or Apex literals.
+    let lower = std.text.ascii_lower_str(route)
+    for bad in ["%2e", "%2f", "%5c", "%25", "%3f", "%23", "%00", ":", ";"] {
+        if lower.contains(bad) { return false }
+    }
+    true
+}
+
+priv fn anonymous(req: Request) -> bool {
+    std.text.ascii_lower_str(req.path).starts_with("tooling/executeanonymous")
+}
+
+// Strict read routes: executeAnonymous is a GET with side effects. Never
+// infer replay safety from the HTTP method alone.
+priv fn read_request(req: Request) -> bool {
+    if req.method != .Get || !req.body.is_empty() { return false }
+    let path = req.path.split("?")[0].clone()
+    if path.contains("%") { return false }
+    for prefix in ["limits", "query", "queryAll", "sobjects", "tooling/query", "tooling/sobjects"] {
+        if path == prefix || path.starts_with("$prefix/") { return true }
+    }
+    false
+}
+
+// Ambiguous fields must not let the parser's first/last-key behavior
+// determine which org is authorized, or turn production into a sandbox.
+priv fn unique_fields(move object: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let seen = Set.new<str>()
+    loop {
+        let .Some(field) = object.next_field()? else { break }
+        if !seen.insert(field.key_str()?) { return false }
+    }
+    true
+}
+
+pub fn organization(body: str) -> Option<Organization> {
+    let docs = std.json.Cursor.new(body)
+    let root = (docs.next_doc() ?? return .None)?
+    if !docs.at_end() || !(unique_fields(root) ?? false) { return .None }
+    let records = root.field("records") ?? return .None
+    let entry = records.next_elem() ?? return .None
+    let row = entry?
+    if (records.next_elem() ?? return .None).is_some() || !(unique_fields(row) ?? false) { return .None }
+    let id = row.str_or("Id", "") ?? return .None
+    if !valid_org_id(id) { return .None }
+    let sandbox = row.opt_bool("IsSandbox") ?? return .None
+    let trial = row.opt_str("TrialExpirationDate") ?? return .None
+    let tier = match sandbox {
+        .Some(true) => Tier.Sandbox
+        .Some(false) => if trial.is_some() { Tier.Trial } else { Tier.Production }
+        .None => Tier.Unknown
+    }
+    .Some(Organization { id, tier })
+}
+
+pub fn identity_request() -> Request {
+    let path = "query?q="
+    std.url.encode_component(mut path, "SELECT Id, OrganizationType, IsSandbox, TrialExpirationDate FROM Organization LIMIT 1")
+    Request { path }
+}
+
+priv fn write_allowed(policy: Policy, org: Organization, apex: bool) -> bool needs { std.sys.Env } {
+    if !valid_org_id(org.id) || policy.org_id != org.id || policy.read_only
+        || (apex && !policy.allow_anonymous_apex) { return false }
+    // A trial expiration alone does not establish a sandbox. Treat trial,
+    // unknown and forced production as production for the host approval.
+    if org.tier == .Sandbox && !policy.force_production { return true }
+    (std.sys.Env.var("BSF_PROD_WRITES") ?? "") == "allow:${org.id}"
+}
+
+priv fn fault(exit: u8, code: str) -> Response {
+    Response { exit, code: code.clone(), status: 0 }
+}
+
+priv fn classify(move reply: Response) -> Response {
+    if reply.exit != 0 { return reply }
+    let status = reply.status
+    if status == 304 || (status >= 200 && status < 300) { return reply }
+    if status >= 300 && status < 400 { return fault(6, "E_REDIRECT") }
+    if status == 401 { return Response { status, exit: 3, code: "E_SESSION" } }
+    if status == 408 { return Response { status, exit: 6, code: "E_TIMEOUT" } }
+    if status == 403 && !reply.body.contains("REQUEST_LIMIT_EXCEEDED") { return fault(4, "E_ACCESS") }
+    if status == 403 || status == 429 || status >= 500 {
+        return Response { status, exit: 7, code: "E_SERVER" }
+    }
+    if status == 404 || reply.body.contains("INVALID_FIELD") {
+        return Response { status, exit: 5, code: "E_SCHEMA" }
+    }
+    Response { status, exit: 2, code: "E_REQUEST" }
+}
+
+priv fn read_with_backoff(req: Request, send: Request -> Response) -> Response needs { std.sys.Clock } {
+    let base = schedule.exponential(100_000_000)
+    let plan = base.jittered(.Equal) ?? base
+    let driver = plan.start()
+    for attempt in 0..3 {
+        let reply = send(req)
+        if attempt == 2 || !(reply.status == 429 || reply.status == 502 || reply.status == 503
+            || reply.status == 504 || reply.code == "E_CONNECTION" || reply.code == "E_CONNECT") {
+            return classify(move reply)
+        }
+        let now = std.sys.Clock.now()
+        match driver.step(now, now, .None) {
+            .Continue { delay_ns, .. } => std.sys.Clock.sleep(std.time.nanos(delay_ns))
+            .Done => return classify(move reply)
+        }
+    }
+    fault(6, "E_CONNECTION")
+}
+
+@derive(std.Json)
+priv struct Intent {
+    intent_id: str
+    org_id: str
+    operation: str
+    payload_hmac_sha256: str
+    started_at: i64
+}
+
+// One durable, atomically published file per attempt. No source, record data,
+// query text, URL, or credentials in the journal. The domain-separated digest
+// identifies an operation; it is not an authenticator.
+priv fn journal(policy: Policy, req: Request) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, crypto.Crypto }
+    fails { std.sys.IoError, std.os.Errno, crypto.Error }
+{
+    let id = std.enc.hex_str(std.sys.Random.bytes(16)?)
+    let hash = crypto.hmac.sha256("bsf/1 intent", "${req.method} ${req.path}\n${req.body}")?
+    let intent = Intent {
+        intent_id: id.clone(), org_id: policy.org_id.clone(), operation: "${req.method}",
+        payload_hmac_sha256: std.enc.hex_str(hash), started_at: std.time.wall_ns()
+    }
+    std.sys.Fs.make_dir_all(policy.journal_dir)?
+    let path = std.path.join(policy.journal_dir, "$id.json")
+    std.sys.Fs.write_durable(path, std.json.encode(intent), .Stable)?
+    id
+}
+
+priv fn guarded(policy: Policy, req: Request, send: Request -> Response) -> Response
+    needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, crypto.Crypto }
+{
+    if !safe_path(req) { return fault(2, "E_PATH") }
+    if read_request(req) { return read_with_backoff(req, send) }
+    let blocked = fault(4, "E_PROD_WRITE_BLOCKED")
+    if policy.read_only || !valid_org_id(policy.org_id)
+        || (anonymous(req) && !policy.allow_anonymous_apex) { return blocked }
+    if req.method == .Get && !anonymous(req) { return fault(2, "E_PATH") }
+    let identity = read_with_backoff(identity_request(), send)
+    if identity.exit != 0 { return identity }
+    let org = organization(identity.body) ?? return blocked
+    if !write_allowed(policy, org, anonymous(req)) { return blocked }
+    if policy.journal_dir.is_empty() { return fault(4, "E_JOURNAL") }
+    let id = journal(policy, req) ?? return fault(4, "E_JOURNAL")
+    let reply = send(req)
+    if reply.status == 0 && reply.code != "E_BEFORE_SEND" && reply.code != "E_CONNECT" {
+        return Response { status: 0, exit: 77, code: "OUTCOME_UNKNOWN", intent_id: id }
+    }
+    let result = classify(move reply)
+    result.intent_id = id
+    result
+}

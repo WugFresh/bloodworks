@@ -1,0 +1,55 @@
+namespace sfdc_core
+
+@derive(std.Json)
+pub struct JwsClaims {
+    iss: str
+    sub: str
+    aud: str
+    exp: u64
+}
+
+// RFC 7515 §5.1: the exact octets signed are also the first two segments.
+priv fn jws_signing_input(payload: str) -> str {
+    let header = "{\"alg\":\"RS256\",\"typ\":\"JWT\"}"
+    let input = std.enc.base64_str(header, .UrlNoPad)
+    input.push(".")
+    std.enc.push_base64(mut input, payload, payload.len(), .UrlNoPad)
+    input
+}
+
+// The constructor copies the DER; the provider validates it at signing time.
+// Wipe each buffer before propagating a failure from the corresponding step.
+priv fn jws_signature(input: str, move key: std.Redacted<Vec<u8>>) -> Vec<u8>
+    needs { crypto.Crypto }
+    fails { crypto.Error }
+{
+    let der = key.into_inner()
+    let imported = try crypto.rsa.SecretKey.from_pkcs8_der(der)
+    der.zeroize()
+    let sk = imported?
+    let signed = try sk.sign(.Pkcs1v15, .Sha256, input)
+    sk.wipe()
+    signed?
+}
+
+priv fn jws_compact(move input: str, move signature: Vec<u8>) -> std.Redacted<str> {
+    input.push(".")
+    std.enc.push_base64(mut input, signature, signature.len(), .UrlNoPad)
+    signature.zeroize()
+    std.Redacted.new(move input)
+}
+
+/// Sign a short-lived assertion with an unencrypted PKCS#8 DER key. The caller
+/// supplies an approved audience and expiration in Unix seconds, provides
+/// crypto.awslc.Live, and must zeroize the assertion after use.
+pub fn sign_rs256(claims: JwsClaims, move key: std.Redacted<Vec<u8>>) -> std.Redacted<str>
+    needs { crypto.Crypto }
+    fails { crypto.Error }
+{
+    let payload = std.json.encode(claims)
+    let input = jws_signing_input(payload)
+    payload.zeroize()
+    errdefer input.zeroize()
+    let signature = jws_signature(input, move key)?
+    jws_compact(move input, move signature)
+}

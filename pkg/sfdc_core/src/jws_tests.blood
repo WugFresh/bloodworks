@@ -1,0 +1,96 @@
+namespace sfdc_core
+
+// OpenSSL genpkey emits PKCS#8 PEM by default. Its DER mode can emit PKCS#1
+// instead, so unwrap the captured PEM in memory, without a key file or shell.
+priv fn jws_test_key() -> (crypto.rsa.PublicKey, std.Redacted<Vec<u8>>)
+    needs { std.sys.Process, crypto.Crypto }
+    fails { std.sys.IoError, std.Malformed, crypto.Error }
+{
+    let cmd = std.sys.command("openssl")
+    cmd.args = ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"]
+    cmd.timeout_ns = 30000000000
+    let out = std.sys.run_bytes(cmd, 16384)?
+    defer out.stdout.zeroize()
+    defer out.stderr.zeroize()
+    if out.timed_out || out.truncated || !(out.status is .Code(0)) {
+        fail std.sys.io(.Invalid, "openssl genpkey")
+    }
+    let body = Vec.with_capacity<u8>(out.stdout.len())
+    defer body.zeroize()
+    let at: u64 = 0
+    while at < out.stdout.len() {
+        let start = at
+        let end = std.bytes.next_line(out.stdout, mut at)
+        if start < end && out.stdout[start] != '-' {
+            body.push_bytes(out.stdout[start..end])
+        }
+    }
+    let der = std.enc.base64_decode_vec(body, .Standard)?
+    errdefer der.zeroize()
+    let sk = crypto.rsa.SecretKey.from_pkcs8_der(der)?
+    defer sk.wipe()
+    let pk = sk.public_key()?
+    (move pk, std.Redacted.new(move der))
+}
+
+test "RS256 signature verifies with the ephemeral RSA public key" {
+    provide { std.sys.SystemProcess, crypto.awslc.Sys, crypto.awslc.Live } {
+        let (pk, key) = jws_test_key()?
+        let claims = JwsClaims { iss: "synthetic", sub: "user@example.invalid", aud: "https://test.salesforce.com", exp: 1700000120 }
+        let assertion = sign_rs256(claims, move key)?
+        let text = assertion.into_inner()
+        defer text.zeroize()
+        let parts = text.split_views(".")
+        assert parts.len() == 3
+        let signature = std.enc.base64_decode_vec(parts[2], .UrlNoPad)?
+        defer signature.zeroize()
+        assert signature.len() == 256
+        let input = text[..parts[0].len() + 1 + parts[1].len()]
+        assert input == jws_signing_input(std.json.encode(claims))
+        assert pk.verify(.Pkcs1v15, .Sha256, input, signature)?
+        assert !pk.verify(.Pkcs1v15, .Sha256, "different input", signature)?
+    }
+}
+
+test "RS256 signing input preserves RFC 7515 Appendix A.2 payload octets" {
+    // The Salesforce header includes typ, unlike the appendix's alg-only header.
+    let payload = "{\"iss\":\"joe\",\r\n \"exp\":1300819380,\r\n \"http://example.com/is_root\":true}"
+    assert jws_signing_input(payload) == "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJqb2UiLA0KICJleHAiOjEzMDA4MTkzODAsDQogImh0dHA6Ly9leGFtcGxlLmNvbS9pc19yb290Ijp0cnVlfQ"
+}
+
+test "RS256 claims escape JSON and encode exp as a number" {
+    let claims = JwsClaims {
+        iss: "client\"id"
+        sub: "a\\b\n@example.invalid"
+        aud: "https://test.salesforce.com"
+        exp: 1700000120
+    }
+    assert std.json.encode(claims) == "{\"iss\":\"client\\\"id\",\"sub\":\"a\\\\b\\n@example.invalid\",\"aud\":\"https://test.salesforce.com\",\"exp\":1700000120}"
+}
+
+test "compact RS256 uses full width unpadded base64url and redacts output" {
+    for size in [256u64, 384, 512] {
+        let bytes = Vec.from_fn<u8>(size) { i => if i % 2 == 0 { 251 } else { 255 } }
+        let compact = jws_compact("a.b", bytes.clone())
+        assert !"${compact}".contains("a.b")
+        assert !std.json.encode(compact).contains("a.b")
+        let text = compact.into_inner()
+        defer text.zeroize()
+        let parts = text.split_views(".")
+        assert parts.len() == 3
+        assert parts[2].contains("-") && parts[2].contains("_")
+        assert !parts[2].contains("=")
+        assert std.enc.base64_decode_vec(parts[2], .UrlNoPad)? == bytes
+    }
+}
+
+test "RS256 rejects empty and malformed PKCS8 without returning an assertion" {
+    provide { crypto.awslc.Sys, crypto.awslc.Live } {
+        let claims = JwsClaims { iss: "synthetic", sub: "user@example.invalid", aud: "https://test.salesforce.com", exp: 1700000120 }
+        let empty = try sign_rs256(claims, std.Redacted.new(Vec.new<u8>()))
+        assert empty is .Err(.InvalidKey)
+        let invalid: Vec<u8> = b"malformed"
+        let malformed = try sign_rs256(claims, std.Redacted.new(move invalid))
+        assert malformed is .Err(.InvalidKey)
+    }
+}

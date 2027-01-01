@@ -1,0 +1,155 @@
+namespace sfdc_project
+
+@derive(Copy, Eq, Show)
+pub enum ProjectError { InvalidProject, UnsafePath, InvalidName, UnsupportedType, NotFound, Io }
+
+pub struct Project { priv package_dirs: Vec<str> }
+
+pub fn Project.package_directories(project: Project) -> Vec<str> {
+    project.package_dirs.clone()
+}
+
+@derive(Copy, Eq, Show)
+pub enum MetadataKind { Atomic, Decomposed }
+
+/// Only atomic code has a local source mapping. Decomposed XML must be
+/// delegated to sf; an unknown type is not evidence of an atomic component.
+pub fn classify_metadata(metadata_type: str, name: str) -> MetadataKind fails { ProjectError } {
+    if !api_name(metadata_type) { fail .InvalidName }
+    if metadata_type == "CustomField" {
+        let parts = name.split(".")
+        if parts.len() != 2 || !api_name(parts[0]) || !api_name(parts[1]) { fail .InvalidName }
+        return .Decomposed
+    }
+    if !api_name(name) { fail .InvalidName }
+    match metadata_type {
+        "ApexClass" | "ApexTrigger" | "LightningComponentBundle" => .Atomic,
+        "CustomObject" | "Profile" | "PermissionSet" | "ExperienceBundle" => .Decomposed,
+        _ => fail .UnsupportedType,
+    }
+}
+
+pub struct MetadataHandoff {
+    code: str = "HANDOFF_TO_SF"
+    exit_code: u8 = 10
+    next: Vec<str>
+}
+
+/// A suggestion only. Never execute a command or interpolate a filesystem
+/// path, server message, alias or any other free-form text into next[].
+pub fn metadata_handoff(metadata_type: str, name: str) -> MetadataHandoff fails { ProjectError } {
+    if classify_metadata(metadata_type, name)? != .Decomposed { fail .UnsupportedType }
+    let command = wug_cli.deploy_hint(metadata_type, name) ?? fail .InvalidName
+    MetadataHandoff { next: [command] }
+}
+
+// Normalize separators before checking components, even on a POSIX host.
+// Limit diagnostics to portable, relative paths; reject Windows device names.
+priv fn package_path(path: str) -> str fails { ProjectError } {
+    let normalized = path.replace("\\", "/")
+    for part in normalized.split("/") {
+        if part.is_empty() || part.starts_with(" ") || part.ends_with(" ") || part.ends_with(".") {
+            fail .UnsafePath
+        }
+        for i in 0..part.len() {
+            let b = part.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' && b != '.' && b != ' ' {
+                fail .UnsafePath
+            }
+        }
+        let stem = std.text.ascii_lower_str(part.split(".")[0])
+        if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { fail .UnsafePath }
+        if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
+            std.text.is_ascii_digit(stem.byte(3)) { fail .UnsafePath }
+    }
+    if normalized.is_empty() { fail .UnsafePath }
+    normalized
+}
+
+// Ignore unrelated SFDX options, but never accept ambiguous duplicate keys.
+priv fn unique_member(cursor: std.json.Cursor, key: str) -> std.json.Cursor from { cursor }
+    fails { std.json.Bad, ProjectError }
+{
+    let object = cursor
+    let found = false
+    loop {
+        let .Some(field) = object.next_field()? else { break }
+        if field.key_eq(key) {
+            if found { fail .InvalidProject }
+            found = true
+        }
+    }
+    cursor.field(key)?
+}
+
+priv fn decode_project(text: str) -> Project fails { std.json.Bad, ProjectError } {
+    let input = std.json.Cursor.new(text)
+    let .Some(doc) = input.next_doc()? else { fail .InvalidProject }
+    let dirs = unique_member(doc, "packageDirectories")?
+    let paths = Vec.new<str>()
+    loop {
+        let .Some(dir) = dirs.next_elem()? else { break }
+        let path = unique_member(dir, "path")?.as_str()?
+        paths.push(package_path(path)?)
+    }
+    if paths.is_empty() || input.next_doc()?.is_some() { fail .InvalidProject }
+    Project { package_dirs: paths }
+}
+
+pub fn parse_project(text: str) -> Project fails { ProjectError } {
+    decode_project(text) catch { std.json.Bad { .. } => fail .InvalidProject, _ => ? }
+}
+
+pub fn load_project(root: str) -> Project needs { std.sys.Fs } fails { ProjectError } {
+    let path = std.path.join(root, "sfdx-project.json")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) catch {
+        std.sys.IoError { .. } => fail .Io,
+    }
+    let text = bytes.to_str() catch { std.Malformed { .. } => fail .InvalidProject }
+    parse_project(text)?
+}
+
+/// Project-relative diagnostic candidates in packageDirectories order. LWC
+/// points at the component's JS entry, not the bundle's metadata XML.
+pub fn Project.source_paths(project: Project, metadata_type: str, name: str) -> Vec<str>
+    fails { ProjectError }
+{
+    if classify_metadata(metadata_type, name)? != .Atomic { fail .UnsupportedType }
+    let suffix = match metadata_type {
+        "ApexClass" => "classes/${name}.cls",
+        "ApexTrigger" => "triggers/${name}.trigger",
+        "LightningComponentBundle" => "lwc/${name}/${name}.js",
+        _ => fail .UnsupportedType,
+    }
+    let paths = Vec.new<str>()
+    for dir in project.package_dirs {
+        paths.push("${dir}/main/default/${suffix}")
+    }
+    paths
+}
+
+priv fn source_exists(root: str, path: str) -> bool needs { std.sys.Fs } fails { ProjectError } {
+    let current = root.clone()
+    for part in path.split("/") {
+        current = std.path.join(current, part)
+        let stat = std.sys.Fs.stat(current) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return false,
+            std.sys.IoError { .. } => fail .Io,
+        }
+        if stat.kind is .Symlink { fail .UnsafePath }
+        if stat.kind is .File { return current == std.path.join(root, path) }
+    }
+    false
+}
+
+/// Return a relative diagnostic path, not an open handle or authorization to
+/// read/write the file. Reject links even in intermediate package directories.
+pub fn Project.resolve_source(project: Project, root: str, metadata_type: str, name: str) -> str
+    needs { std.sys.Fs }
+    fails { ProjectError }
+{
+    for path in project.source_paths(metadata_type, name)? {
+        if source_exists(root, path)? { return path.clone() }
+    }
+    fail .NotFound
+}

@@ -1,0 +1,84 @@
+namespace sfdc_project
+
+test "project mapper reads ordered SFDX packages and resolves diagnostics for code types" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/pkg/src/main/default/classes")?
+        std.sys.write_text("repo/sfdx-project.json", r#"{
+            "packageDirectories": [
+                {"path": "force-app", "default": true},
+                {"path": "pkg\\src", "package": "Other"}
+            ],
+            "sourceApiVersion": "63.0", "namespace": ""
+        }"#)?
+        let project = load_project("repo")?
+        let dirs = project.package_directories()
+        assert dirs.len() == 2 && dirs[1] == "pkg/src"
+        assert project.source_paths("ApexTrigger", "BeforeSave")?[0] == "force-app/main/default/triggers/BeforeSave.trigger"
+        assert project.source_paths("LightningComponentBundle", "card")?[1] == "pkg/src/main/default/lwc/card/card.js"
+        assert (try project.resolve_source("repo", "ApexClass", "Ledger")) is .Err(.NotFound)
+        let relative = "pkg/src/main/default/classes/Ledger.cls"
+        std.sys.write_text("repo/${relative}", "")?
+        assert project.resolve_source("repo", "ApexClass", "Ledger")? == relative
+        std.sys.Fs.symlink("pkg/src", "repo/force-app")?
+        assert (try project.resolve_source("repo", "ApexClass", "Ledger")) is .Err(.UnsafePath)
+    }
+}
+
+test "project mapper rejects traversal, absolute paths, malformed or ambiguous JSON" {
+    for path in ["", "/tmp", "C:/src", "..", "../dir", "dir/../src", "dir/./src", "dir//src", "aux", "dir/CON.txt", "bad:stream", "dir\\..\\src"] {
+        let doc = "{\"packageDirectories\":[{\"path\":${std.json.encode(path)}}]}"
+        assert (try parse_project(doc)) is .Err(.UnsafePath)
+    }
+    for text in ["", "{}", "broken", r#"{"packageDirectories":[]}"#, r#"{"packageDirectories":[{"path":5}]}"#,
+        r#"{"packageDirectories":[{"path":"pkg","pa\u0074h":"src"}]}"#,
+        r#"{"packageDirectories":[{"path":"pkg"}],"packageDirectories":[]}"#,
+        r#"{"packageDirectories":[{"path":"pkg"}]} {}"#] {
+        assert (try parse_project(text)) is .Err(.InvalidProject)
+    }
+}
+
+test "metadata routing separates atomic source mapping from decomposed deploy handoffs" {
+    let project = parse_project(r#"{"packageDirectories":[{"path":"force-app"}]}"#)?
+    for kind in ["ApexClass", "ApexTrigger", "LightningComponentBundle"] {
+        assert classify_metadata(kind, "Sample")? == .Atomic
+        assert project.source_paths(kind, "Sample")?.len() == 1
+        assert (try metadata_handoff(kind, "Sample")) is .Err(.UnsupportedType)
+    }
+    for kind in ["CustomObject", "CustomField", "Profile", "PermissionSet", "ExperienceBundle"] {
+        let name = if kind == "CustomField" { "Order__c.Total__c" } else { "Sample" }
+        assert classify_metadata(kind, name)? == .Decomposed
+        assert (try project.source_paths(kind, name)) is .Err(.UnsupportedType)
+        let handoff = metadata_handoff(kind, name)?
+        assert handoff.next.len() == 1
+        assert handoff.next[0] == "sf project deploy start --metadata ${kind}:${name}"
+    }
+    assert (try classify_metadata("Unknown", "Name")) is .Err(.UnsupportedType)
+    assert metadata_handoff("CustomField", "Account.Rating__c")?.next[0] == "sf project deploy start --metadata CustomField:Account.Rating__c"
+    for invalid in ["Name", "Account.", ".Field", "A.B.C", "Account..Id", "A.-b", "A.B --flag", "A;B.Field", "A.B\n"] {
+        assert (try metadata_handoff("CustomField", invalid)) is .Err(.InvalidName)
+    }
+    assert (try metadata_handoff("CustomObject", "Account.Rating__c")) is .Err(.InvalidName)
+}
+
+test "unsupported metadata gets one exact handoff with only validated names" {
+    let project = parse_project(r#"{"packageDirectories":[{"path":"force-app"}]}"#)?
+    assert (try project.source_paths("CustomObject", "Order__c")) is .Err(.UnsupportedType)
+    let handoff = metadata_handoff("CustomObject", "Order__c")?
+    assert handoff.code == "HANDOFF_TO_SF" && handoff.exit_code == 10
+    assert handoff.next.len() == 1 && handoff.next[0] == "sf project deploy start --metadata CustomObject:Order__c"
+    for invalid in ["", "-o", "Account:Id", "../Demo", "Name;echo", "Name --dry-run", "Foo\nBar", "'Demo'", "Foo*", "0Bad", "Aé"] {
+        assert (try metadata_handoff(invalid, "Order__c")) is .Err(.InvalidName)
+        assert (try metadata_handoff("Profile", invalid)) is .Err(.InvalidName)
+        assert (try project.source_paths("ApexClass", invalid)) is .Err(.InvalidName)
+    }
+}
+
+test "handoff never accepts punctuation in generated identifiers" {
+    verify.property(seed: 117, trials: 128) { mut tape =>
+        let forbidden = [";", "`", "'", " ", "\r", "\n", ":", "/", "\\", "$$", "&", "|", "*", "-", ".", "="]
+        let sep = forbidden[tape.pick(forbidden.len())]
+        let name = "Name${tape.draw<u64>()}${sep}End"
+        (try metadata_handoff("Profile", name)) is .Err(.InvalidName) &&
+            (try metadata_handoff(name, "Example")) is .Err(.InvalidName)
+    }
+}

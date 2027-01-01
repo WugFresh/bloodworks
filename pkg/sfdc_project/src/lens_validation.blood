@@ -1,0 +1,107 @@
+namespace sfdc_project
+
+priv fn api_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 255 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn field_path(path: str) -> bool {
+    let parts = path.split(".")
+    if parts.len() > 6 { return false }
+    for part in parts {
+        if !api_name(part) { return false }
+    }
+    true
+}
+
+priv fn org_key(key: str) -> bool {
+    if key.len() != 18 || !key.starts_with("00D") { return false }
+    for i in 3..key.len() {
+        if !std.text.is_ascii_alnum(key.byte(i)) { return false }
+    }
+    true
+}
+
+// Inspect the input (including comments and malformed TOML) and decoded keys
+// and values. Escaped characters and inline/nested tables cannot mask a key.
+priv fn looks_secret(text: str) -> bool {
+    let lower = std.text.ascii_lower_str(text)
+    if lower.contains("force://") || lower.contains("bearer ") { return true }
+    let compact = lower.replace("_", "").replace("-", "").replace(" ", "")
+    for marker in ["password", "passwd", "secret", "privatekey", "token", "apikey", "authurl", "sessionid"] {
+        if compact.contains(marker) { return true }
+    }
+    for i in 0..lower.len() {
+        if lower.byte(i) == '!' {
+            for size in [15u64, 18u64] {
+                if i >= size && lower.byte(i - size) == '0' && lower.byte(i - size + 1) == '0' && lower.byte(i - size + 2) == 'd' {
+                    return true
+                }
+            }
+        }
+        if lower.byte(i) == '5' && i + 28 <= lower.len() && lower.byte(i + 1) == 'a' &&
+            lower.byte(i + 2) == 'e' && lower.byte(i + 3) == 'p' {
+            let run = true
+            for j in i + 4..i + 28 {
+                if std.text.is_ascii_space(lower.byte(j)) { run = false }
+            }
+            if run { return true }
+        }
+    }
+    false
+}
+
+priv fn reject_secrets(value: toml.Value) fails { LensError } {
+    match value {
+        .Str(text) => { if looks_secret(text) { fail .Secret } },
+        .Table(entries) => {
+            for entry in entries {
+                if looks_secret(entry.key) { fail .Secret }
+                reject_secrets(entry.value)?
+            }
+        },
+        .Array(items) => {
+            for item in items { reject_secrets(item)? }
+        },
+        _ => (),
+    }
+}
+
+priv fn lens_table(value: toml.Value) -> Vec<toml.Entry> fails { LensError } {
+    if value is .Table(entries) { return entries.clone() }
+    fail .Syntax
+}
+
+priv fn lens_string(value: toml.Value) -> str fails { LensError } {
+    if value is .Str(text) { return text.clone() }
+    fail .Syntax
+}
+
+priv fn lens_bool(value: toml.Value) -> bool fails { LensError } {
+    if value is .Bool(flag) { return flag }
+    fail .Syntax
+}
+
+priv fn positive_limit(value: toml.Value) -> u64 fails { LensError } {
+    if value is .Int(n) && n > 0 { return n.to_u64() }
+    fail .Limits
+}
+
+priv fn field_list(value: toml.Value, hidden: bool) -> Vec<str> fails { LensError } {
+    let .Array(items) = value else { fail .Object }
+    let fields = Vec.new<str>()
+    for item in items {
+        let field = lens_string(item)?
+        // A star can stand anywhere an identifier character could appear.
+        // No other glob or query metacharacters are allowed.
+        if hidden {
+            if !field_path(field.replace("*", "X")) { fail .Object }
+        } else if !field_path(field) { fail .Object }
+        fields.push(move field)
+    }
+    fields
+}

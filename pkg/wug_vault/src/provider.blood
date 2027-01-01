@@ -1,0 +1,186 @@
+namespace wug_vault
+
+/// The complete OS credential-store payload. expires_at is Unix nanoseconds
+/// and doubles as the generation for double-checked refresh after a 401.
+pub struct KeyringEntry {
+    access_token: std.Redacted<str>,
+    instance_url: str,
+    api_version: str,
+    org_id: str,
+    expires_at: i64
+}
+
+/// The target is the lookup key, never part of the stored value. A host
+/// adapter must never fall back to files or renew the expiry on a read.
+pub service Keyring {
+    fn load(target: str) -> Option<KeyringEntry>
+    fn store(target: str, entry: KeyringEntry)
+    fn remove(target: str)
+}
+
+/// Explicit no-persistence mode. The lock still serializes sf calls, but
+/// different processes cannot share a result without a shared Keyring.
+pub layer MemoryOnly: Keyring {
+    fn load(_target: str) -> Option<KeyringEntry> { .None }
+    fn store(_target: str, _entry: KeyringEntry) {}
+    fn remove(_target: str) {}
+}
+
+priv struct CacheEntry {
+    target: str,
+    session: Session
+}
+
+pub struct SessionProvider {
+    priv cache: Vec<CacheEntry>
+}
+
+pub fn SessionProvider.new() -> SessionProvider {
+    SessionProvider { cache: [] }
+}
+
+priv const MAX_TTL_NS: i64 = 5_400_000_000_000
+
+/// Reject expired records and timestamps more than 90 minutes in the future.
+priv fn fresh(expires_at: i64, now: i64) -> bool {
+    now >= 0 && expires_at > now && expires_at - now <= MAX_TTL_NS
+}
+
+priv fn forget(mut provider: SessionProvider, index: u64) {
+    let old = provider.cache.remove(index) catch { std.NotFound { .. } => return }
+    old.session.wipe()
+}
+
+pub fn SessionProvider.clear(mut provider: SessionProvider) {
+    loop {
+        if provider.cache.len() == 0 { break }
+        forget(mut provider, provider.cache.len() - 1)
+    }
+}
+
+priv fn remember(mut provider: SessionProvider, move item: CacheEntry) -> Session {
+    if provider.cache.len() >= 16 { forget(mut provider, 0) }
+    let request = item.session.clone()
+    provider.cache.push(move item)
+    request
+}
+
+priv fn recall(mut provider: SessionProvider, target: str, rejected: i64, now: i64) -> Option<Session> {
+    loop (i: u64 = 0) {
+        if i == provider.cache.len() { break }
+        let item = provider.cache[i]
+        if !fresh(item.session.generation, now) || (item.target == target && item.session.generation <= rejected) {
+            forget(mut provider, i)
+            continue(i)
+        }
+        if item.target == target { return .Some(item.session.clone()) }
+        continue(i + 1)
+    }
+    .None
+}
+
+priv fn matches_target(target: str, s: Session) -> bool {
+    if valid_org(target) {
+        return s.org_id.len() >= 15 && target[0..15] == s.org_id[0..15]
+    }
+    !target.contains("@") || target.eq_ignore_ascii_case(s.username)
+}
+
+priv fn keyring_hit(target: str, rejected: i64, now: i64) -> Option<CacheEntry> needs { Keyring } {
+    // Usernames remain in memory only, even as lookup keys.
+    if target.contains("@") { return .None }
+    let .Some(item) = Keyring.load(target) else { return .None }
+    if item.expires_at <= rejected || !fresh(item.expires_at, now) || !valid_org(item.org_id) {
+        wipe_header(move item.access_token)
+        return .None
+    }
+    // Malformed keyring entries are misses; replace them only under the lock.
+    let checked: Option<Session> = try session(.{
+        org_id: item.org_id, instance_url: item.instance_url, api_version: item.api_version
+    }, move item.access_token)
+    let .Some(s) = move checked else { return .None }
+    if !matches_target(target, s) {
+        s.wipe()
+        return .None
+    }
+    s.generation = item.expires_at
+    .Some(CacheEntry { target: target.clone(), session: move s })
+}
+
+priv fn save(target: str, mut s: Session) needs { Keyring } {
+    if target.contains("@") { return }
+    // Lend the existing credential to the hook, without cloning its bytes.
+    let record = KeyringEntry {
+        access_token: move s.token, instance_url: s.instance_url.clone(),
+        api_version: s.api_version.clone(), org_id: s.org_id.clone(), expires_at: s.generation
+    }
+    Keyring.store(target, record)
+    s.token = move record.access_token
+}
+
+priv fn locked_session(target: str, lock_dir: str, rejected: i64) -> CacheEntry
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } fails { VaultError }
+{
+    if !std.path.is_abs(lock_dir) { fail .LockUnavailable }
+    std.sys.Fs.make_dir_all(lock_dir) catch { _ => fail .LockUnavailable }
+    let name = if target.contains("@") { "auth-user" } else { "auth-$target" }
+    let path = std.path.join(lock_dir, name)
+    let guard = std.sys.Fs.lock_path_within(path, std.time.seconds(35)) catch {
+        _ => fail .LockUnavailable
+    }
+    defer guard.release()
+    // A different process may have refreshed while this process waited.
+    let now = std.sys.Clock.wall().ns
+    if keyring_hit(target, rejected, now) is .Some(hit) { return hit }
+    if !target.contains("@") { Keyring.remove(target) }
+    if now < 0 || now > std.i64.MAX - MAX_TTL_NS || rejected >= now + MAX_TTL_NS {
+        fail .Unauthorized
+    }
+    let s = bridge(target)?
+    if !matches_target(target, s) {
+        s.wipe()
+        fail .InvalidSession
+    }
+    // Reserve a millisecond of headroom for same-clock-tick refreshes.
+    s.generation = std.num.max(now + MAX_TTL_NS - 1_000_000, rejected + 1)
+    save(target, mut s)
+    CacheEntry { target: target.clone(), session: move s }
+}
+
+priv fn cached_session(mut provider: SessionProvider, target: str, lock_dir: str, rejected: i64) -> Session
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } fails { VaultError }
+{
+    if !valid_target(target) { fail .InvalidTarget }
+    let now = std.sys.Clock.wall().ns
+    if recall(mut provider, target, rejected, now) is .Some(hit) { return hit }
+    if keyring_hit(target, rejected, now) is .Some(item) {
+        return remember(mut provider, move item)
+    }
+    remember(mut provider, locked_session(target, lock_dir, rejected)?)
+}
+
+/// Supply the host's local lock directory, not a repository-relative path.
+pub fn SessionProvider.resolve(mut provider: SessionProvider, target: str, lock_dir: str,
+    token_stdin: bool) -> Session
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring }
+    fails { VaultError }
+{
+    if explicit_session(token_stdin)? is .Some(s) {
+        if valid_org(target) && !matches_target(target, s) {
+            s.wipe()
+            fail .InvalidSession
+        }
+        return s
+    }
+    cached_session(mut provider, target, lock_dir, -1)?
+}
+
+/// A 401 is never permission to silently switch from a CI identity to sf.
+/// Pass the rejected session's generation; concurrent newer results are reused.
+pub fn SessionProvider.refresh_after_401(mut provider: SessionProvider, target: str,
+    lock_dir: str, rejected: i64) -> Session
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Keyring } fails { VaultError }
+{
+    if rejected < 0 { fail .Unauthorized }
+    cached_session(mut provider, target, lock_dir, rejected)?
+}
