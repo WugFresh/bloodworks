@@ -107,7 +107,8 @@ pub fn main() -> u8
             provider.clear()
             return status
         }
-        let result = dispatch(mut provider, call)
+        let cache = Identities { persistent: true }
+        let result = dispatch(mut provider, mut cache, call)
         provider.clear()
         result.emit(call.format())?
     }

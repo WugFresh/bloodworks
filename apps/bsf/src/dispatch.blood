@@ -42,9 +42,7 @@ fn principal_id(org_id: str) -> str needs { sfdc_core.Transport } {
     let doc = std.json.Cursor.new(reply.body)
     if (doc.str_or("organization_id", "") ?? "") != org_id { return "" }
     let user = doc.str_or("user_id", "") ?? ""
-    if user.len() != 18 || !user.starts_with("005") { return "" }
-    for i in 3..user.len() { if !std.text.is_ascii_alnum(user.byte(i)) { return "" } }
-    user
+    if valid_principal(user) { user } else { "" }
 }
 
 fn command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
@@ -59,15 +57,37 @@ fn command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
     org_command(ctx, name)
 }
 
-fn execute(session: wug_vault.Session, call: wug_cli.Invocation, lens: sfdc_project.Lens,
+fn execute(mut cache: Identities, session: wug_vault.Session, call: wug_cli.Invocation, lens: sfdc_project.Lens,
     root: str, alias: str, state: str) -> wug_cli.Response
     needs { sfdc_core.Gateway, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let journal = if state.is_empty() { "" } else { std.path.join(state, "intents") }
     let target = sfdc_core.Target { org_id: "", journal_dir: journal, lens: lens.clone() }
-    let identity = sfdc_core.Gateway.send(session, target, sfdc_core.identity_request())
-    if identity.exit != 0 { return issue(identity.exit, identity.code) }
-    let .Some(org) = sfdc_core.organization(identity.body) else { return issue(3, "E_IDENTITY") }
+    // Even a schema hit that needs no network must pass origin validation.
+    if !sfdc_core.allowed_origin(session.instance_url) { return issue(3, "E_ORIGIN_OR_ORG") }
+    let backend = std.sys.Env.var("BSF_TRANSPORT") ?? "native"
+    if backend != "native" && backend != "curl" { return issue(2, "E_TRANSPORT") }
+    let key = sfdc_core.Gateway.identity_tag(session, "lookup") ?? ""
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if call.switches.contains("--refresh") { forget_identity(mut cache, state, key) }
+    let checked = now
+    let user = ""
+    let cached: Option<sfdc_core.Organization> = .None
+    if !call.switches.contains("--refresh") && recall_identity(cache, state, key) is .Some(row) {
+        cached = verified_org(session, row, key, now)
+        if cached.is_some() {
+            checked = row.checked_at
+            user = row.user_id.clone()
+        }
+    }
+    let org = if cached is .Some(hit) { hit.clone() } else {
+        let identity = sfdc_core.Gateway.send(session, target, sfdc_core.identity_request())
+        if identity.exit != 0 {
+            if identity.status == 401 || identity.status == 403 { forget_identity(mut cache, state, key) }
+            return issue(identity.exit, identity.code)
+        }
+        sfdc_core.organization(identity.body) ?? return issue(3, "E_IDENTITY")
+    }
     if !session.org_id.is_empty() && session.org_id != org.id && session.org_id != org.id[0..15] {
         return issue(3, "E_ORIGIN_OR_ORG")
     }
@@ -76,7 +96,7 @@ fn execute(session: wug_vault.Session, call: wug_cli.Invocation, lens: sfdc_proj
     let ctx = Context {
         org: .{ id: org.id.clone(), tier: tier_name(org.tier), read_only: policy.read_only },
         scope: .{ org_id: org.id.clone(), instance_url: session.instance_url.clone(),
-            api_version: session.api_version.clone(), user_id: "" },
+            api_version: session.api_version.clone(), user_id: user.clone() },
         lens: lens.clone(), root: root.clone(),
         alias: if !alias.is_empty() { alias.clone() } else if !session.alias.is_empty() {
             session.alias.clone()
@@ -88,15 +108,24 @@ fn execute(session: wug_vault.Session, call: wug_cli.Invocation, lens: sfdc_proj
         return problem(ctx, 4, "E_PROD_WRITE_BLOCKED")
     }
     provide { sfdc_core.Bound(session, target) } {
-        if call.spec.name == "q" || (call.spec.name.starts_with("schema ") && call.spec.name != "schema objects")
-            || call.spec.name == "apex run" {
+        if user.is_empty() && (call.spec.name == "q" || (call.spec.name.starts_with("schema ") && call.spec.name != "schema objects")
+            || call.spec.name == "apex run") {
             ctx.scope.user_id = principal_id(org.id)
         }
-        command(ctx, call)
+        let result = command(ctx, call)
+        if sfdc_core.SessionHealth.rejected() {
+            forget_identity(mut cache, state, key)
+        } else if cached.is_none() || user != ctx.scope.user_id {
+            remember_identity(mut cache, state, session, VerifiedIdentity {
+                binding: key, org_id: org.id, tier: ctx.org.tier, user_id: ctx.scope.user_id,
+                api_version: session.api_version.clone(), checked_at: checked
+            })
+        }
+        result
     }
 }
 
-fn dispatch(mut provider: wug_vault.SessionProvider, call: wug_cli.Invocation) -> wug_cli.Response
+fn dispatch(mut provider: wug_vault.SessionProvider, mut cache: Identities, call: wug_cli.Invocation) -> wug_cli.Response
     needs { sfdc_core.Gateway, wug_vault.Keyring, std.sys.Env, std.sys.Fs, std.sys.Clock,
         std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
@@ -120,7 +149,7 @@ fn dispatch(mut provider: wug_vault.SessionProvider, call: wug_cli.Invocation) -
     let session = provider.resolve(alias, locks, stdin) catch {
         error => return issue(3, error.code())
     }
-    let result = execute(session, call, lens, root, alias, state)
+    let result = execute(mut cache, session, call, lens, root, alias, state)
     let generation = session.generation
     session.wipe()
     // Never replay any part of a mutation, or reread a consumed stdin.
@@ -130,7 +159,7 @@ fn dispatch(mut provider: wug_vault.SessionProvider, call: wug_cli.Invocation) -
     let fresh = provider.refresh_after_401(alias, locks, generation) catch {
         error => return issue(3, error.code())
     }
-    let retried = execute(fresh, call, lens, root, alias, state)
+    let retried = execute(mut cache, fresh, call, lens, root, alias, state)
     fresh.wipe()
     retried
 }

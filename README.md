@@ -20,14 +20,17 @@ bindings are pre-audit. Do not use production credentials.** Choose one:
 
 - Set `BSF_TARGET_ORG` (or `SF_TARGET_ORG`), or supply `--target-org dev`.
   Bloodforce invokes `sf org display --target-org dev --verbose --json` under
-  an OS lock. It never reads or edits `sf` credential files or manages refresh
+  an OS lock. When display omits or masks the bearer (including `sf` 2.162.7),
+  it calls `sf org auth show-access-token --target-org <resolved-username> --json`
+  under the same lock. A usable display token needs no second command.
+  Bloodforce never reads or edits `sf` credential files or manages refresh
   tokens. The stdio server keeps a short-lived session in memory. Opt into
   Linux Secret Service with `BSF_SESSION_CACHE=keyring` and `/usr/bin/secret-tool`
   for sharing between processes. Without a shared keyring the lock serializes
   refresh but cannot share the result.
 - Set `BSF_INSTANCE_URL` and `BSF_ACCESS_TOKEN_FILE` (a regular, non-symlink
   file, exactly `0600`), or use `bsf ctx --token-stdin`. Explicit inputs bypass
-  the bridge and caches. Use stdin where file permissions cannot be verified.
+  the bridge and credential caches. Use stdin where file permissions cannot be verified.
   Never pass credentials as arguments. `BSF_API_VERSION` defaults to `63.0`.
 - Standalone sandbox login requires the Linux keyring above, an External
   Client App of your own and an unencrypted RSA PKCS#8 **DER** file (`0600`):
@@ -65,15 +68,39 @@ Secret-like configuration is refused. `domain_notes`, `default_fields`,
 `hidden_fields` (use `--include-hidden` for discovery) and named WHERE
 predicates are guidance, not field-level security.
 
+Verified org ID, tier, API version and (when needed) user ID can be reused
+for five minutes for the same origin and access session. MCP keeps its last
+binding in memory. The CLI uses a separate `verified/state.db` beside the
+schema cache on hosts with private POSIX file modes; Windows CLI verifies
+live. `--refresh` forces an identity check. A 401 or 403 invalidates the
+binding. A warm schema read can make **zero HTTP requests**, so it may not
+observe remote revocation immediately. Writes still require a fresh server
+identity and the current host policy before each send.
+
 Schema projections are cached for 15 minutes in an OS-local SQLite database
 keyed by instance, org, user, API version and object. `--refresh` refetches;
 multi-hop path search uses previously described objects. Without confirmed
-userinfo, caching and warm-cache typo detection are disabled. No query rows
+userinfo, schema caching and warm-cache typo detection are disabled. No query rows
 are persisted. `q --stdin` avoids shell quoting; the default page is 50 rows,
 bounded by `limits.max_rows` (200) and `limits.max_output_bytes` (65,536
 compact bytes). Resume the same query with `--cursor` and `meta.next_cursor`;
-a partial page may be fetched again. `meta.truncatedSubqueries` flags incomplete
-child records independently of the outer page.
+a partial page may be fetched again.
+
+In a `bsf/1` query envelope, `data.cols` names the cells in each `data.rows`
+tuple. For example, `{"cols":["Id","Owner","Contacts"],"rows":[["a",{"Name":null},[{"Id":"c"}]]]}`.
+Salesforce `attributes` are removed at every depth. Parent relationships stay
+objects or `null`; complete child pages become ordered arrays of records
+(`[]` for no records), preserving field names, nulls and nested relationships.
+Only known page metadata is discarded, and only with `done:true` and no continuation.
+
+For `done:false` or a non-null `nextRecordsUrl`, the child keeps its wrapper
+and gains `truncated:true`, for example
+`{"done":false,"records":[{"Id":"c"}],"nextRecordsUrl":"query/more","truncated":true}`.
+Bloodforce validates any supplied relative locator but never follows child
+links automatically. It rejects ambiguous pagination keys or a conflicting
+server-supplied `truncated` marker. `meta.truncatedSubqueries` flags any such
+incomplete child in the returned rows, even inside another child. It is independent
+of `meta.truncated` and `meta.next_cursor`; `--cursor` resumes outer rows only.
 
 ### Mutations and Tooling
 

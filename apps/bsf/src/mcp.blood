@@ -77,6 +77,7 @@ fn serve(mut provider: wug_vault.SessionProvider) -> u8
 {
     let session = mcp_session() ?? return 1
     let runner = mcp.stdio.Runner.new()
+    let cache = Identities {}
     loop {
         // next flushes queued replies before reading again, including at EOF.
         let event = runner.next(mut session) ?? return 1
@@ -84,7 +85,7 @@ fn serve(mut provider: wug_vault.SessionProvider) -> u8
         if message is .CallTool(request) {
             let call = mcp_invocation(request.name, request.arguments_raw) ?? .None
             let response = match call {
-                .Some(invocation) => dispatch(mut provider, invocation),
+                .Some(invocation) => dispatch(mut provider, mut cache, invocation),
                 .None => issue(2, "USAGE"),
             }
             let _ = session.reply_tool(request.id, mcp_result(response))
