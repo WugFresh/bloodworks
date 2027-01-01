@@ -212,6 +212,41 @@ priv fn vault_error_reply(error: wug_vault.VaultError, alias: str) -> Reply {
     custom_failure(.Auth, .None, .None, code, msg)
 }
 
+priv fn load_dispatch_lens(config: str, root: str, dir: str) -> Result<sfdc_project.Lens, Reply>
+    needs { std.sys.Fs }
+{
+    let loaded = sfdc_project.load_lens(config, root, dir) catch {
+        error => {
+            if error.line > 0 {
+                let file_hint: Option<str> = if !config.is_empty() { try std.path.file_name(config) } else { .Some("bloodforce.toml") }
+                return .Err(issue_with_span(2, error.code(), .{ file: file_hint, line: error.line, col: if error.col > 0 { error.col } else { 1 } }))
+            }
+            return .Err(issue(2, error.code()))
+        }
+    }
+    .Ok(loaded)
+}
+
+// Offline CLI path (`doctor` without `--probe`, `init`, `intents`) runs under
+// `std.sys.Host` only so startup never initializes TLS, HTTP, or `PoolTasks`.
+fn dispatch_offline(call: wug_cli.Invocation, project_override: str = "") -> Reply
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let root = project_root_from(project_override) ?? return issue(2, "E_PROJECT_ROOT")
+    if call.spec.name == "init" { return init_command(root, call) }
+    let state = state_dir()
+    if call.spec.name == "intents" { return intents_command(state, call) }
+    if wug_vault.session_cache_mode() == "invalid" { return issue(2, "E_SESSION_CACHE") }
+    let config = call.options.lookup("--config") ?? ""
+    let dir = std.sys.Env.var("BSF_CONFIG_DIR") ?? ""
+    let lens = match load_dispatch_lens(config, root, dir) {
+        .Ok(loaded) => loaded,
+        .Err(err) => return err,
+    }
+    let resolved_target = resolve_target_org(call, root)
+    doctor(lens, resolved_target)
+}
+
 fn dispatch(
     mut provider: wug_vault.SessionProvider,
     mut cache: Identities,
@@ -231,21 +266,16 @@ fn dispatch(
 
     let config = call.options.lookup("--config") ?? ""
     let dir = std.sys.Env.var("BSF_CONFIG_DIR") ?? ""
-    let lens = sfdc_project.load_lens(config, root, dir) catch {
-        error => {
-            if error.line > 0 {
-                let file_hint: Option<str> = if !config.is_empty() { try std.path.file_name(config) } else { .Some("bloodforce.toml") }
-                return issue_with_span(2, error.code(), .{ file: file_hint, line: error.line, col: if error.col > 0 { error.col } else { 1 } })
-            }
-            return issue(2, error.code())
-        }
+    let lens = match load_dispatch_lens(config, root, dir) {
+        .Ok(loaded) => loaded,
+        .Err(err) => return err,
     }
     if lens_required_env() && !lens.has_source && call.spec.name != "doctor" {
         return issue(4, "E_LENS_REQUIRED")
     }
     let resolved_target = resolve_target_org(call, root)
     if call.spec.name == "doctor" && !call.switches.contains("--probe") {
-        return doctor(lens, root, .Some(call.clone()))
+        return doctor(lens, resolved_target)
     }
     // Resolve effective target BEFORE code_handoff so HANDOFF_TO_SF binds `--target-org <alias>`
     // when known and never emits an untargeted `sf project deploy start`.

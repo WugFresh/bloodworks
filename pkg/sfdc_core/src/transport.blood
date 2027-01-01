@@ -45,34 +45,44 @@ pub fn resolve_host_binary(name: str, env_override: str) -> Option<str>
     let os = std.os.target()
     if os is .Wasm { return .None }
     let flavor = if os is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
-    let cwd_real = std.sys.Fs.resolve(".") ?? ""
     if !env_override.is_empty() {
         if std.sys.Env.var(env_override) is .Some(explicit) {
             if !executable_regular(explicit, os) { return .None }
             if (try std.path.parent_in(flavor, explicit)) is .Ok(parent) {
+                let cwd_real = std.sys.Fs.resolve(".") ?? ""
                 if same_directory(parent, cwd_real, os) { return .None }
             }
             return .Some(explicit)
         }
     }
-    let path_var = std.sys.Env.var("PATH") ?? ""
+    let path_var = std.sys.Env.var("PATH") ?? (if os is .Windows { std.sys.Env.var("Path") ?? "" } else { "" })
     let sep = if os is .Windows { ";" } else { ":" }
     let names = candidate_names(name, os)
+    let seen = Set.new<str>()
+    let cwd_loaded = false
+    let cwd_real = ""
     for raw_dir in path_var.split(sep) {
         if raw_dir.is_empty() || raw_dir == "." || raw_dir == ".." { continue }
         if !std.path.is_abs_in(flavor, raw_dir) { continue }
         if raw_dir.replace("\\", "/").split("/").contains("..") { continue }
-        if same_directory(raw_dir, cwd_real, os) { continue }
+        let dedup_key = if os is .Windows { std.text.ascii_lower_str(raw_dir.replace("/", "\\")) } else { raw_dir.clone() }
+        if !seen.insert(dedup_key) { continue }
         for candidate_name in names {
             let candidate = std.path.join_in(flavor, raw_dir, candidate_name)
-            if executable_regular(candidate, os) { return .Some(candidate) }
+            if executable_regular(candidate, os) {
+                if !cwd_loaded { cwd_real = std.sys.Fs.resolve(".") ?? ""; cwd_loaded = true }
+                if !same_directory(raw_dir, cwd_real, os) { return .Some(candidate) }
+                break
+            }
         }
     }
     if os is .Windows && name == "curl" {
         let sys_root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
-        let sys32_curl = std.path.join_in(.Windows, sys_root, "System32\\curl.exe")
-        if executable_regular(sys32_curl, os) && !same_directory(std.path.join_in(.Windows, sys_root, "System32"), cwd_real, os) {
-            return .Some(sys32_curl)
+        let sys32_dir = std.path.join_in(.Windows, sys_root, "System32")
+        let sys32_curl = std.path.join_in(.Windows, sys32_dir, "curl.exe")
+        if executable_regular(sys32_curl, os) {
+            if !cwd_loaded { cwd_real = std.sys.Fs.resolve(".") ?? "" }
+            if !same_directory(sys32_dir, cwd_real, os) { return .Some(sys32_curl) }
         }
     }
     .None
