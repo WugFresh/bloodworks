@@ -1,51 +1,73 @@
 # Bloodforce security boundaries
 
-Use disposable test orgs and synthetic data. Blood 0.0.30 and its AWS-LC
-crypto and TLS bindings are experimental, pre-audit software. Native TLS
-requires TLS 1.3. The optional curl backend uses a separate system trust
-store and process. Neither path makes this a production credential manager.
-Windows support is experimental.
+Bloodforce (`bsf`) transmits zero telemetry and connects exclusively to your
+configured Salesforce org over HTTPS. Native transport uses TLS 1.3 through
+`crypto.awslc` and `tls.awslc` (AWS-LC). When TLS 1.2 or an HTTPS proxy is
+required, set `BSF_TRANSPORT=curl` to use your system `curl` executable and OS
+trust store. Both paths validate Salesforce origins, reject HTTP redirects, and
+keep credentials out of command-line arguments.
 
-Run the executable, `sf`, `curl`, and the optional Linux Secret Service only
-on a trusted host. Keep the project, local cache, PATH and environment under
-your control. No secret belongs in arguments, configuration, SQLite or a
-report. File inputs require a private regular file for credentials. Explicit
-credential buffers are wiped after use; this is not a guarantee that every
-copy in a library, child process, OS buffer or crash dump is erased.
+Run `bsf`, `sf`, `curl`, and any OS credential helper only on a trusted host.
+Keep the project directory, local cache, `PATH`, and environment variables
+under your control. Never place credentials in command-line arguments,
+`bloodforce.toml`, SQLite, or bug reports. Explicit file inputs require a
+private regular file (`0600` on POSIX). Credential buffers are zeroized after
+use; this does not guarantee erasure of copies held by child processes, OS
+buffers, or crash dumps.
 
-`bsf` does not edit Salesforce CLI state. The bridge delegates authentication
-to `sf`, which controls its own state. When display redacts the token, the
-second command targets the validated username, not a mutable alias or
-default. Both commands capture stdout in memory, discard stderr and reject
-timeouts, process failures and ambiguous results. Linux keyring persistence is opt-in;
-entries have a maximum 90-minute reuse interval, not a remote revocation
-guarantee. Treat the host environment as authority. The server does not
-accept credentials, file input flags or config overrides from MCP clients.
-It can read Apex source paths in the selected project. Never expose stdio
-to an untrusted client. Use a read-only org policy and least-privileged
-Salesforce principal when granting an agent access.
+## Session delegation & MCP boundary
 
-Identity metadata is separate from credential storage. The CLI checks for
-a private `0700` directory and a single-link `0600` SQLite file before
-reuse; otherwise it verifies live. MCP reuses only in memory. HMAC-SHA-256
-tags bind the origin and access session to the verified org, tier, version,
-optional principal and original timestamp. Treat this local metadata as
-sensitive. Hits do not extend the five-minute lifetime. A cached read does
-not prove current authorization: use `--refresh` to force verification.
-Unauthorized responses trigger eviction; local storage failures may prevent
-deletion. No cache hit authorizes a write. The transport rechecks the org
-and applies the host firewall before every mutation, including anonymous Apex.
+`bsf` never edits or reads `sf` credential files directly. The session bridge
+delegates authentication to `sf`, which owns its refresh lifecycle. When
+`sf org display` redacts the access token, the fallback lookup targets the
+validated username rather than a mutable alias or default. Both subprocess
+calls capture `stdout` in memory under an OS lock, discard `stderr`, and fail
+closed on timeouts or ambiguous output. Optional Linux Secret Service caching
+(`BSF_SESSION_CACHE=keyring`) reuses short-lived access sessions for up to 90
+minutes.
 
-The write firewall is a guardrail, not a sandbox against an actor who can
-change the host environment, edit policy files or invoke other programs.
-Treat queries, logs, metadata and diagnostics as potentially sensitive and
-untrusted. Only `next` contains template-built suggestions; review them
-before execution. `sf` handoffs are never executed by Bloodforce and are
-outside its firewall. Rollback cannot undo external effects. Reconcile
-ambiguous sends with the org rather than retrying them automatically.
+Treat the host environment as the security authority. `bsf mcp` never accepts
+target overrides, credential flags, file-input flags, or config-path overrides
+from MCP tool callers. It can read project-relative Apex source files inside
+the workspace. Only connect `bsf mcp` to trusted local MCP hosts, and prefer
+least-privileged Salesforce principals or `read_only = true` org policies when
+appropriate.
+
+## Local caches & the org write firewall
+
+Identity verification metadata is stored separately from credentials and holds
+no bearer tokens. On POSIX hosts with private `0700` / single-link `0600`
+modes, the CLI caches HMAC-SHA-256-sealed `(origin, org, tier, user, version)`
+bindings for up to five minutes; `bsf mcp` keeps the binding in memory only.
+Use `--refresh` to force live re-verification; `401` and `403` responses evict
+cached bindings.
+
+Cached metadata never authorizes a mutation. Before every write, Tooling
+compile check, or anonymous Apex call, `bsf` verifies the target org's
+`Organization` record (`Id` and `IsSandbox`) live against Salesforce:
+
+- **Sandboxes & Scratch Orgs (`IsSandbox = true`):** Writes are permitted unless
+  vetoed by `read_only = true` in `bloodforce.toml`.
+- **Production & Developer Edition (`IsSandbox = false`):** Reads work by
+  default; writes are blocked (`E_PROD_WRITE_BLOCKED`) unless the host
+  environment explicitly sets `BSF_PROD_WRITES=allow:<18-char-org-id>` for that
+  exact 18-character Org ID. Neither flags nor `BSF_PROD_WRITES` can override
+  `read_only = true` or `allow_anonymous_apex = false` in `bloodforce.toml`.
+
+The write firewall prevents accidental agent or human writes; it is not an OS
+sandbox against a local process that can modify environment variables, edit
+local config files, or invoke `sf` directly. Treat org records, debug logs, and
+schema metadata as untrusted data. Only `error.next` contains template-built
+command suggestions; `HANDOFF_TO_SF` commands are never executed automatically
+by `bsf`. Savepoint rollback (`--rollback`) does not undo external callouts or
+platform side effects outside database transactions. On `OUTCOME_UNKNOWN` (exit
+`77`), reconcile the recorded `intentId` in the local `intents` directory
+against the org rather than replaying a mutation blindly.
 
 ## Private vulnerability reporting
 
 [Report a vulnerability privately](https://github.com/WugFresh/bloodworks/security/advisories/new)
-through GitHub. Never use public issues for suspected security defects.
-Include a synthetic reproducer, platform and version; omit credentials and org data.
+through GitHub Security Advisories. Do not open public issues for suspected
+security vulnerabilities. Include the platform, `bsf` version, and a minimal
+synthetic reproducer — never include live credentials, session tokens, or
+customer PII in a report.

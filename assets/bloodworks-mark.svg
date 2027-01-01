@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="bloodworks mark">
+  <defs>
+    <linearGradient id="bw-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#131620"/>
+      <stop offset="100%" stop-color="#090B10"/>
+    </linearGradient>
+    <radialGradient id="bw-glow" cx="50%" cy="54%" r="48%">
+      <stop offset="0%" stop-color="#E11D48" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#E11D48" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bw-f-tl" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FF3B5C"/>
+      <stop offset="100%" stop-color="#E11D48"/>
+    </linearGradient>
+    <linearGradient id="bw-f-tr" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#E11D48"/>
+      <stop offset="100%" stop-color="#9F1239"/>
+    </linearGradient>
+    <linearGradient id="bw-f-bl" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="100%" stop-color="#881337"/>
+    </linearGradient>
+    <linearGradient id="bw-f-br" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#881337"/>
+      <stop offset="100%" stop-color="#4C0519"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Obsidian container -->
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bw-bg)" stroke="#252936" stroke-width="2"/>
+  <rect x="16" y="16" width="224" height="224" rx="44" fill="url(#bw-glow)"/>
+
+  <!-- Precision telemetry corner ticks -->
+  <path d="M40 28 H28 V40 M216 28 H228 V40 M40 228 H28 V216 M216 228 H228 V216" fill="none" stroke="#303646" stroke-width="2" stroke-linecap="square"/>
+  <circle cx="128" cy="22" r="2" fill="#E11D48"/>
+
+  <!-- Faceted crimson drop -->
+  <path d="M128 36 L80 98 L62 148 L128 134 Z" fill="url(#bw-f-tl)"/>
+  <path d="M128 36 L176 98 L194 148 L128 134 Z" fill="url(#bw-f-tr)"/>
+  <path d="M62 148 L84 194 L128 220 L128 134 Z" fill="url(#bw-f-bl)"/>
+  <path d="M194 148 L172 194 L128 220 L128 134 Z" fill="url(#bw-f-br)"/>
+
+  <!-- Facet edge highlights -->
+  <path d="M128 36 L176 98 L194 148 L172 194 L128 220 L84 194 L62 148 L80 98 Z" fill="none" stroke="#FF4D6D" stroke-opacity="0.35" stroke-width="1.5" stroke-linejoin="miter"/>
+  <path d="M128 36 V100" stroke="#FFE4E6" stroke-opacity="0.4" stroke-width="1.5"/>
+
+  <!-- Obsidian inner plate for ultra-crisp glyph contrast -->
+  <path d="M84 114 L128 96 L172 114 L178 164 L128 192 L78 164 Z" fill="#0B0D14" fill-opacity="0.72" stroke="#FB7185" stroke-opacity="0.28" stroke-width="1.2"/>
+
+  <!-- Terminal chevron + precision bolt bar (>_) -->
+  <path d="M95 120 L131 144 L95 168 V153 L110 144 L95 135 Z" fill="#FFF1F2"/>
+  <rect x="133" y="155" width="28" height="12" rx="1.5" fill="#FF3B5C"/>
+</svg>
