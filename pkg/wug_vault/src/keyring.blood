@@ -1,16 +1,41 @@
 namespace wug_vault
 
-// Linux Secret Service only. No PATH search, shell, plaintext backup or
-// fallback to a different store when a collection is locked or unavailable.
+// Cross-platform OS session store (`BSF_SESSION_CACHE=auto` default, `none` to disable,
+// `keyring` explicit alias):
+// - Linux: `/usr/bin/secret-tool` (D-Bus Secret Service)
+// - macOS: `/usr/bin/security` (`bsf-session-v1`, interactive `-i` stdin store)
+// - Windows: CurrentUser DPAPI under `%LOCALAPPDATA%\Bloodforce\sessions\` (owner-only DACL)
+// Never falls back to plaintext files when a host backend is unavailable.
+pub fn session_cache_mode() -> str needs { std.sys.Env } {
+    let raw = std.sys.Env.var("BSF_SESSION_CACHE") ?? "auto"
+    if raw == "auto" || raw == "none" || raw == "keyring" { return raw }
+    "invalid"
+}
+
 pub fn keyring_enabled() -> bool needs { std.sys.Env } {
-    std.os.linux() && std.sys.Env.var("BSF_SESSION_CACHE") == .Some("keyring")
+    match std.sys.Env.var("BSF_SESSION_CACHE") {
+        .Some("none") => false,
+        .Some("keyring") => std.os.linux() || std.os.macos() || std.os.windows(),
+        .None | .Some("auto") => {
+            if std.os.linux() {
+                std.sys.Env.var_non_empty("DBUS_SESSION_BUS_ADDRESS").is_some()
+            } else if std.os.macos() {
+                std.sys.home_dir().is_some()
+            } else if std.os.windows() {
+                std.sys.Env.var_non_empty("LOCALAPPDATA").is_some() || std.sys.home_dir().is_some()
+            } else {
+                false
+            }
+        },
+        .Some(_) => false
+    }
 }
 
 pub fn keyring_alias(target: str) -> bool {
     valid_target(target) && !target.contains("@")
 }
 
-priv const RECORD_LIMIT: u64 = MAX_TOKEN + 320
+priv const RECORD_LIMIT: u64 = MAX_TOKEN + 512
 
 priv fn ring_command(action: str, target: str) -> std.sys.Command {
     let cmd = std.sys.command("/usr/bin/secret-tool")
@@ -25,9 +50,43 @@ priv fn ring_command(action: str, target: str) -> std.sys.Command {
     cmd
 }
 
+priv fn macos_security_command(action: str, key: str) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/security")
+    if action == "lookup" {
+        for part in ["find-generic-password", "-s", "bsf-session-v1", "-a", key.clone(), "-w"] {
+            std.sys.arg(mut cmd, part)
+        }
+    } else if action == "store" {
+        // Interactive stdin mode (`-i`) keeps the session payload off process argv.
+        std.sys.arg(mut cmd, "-i")
+        cmd.stdout = .Null
+    } else {
+        for part in ["delete-generic-password", "-s", "bsf-session-v1", "-a", key.clone()] {
+            std.sys.arg(mut cmd, part)
+        }
+        cmd.stdout = .Null
+    }
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    cmd
+}
+
+priv fn macos_store_stdin(key: str, entry: KeyringEntry) -> std.bytes.Bytes {
+    let payload = ring_payload(entry)
+    let line = std.bytes.Bytes.with_capacity(payload.len() + key.len() + 64)
+    line.push_str("add-generic-password -U -s bsf-session-v1 -a ")
+    line.push_str(key)
+    line.push_str(" -w ")
+    for i in 0..payload.len() { line.push_byte(payload.byte(i)) }
+    line.push_byte(10)
+    payload.zeroize()
+    line
+}
+
 priv fn valid_record(target: str, entry: KeyringEntry) -> bool {
     if !keyring_alias(target) || !valid_org(entry.org_id) || !valid_origin(entry.instance_url)
         || !valid_version(entry.api_version) || entry.expires_at <= 0
+        || (!entry.username.is_empty() && !valid_target(entry.username))
         || !valid_token(entry.access_token.expose(), entry.org_id) { return false }
     if valid_org(target) && target[0..15] != entry.org_id[0..15] { return false }
     let host = entry.instance_url[8..entry.instance_url.len()].clone()
@@ -39,11 +98,16 @@ priv fn valid_record(target: str, entry: KeyringEntry) -> bool {
     true
 }
 
-// All five validated fields exclude '|', CR and LF. Reserve up front and
-// append the token last, without interpolation or an unwiped temporary.
+// Validated fields exclude '|', whitespace, quotes, CR and LF. Reserve up front
+// and append the token last, without interpolation or an unwiped temporary.
 priv fn ring_payload(entry: KeyringEntry) -> std.bytes.Bytes {
     let data = std.bytes.Bytes.with_capacity(RECORD_LIMIT)
-    data.push_str("${entry.org_id}|${entry.instance_url}|${entry.api_version}|${entry.expires_at}|")
+    if entry.username.is_empty() && !entry.jwt {
+        data.push_str("${entry.org_id}|${entry.instance_url}|${entry.api_version}|${entry.expires_at}|")
+    } else {
+        let mode = if entry.jwt { "jwt" } else { "sf" }
+        data.push_str("${entry.org_id}|${entry.instance_url}|${entry.api_version}|${entry.expires_at}|$mode|${entry.username}|")
+    }
     data.push_str(entry.access_token.expose())
     data
 }
@@ -51,19 +115,35 @@ priv fn ring_payload(entry: KeyringEntry) -> std.bytes.Bytes {
 priv fn decode_record(target: str, data: str) -> Option<KeyringEntry> {
     if data.len() > RECORD_LIMIT { return .None }
     let end = data.len()
-    if data.ends_with("\n") { end -= 1 }
+    if end > 0 && data.byte(end - 1) == 10 {
+        end -= 1
+        if end > 0 && data.byte(end - 1) == 13 { end -= 1 }
+    }
     decode_payload(target, data[0..end])
 }
 
 priv fn decode_payload(target: str, data: str) -> Option<KeyringEntry> {
     let parts = data.split_views("|")
-    if parts.len() != 5 { return .None }
+    if parts.len() != 5 && parts.len() != 7 { return .None }
     let expiry = std.num.parse_i64(parts[3]) ?? return .None
     if parts[3] != "$expiry" { return .None }
+    let jwt = false
+    let username = ""
+    let token_idx: u64 = 4
+    if parts.len() == 7 {
+        if parts[4] == "jwt" {
+            jwt = true
+        } else if parts[4] != "sf" {
+            return .None
+        }
+        username = parts[5].to_owned()
+        token_idx = 6
+    }
     let entry = KeyringEntry {
         org_id: parts[0].to_owned(), instance_url: parts[1].to_owned(),
         api_version: parts[2].to_owned(), expires_at: expiry,
-        access_token: std.Redacted.new(parts[4].to_owned())
+        username, jwt,
+        access_token: std.Redacted.new(parts[token_idx].to_owned())
     }
     if !valid_record(target, entry) {
         wipe_header(move entry.access_token)
@@ -83,29 +163,65 @@ priv fn ring_lookup(target: str, move out: std.sys.BytesOutput) -> Option<Keyrin
     decode_record(target, data)
 }
 
-pub layer SystemKeyring: Keyring needs { std.sys.Env, std.sys.Process } {
+pub layer SystemKeyring: Keyring needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     fn load(target: str) -> Option<KeyringEntry> {
         if !keyring_enabled() || !keyring_alias(target) { return .None }
-        let out = std.sys.run_bytes(ring_command("lookup", target), RECORD_LIMIT) ?? return .None
-        ring_lookup(target, move out)
+        if std.os.linux() {
+            let out = std.sys.run_bytes(ring_command("lookup", target), RECORD_LIMIT) ?? return .None
+            return ring_lookup(target, move out)
+        }
+        if std.os.macos() {
+            let out = std.sys.run_bytes(macos_security_command("lookup", target), RECORD_LIMIT) ?? return .None
+            return ring_lookup(target, move out)
+        }
+        if std.os.windows() {
+            return win_dpapi_load(target)
+        }
+        .None
     }
 
     fn store(target: str, entry: KeyringEntry) {
         if !keyring_enabled() || !valid_record(target, entry) { return }
-        let child = std.sys.spawn_stdin(ring_command("store", target)) ?? return
-        let data = ring_payload(entry)
-        let sent = try child.write_all(data)
-        data.zeroize()
-        if sent.is_err() { child.abort(); return }
-        // The Keyring hook is best effort; explicit logins verify by readback.
-        let _ = child.close_exit() ?? return
+        if std.os.linux() {
+            let child = std.sys.spawn_stdin(ring_command("store", target)) ?? return
+            let data = ring_payload(entry)
+            let sent = try child.write_all(data)
+            data.zeroize()
+            if sent.is_err() { child.abort(); return }
+            let _ = child.close_exit() ?? return
+            return
+        }
+        if std.os.macos() {
+            let child = std.sys.spawn_stdin(macos_security_command("store", target)) ?? return
+            let data = macos_store_stdin(target, entry)
+            let sent = try child.write_all(data)
+            data.zeroize()
+            if sent.is_err() { child.abort(); return }
+            let _ = child.close_exit() ?? return
+            return
+        }
+        if std.os.windows() {
+            win_dpapi_store(target, entry)
+        }
     }
 
     fn remove(target: str) {
         if !keyring_enabled() || !keyring_alias(target) { return }
-        let out = std.sys.Process.run_status(ring_command("clear", target)) ?? return
-        out.stdout.zeroize()
-        out.stderr.zeroize()
+        if std.os.linux() {
+            let out = std.sys.Process.run_status(ring_command("clear", target)) ?? return
+            out.stdout.zeroize()
+            out.stderr.zeroize()
+            return
+        }
+        if std.os.macos() {
+            let out = std.sys.Process.run_status(macos_security_command("delete", target)) ?? return
+            out.stdout.zeroize()
+            out.stderr.zeroize()
+            return
+        }
+        if std.os.windows() {
+            win_dpapi_remove(target)
+        }
     }
 }
 
@@ -120,9 +236,10 @@ pub fn persist_session(target: str, lock_dir: str, move s: Session)
     if !valid_org(s.org_id) || !matches_target(target, s) || !valid_token(s.token.expose(), s.org_id) {
         fail .InvalidSession
     }
-    if !std.path.is_abs(lock_dir) { fail .LockUnavailable }
+    let flavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, lock_dir) { fail .LockUnavailable }
     std.sys.Fs.make_dir_all(lock_dir) catch { _ => fail .LockUnavailable }
-    let path = std.path.join(lock_dir, "auth-$target")
+    let path = std.path.join_in(flavor, lock_dir, "auth-$target")
     let guard = std.sys.Fs.lock_path_within(path, std.time.seconds(35)) catch {
         _ => fail .LockUnavailable
     }
@@ -130,14 +247,15 @@ pub fn persist_session(target: str, lock_dir: str, move s: Session)
     let now = std.sys.Clock.wall().ns
     if now < 0 || now > std.i64.MAX - MAX_TTL_NS { fail .Unauthorized }
     let previous: i64 = -1
-    if keyring_hit(target, -1, now) is .Some(old) {
-        previous = old.session.generation
-        old.session.wipe()
+    if Keyring.load(target) is .Some(existing) {
+        if fresh(existing.expires_at, now) { previous = existing.expires_at }
+        wipe_header(move existing.access_token)
     }
     if previous >= now + MAX_TTL_NS { fail .Unauthorized }
     s.generation = std.num.max(now + MAX_TTL_NS - 1_000_000, previous + 1)
+    s.jwt_only = true
     save(target, mut s)
-    let .Some(check) = keyring_hit(target, previous, std.sys.Clock.wall().ns) else { fail .Unauthorized }
+    let .Some(check) = keyring_hit_entry(target, previous, std.sys.Clock.wall().ns) else { fail .Unauthorized }
     defer check.session.wipe()
     if check.session.generation != s.generation || check.session.org_id != s.org_id
         || check.session.instance_url != s.instance_url || check.session.api_version != s.api_version

@@ -4,7 +4,28 @@ namespace wug_cli
 pub enum EffectClass { Read, CheckOnly, MutateData, MutateCodeOrExec }
 
 @derive(Copy, Eq)
-pub enum Format { Auto, Compact, Json, Jsonl }
+pub enum JsonHelpStyle {
+    Pretty,
+    PrettyAscii,
+    Compact,
+    CompactAscii,
+}
+
+@derive(Copy, Eq)
+pub enum Format {
+    Auto,
+    Compact,
+    Json,
+    Jsonl,
+    JsonlBounded,
+    AutoAscii,
+    CompactAscii,
+    JsonAscii,
+    JsonlAscii,
+    JsonlBoundedAscii,
+    HelpText { index: u8, ascii: bool },
+    HelpJson { index: u8, style: JsonHelpStyle },
+}
 
 priv fn output_flags() -> Vec<(str, Format)> {
     [("--compact", .Compact), ("--json", .Json), ("--jsonl", .Jsonl)]
@@ -62,6 +83,8 @@ pub fn catalog() -> Vec<CommandSpec> {
     let formats = output_flags()
     for spec in mut commands {
         for flag in formats { spec.switches.push(flag.0.clone()) }
+        spec.switches.push("--ascii")
+        spec.switches.push("--allow-truncated")
         if spec.tool.is_some() {
             spec.options.push("--target-org")
             spec.options.push("--config")

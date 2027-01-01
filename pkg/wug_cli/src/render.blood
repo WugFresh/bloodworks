@@ -1,5 +1,22 @@
 namespace wug_cli
 
+/// Escape all non-ASCII UTF-16 code units (`>= U+0080`) as lowercase `\uXXXX`
+/// (including surrogate pairs for astral codepoints) so output is pure 7-bit ASCII.
+pub fn escape_json_ascii(raw: str) -> str {
+    if raw.is_ascii() { return raw.clone() }
+    let units = std.utf16.utf8_to_utf16(raw)
+    let out = std.bytes.Bytes.with_capacity(units.len() * 2)
+    for unit in units {
+        if unit < 128 {
+            out.push_byte(unit.to_u8())
+        } else {
+            out.push_str("\\u")
+            out.push_hex(unit.to_u64(), 4, .Lower)
+        }
+    }
+    out.to_str_range(0, out.len()) ?? raw.clone()
+}
+
 /// Only treat a complete, rectangular set of tuples as a query result.
 /// Never zip mismatched rows or overwrite duplicate column names.
 @derive(std.Json)
@@ -22,11 +39,45 @@ priv fn grid(data: std.json.Value) -> Option<Grid> {
     .Some(result)
 }
 
+/// Refuse silent truncation on unbounded `--jsonl` unless `--limit` or `--allow-truncated` was passed.
+priv fn jsonl_truncation_failure(response: Response, ascii: bool) -> Option<str> {
+    let .Ok(parsed) = try std.json.decode<Success>(response.json) else { return .None }
+    let trunc = parsed.meta.truncated
+    let trunc_sub = parsed.meta.truncated_subqueries
+    if !trunc && !trunc_sub { return .None }
+    let message = if trunc && trunc_sub {
+        "JSONL output is incomplete because outer rows and child subqueries were truncated; pass --cursor, --limit, or --allow-truncated"
+    } else if trunc_sub {
+        "JSONL output is incomplete because child subqueries were truncated; pass --limit or --allow-truncated"
+    } else {
+        "JSONL output is incomplete because results were truncated; pass --cursor, --limit, or --allow-truncated"
+    }
+    let err = Details {
+        code: "E_JSONL_TRUNCATED",
+        sf_code: .None,
+        message,
+        retryable: false,
+        span: .None,
+        did_you_mean: [],
+        next: [],
+        details: .None,
+    }
+    let line = std.json.encode(Failure { org: parsed.org, error: move err, meta: parsed.meta })
+    if ascii { return .Some("${escape_json_ascii(line)}\n") }
+    .Some("$line\n")
+}
+
 /// One JSON value per record. Restore tuple column names so each line is
 /// independently usable. Errors use the original compact failure envelope.
-priv fn json_lines(response: Response) -> str {
-    let .Ok(root) = try std.json.Value.parse(response.json) else { return "${response.json}\n" }
-    let .Some(data) = root.get_view("data") else { return "${response.json}\n" }
+priv fn json_lines(response: Response, ascii: bool) -> str {
+    let .Ok(root) = try std.json.Value.parse(response.json) else {
+        let fallback = if ascii { escape_json_ascii(response.json) } else { response.json.clone() }
+        return "$fallback\n"
+    }
+    let .Some(data) = root.get_view("data") else {
+        let fallback = if ascii { escape_json_ascii(response.json) } else { response.json.clone() }
+        return "$fallback\n"
+    }
     let out = ""
     if grid(data) is .Some(result) {
         for row in result.rows {
@@ -34,12 +85,20 @@ priv fn json_lines(response: Response) -> str {
             for i in 0..result.cols.len() {
                 record.insert(result.cols[i].clone(), row[i].clone())
             }
-            out.push("${std.json.encode(record)}\n")
+            let encoded = std.json.encode(record)
+            let line = if ascii { escape_json_ascii(encoded) } else { move encoded }
+            out.push("$line\n")
         }
     } else if data is .List { items } {
-        for i in 0..items.len() { out.push("${items.get(i).encode()}\n") }
+        for i in 0..items.len() {
+            let encoded = items.get(i).encode()
+            let line = if ascii { escape_json_ascii(encoded) } else { move encoded }
+            out.push("$line\n")
+        }
     } else {
-        out.push("${data.encode()}\n")
+        let encoded = data.encode()
+        let line = if ascii { escape_json_ascii(encoded) } else { move encoded }
+        out.push("$line\n")
     }
     out
 }
@@ -112,10 +171,16 @@ priv fn table_rows(value: std.json.Value) -> Vec<Vec<str>> {
     rows
 }
 
-priv fn human_table(response: Response) -> str {
-    let .Ok(root) = try std.json.Value.parse(response.json) else { return "${response.json}\n" }
+priv fn human_table(response: Response, ascii: bool) -> str {
+    let .Ok(root) = try std.json.Value.parse(response.json) else {
+        let raw = if ascii { escape_json_ascii(response.json) } else { response.json.clone() }
+        return "$raw\n"
+    }
     let key = if response.status == 0 { "data" } else { "error" }
-    let .Some(value) = root.get_view(key) else { return "${response.json}\n" }
+    let .Some(value) = root.get_view(key) else {
+        let raw = if ascii { escape_json_ascii(response.json) } else { response.json.clone() }
+        return "$raw\n"
+    }
     let rows = table_rows(value)
     let widths = std.text.column_widths(rows)
     let out = ""
@@ -133,6 +198,10 @@ priv fn human_table(response: Response) -> str {
         if (meta.get("truncated") ?? .Null) == .Bool(true) {
             out.push("Results truncated\n")
         }
+        if (meta.get("truncatedSubqueries") ?? .Null) == .Bool(true) {
+            out.push("Child subqueries truncated\n")
+        }
     }
+    if ascii { return escape_json_ascii(out) }
     out
 }

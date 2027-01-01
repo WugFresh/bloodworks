@@ -148,13 +148,34 @@ pub fn Response.emit(response: Response, format: Format) -> u8
     needs { std.sys.Stdio }
     fails { std.sys.IoError }
 {
-    let interactive = format == .Auto && std.sys.Stdio.is_tty(1)
+    let interactive = (format == .Auto || format == .AutoAscii) && std.sys.Stdio.is_tty(1)
+    if (format == .Jsonl || format == .JsonlAscii) && response.status == 0 {
+        let ascii = format == .JsonlAscii
+        if jsonl_truncation_failure(response, ascii) is .Some(err_line) {
+            std.sys.Stdio.write_out(err_line)?
+            return FailureKind.Partial.exit_code()
+        }
+    }
+    let status = match format {
+        .HelpText { .. } | .HelpJson { .. } => 0,
+        _ => response.status,
+    }
     let text = match format {
-        .Auto if interactive => human_table(response),
+        .HelpText { index, ascii } => render_help_by_index(index, ascii),
+        .HelpJson { index, style } => render_help_json_by_index(index, style),
+        .Auto if interactive => human_table(response, false),
+        .AutoAscii if interactive => human_table(response, true),
         .Json => "${std.json.format_pretty(response.json) ?? response.json.clone()}\n",
-        .Jsonl if response.status == 0 => json_lines(response),
-        .Compact | .Auto | .Jsonl => "${response.json}\n",
+        .JsonAscii => {
+            let pretty = std.json.format_pretty_with(response.json, .{ escape_non_ascii: true })
+                ?? escape_json_ascii(response.json)
+            "$pretty\n"
+        },
+        .Jsonl | .JsonlBounded if response.status == 0 => json_lines(response, false),
+        .JsonlAscii | .JsonlBoundedAscii if response.status == 0 => json_lines(response, true),
+        .CompactAscii | .AutoAscii | .JsonlAscii | .JsonlBoundedAscii => "${escape_json_ascii(response.json)}\n",
+        .Compact | .Auto | .Jsonl | .JsonlBounded => "${response.json}\n",
     }
     std.sys.Stdio.write_out(text)?
-    response.status
+    status
 }

@@ -28,14 +28,34 @@ test "org prefix must match; no header injection or redacted placeholders" {
     assert !valid_origin("https://example.test@other.test")
 }
 
-test "reject secret arguments without rejecting token stdin" {
+test "reject contiguous session tokens in argv while allowing SOQL not-equal with 00D substrings" {
+    reject_secret_args([
+        "q",
+        "SELECT Id FROM Case WHERE AccountId='0015e00000DxYz1AAF' AND Status != 'Closed'",
+        "--target-org",
+        "dev"
+    ])?
+    reject_secret_args([
+        "q",
+        "SELECT Id FROM Organization WHERE Id != '$TEST_ORG' AND Name != '00D'"
+    ])?
     reject_secret_args(["ctx", "--token-stdin", "--target-org", "dev"])?
+    let tok15 = std.text.concat(TEST_ORG[0..15], "!AQ8.ex")
+    let tok18 = std.text.concat(TEST_ORG, "!AQ8_ex")
+    let lower15 = std.text.concat("00d000000000001", "!aq8.ex")
     for bad in ["--access-token", "--TOKEN=x", "--sfdx-auth-url", "--token-stdin=x",
-        "force://invalid", "Bearer example", "--refresh-token=x", "00D!example"] {
+        "--private-key", "--jwt-key=secret", "force://invalid", "Bearer example",
+        "--refresh-token=x", tok15, tok18, lower15, "sid=$tok15"] {
         let result = try reject_secret_args([bad.clone()])
         assert result is .Err(.SecretInArgv)
     }
     assert VaultError.SecretInArgv.code() == "E_SECRET_IN_ARGV"
+    assert VaultError.SfNotFound.code() == "E_SF_NOT_FOUND"
+    assert VaultError.SfAuthRequired.code() == "E_SF_AUTH_REQUIRED"
+    assert VaultError.SfTimeout.code() == "E_SF_TIMEOUT"
+    assert VaultError.SfNotFound.message().contains("BSF_SF_BIN")
+    assert VaultError.SfAuthRequired.message().contains("sf org list")
+    assert VaultError.SfTimeout.message().contains("BSF_SF_TIMEOUT_MS")
 }
 
 test "arbitrary control bytes are never accepted inside bearer credentials" {
@@ -48,7 +68,7 @@ test "arbitrary control bytes are never accepted inside bearer credentials" {
     }
 }
 
-layer InputHarness = { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs }
+layer InputHarness = { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, FakeSf }
 
 test "process argv refusal precedes all input and does not consume stdin" {
     provide { InputHarness } {
@@ -97,13 +117,30 @@ test "opaque CI input, malformed and oversized inputs" {
     }
 }
 
-test "file must be regular and exactly owner read/write" {
+test "file must be regular and owner-only on POSIX and Windows DACL parser" {
     assert private_regular(.File, 0o600)
     assert !private_regular(.Symlink, 0o600)
     assert !private_regular(.Dir, 0o600)
     for mode in [0u16, 0o400u16, 0o640u16, 0o604u16, 0o700u16, 0o4600u16] {
         assert !private_regular(.File, mode)
     }
+    let sid = "S-1-5-21-111111-222222-333333-1001"
+    let .Some(owner) = win_parse_whoami_csv("\"HOST\\runner\",\"$sid\"\r\n") else { assert false; return }
+    assert owner.name == "HOST\\runner" && owner.sid == sid
+    let path = "C:\\Users\\Wug Fresh\\AppData\\Local\\tok.txt"
+    let good_acl = "$path NT AUTHORITY\\SYSTEM:(I)(F)\r\n  BUILTIN\\Administrators:(I)(F)\r\n  HOST\\runner:(I)(F)\r\n\r\nSuccessfully processed 1 files\r\n"
+    assert win_dacl_allows_only_owner(path, good_acl, owner) == .Some(true)
+    for world in ["Everyone:(I)(R)", "BUILTIN\\Users:(I)(RX)", "NT AUTHORITY\\Authenticated Users:(I)(M)",
+        "BUILTIN\\Guests:(R)", "S-1-5-21-111111-222222-333333-1002:(F)"] {
+        let bad_acl = "$path HOST\\runner:(F)\r\n  $world\r\n\r\nSuccessfully processed 1 files\r\n"
+        assert win_dacl_allows_only_owner(path, bad_acl, owner) == .Some(false)
+    }
+    let localized = "$path VORDEFINIERT\\Administratoren:(I)(F)\r\n  HOST\\runner:(I)(F)\r\n\r\n"
+    assert win_dacl_allows_only_owner(path, localized, owner) is .None
+    assert win_sid_acl_allows_only_owner("ME=$sid\r\nACE=Allow|S-1-5-18\r\nACE=Allow|S-1-5-32-544\r\nACE=Allow|$sid\r\n", sid)
+    assert !win_sid_acl_allows_only_owner("ME=$sid\r\nACE=Allow|$sid\r\nACE=Allow|S-1-1-0\r\n", sid)
+    assert !win_sid_acl_allows_only_owner("ME=$sid\r\nACE=Allow|$sid\r\nACE=Allow|S-1-5-11\r\n", sid)
+    assert !win_sid_acl_allows_only_owner("ME=$sid\r\nACE=Allow|$sid\r\nACE=Allow|S-1-5-32-545\r\n", sid)
     provide { InputHarness } {
         std.sys.Fs.write("in", std.bytes.of_str(sample()))?
         std.sys.Fs.symlink("in", "link")?

@@ -1,0 +1,254 @@
+namespace wug_cli
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct CommandHelpDoc {
+    name: str,
+    usage: str,
+    summary: str,
+    effect: EffectClass,
+    tool: Option<str>,
+    operands: Vec<str>,
+    @std.Json(omit_empty)
+    optional_operand: Option<str>,
+    variadic: bool,
+    options: Vec<str>,
+    aliases: Map<str, str>,
+    switches: Vec<str>,
+    example: str,
+}
+
+priv fn command_summary(name: str) -> (str, str) {
+    match name {
+        "help" => (
+            "List CLI commands or inspect a single command's flags and usage.",
+            "bsf help q --json"
+        ),
+        "doctor" => (
+            "Inspect local runtime, session cache, project config, and toolchain.",
+            "bsf doctor --json"
+        ),
+        "mcp" => (
+            "Run the stdio Model Context Protocol server for Bloodforce tools.",
+            "bsf mcp"
+        ),
+        "org login jwt" => (
+            "Authenticate a target org via OAuth 2.0 JWT bearer flow and cache the session.",
+            "bsf org login jwt --username user@example.com --client-id <id> --jwt-key-file key.der --alias dev --instance-url https://test.salesforce.com"
+        ),
+        "ctx" => (
+            "Show active org identity, API version, tier, and local project context.",
+            "bsf -o dev ctx --json"
+        ),
+        "org list" => (
+            "List authenticated Salesforce orgs or inspect a target org.",
+            "bsf org list --json"
+        ),
+        "org display" => (
+            "Display verified identity details for the resolved target org.",
+            "bsf -o dev org display --json"
+        ),
+        "org limits" => (
+            "Read daily API, storage, and async governor limits for the target org.",
+            "bsf -o dev org limits --json"
+        ),
+        "schema objects" => (
+            "List SObjects in the org schema with optional search or prefix filtering.",
+            "bsf -o dev schema objects --search Account --limit 25"
+        ),
+        "schema fields" => (
+            "List field definitions, types, and metadata for an SObject.",
+            "bsf -o dev schema fields Account --match Name"
+        ),
+        "schema field" => (
+            "Inspect full metadata and picklist values for one SObject field.",
+            "bsf -o dev schema field Account.Industry --json"
+        ),
+        "schema rels" => (
+            "List parent lookups and child relationships for an SObject.",
+            "bsf -o dev schema rels Opportunity --match Account"
+        ),
+        "schema path" => (
+            "Find relationship traversal paths between two SObjects.",
+            "bsf -o dev schema path Contact Account"
+        ),
+        "q" => (
+            "Execute a read-only SOQL query with bounded pagination.",
+            "bsf -o dev q \"SELECT Id, Name FROM Account LIMIT 10\""
+        ),
+        "data get" => (
+            "Fetch a single SObject record by Id.",
+            "bsf -o dev data get Account 001000000000001AAA"
+        ),
+        "data create" => (
+            "Create one or more SObject records from --file or --stdin JSON.",
+            "bsf -o dev data create Account -f record.json"
+        ),
+        "data update" => (
+            "Update one SObject record by Id or a batch from --file or --stdin JSON.",
+            "bsf -o dev data update Account 001000000000001AAA -f patch.json"
+        ),
+        "data upsert" => (
+            "Upsert SObject records by external Id field from --file or --stdin JSON.",
+            "bsf -o dev data upsert Account External_Id__c EXT-1 -f record.json"
+        ),
+        "data delete" => (
+            "Delete an SObject record by Id or a batch from --file or --stdin JSON.",
+            "bsf -o dev data delete Account 001000000000001AAA"
+        ),
+        "code check" => (
+            "Run check-only validation for Apex or Lightning source paths.",
+            "bsf -o dev code check force-app/main/default/classes/Example.cls"
+        ),
+        "code push" => (
+            "Deploy Apex or Lightning source paths to the target org.",
+            "bsf -o dev code push force-app/main/default/classes/Example.cls"
+        ),
+        "apex run" => (
+            "Execute anonymous Apex from --file or --stdin with optional rollback.",
+            "bsf -o dev apex run -f script.apex --rollback"
+        ),
+        "apex test" => (
+            "Run synchronous Apex tests by class or method name.",
+            "bsf -o dev apex test --tests ExampleTest"
+        ),
+        "apex logs" => (
+            "List recent Apex debug logs in the target org.",
+            "bsf -o dev apex logs --json"
+        ),
+        "apex log" => (
+            "Fetch the body of a specific Apex debug log by Id.",
+            "bsf -o dev apex log 07L000000000001AAA"
+        ),
+        _ => ("Run Bloodforce command.", "bsf help")
+    }
+}
+
+priv fn effect_label(effect: EffectClass) -> str {
+    match effect {
+        .Read => "read",
+        .CheckOnly => "check-only",
+        .MutateData => "mutate-data",
+        .MutateCodeOrExec => "mutate-code-or-exec",
+    }
+}
+
+priv fn build_usage(spec: CommandSpec) -> str {
+    let u = "bsf ${spec.name}"
+    for op in spec.operands { u.push(" <$op>") }
+    if spec.optional_operand is .Some(opt) { u.push(" [$opt]") }
+    if spec.variadic { u.push("...") }
+    u.push(" [options]")
+    u
+}
+
+priv fn build_help_doc(spec: CommandSpec) -> CommandHelpDoc {
+    let (summary, example) = command_summary(spec.name)
+    let aliases = Map.new<str, str>()
+    if spec.options.contains("--target-org") { aliases.insert("-o", "--target-org") }
+    if spec.options.contains("--file") { aliases.insert("-f", "--file") }
+    CommandHelpDoc {
+        name: spec.name.clone(),
+        usage: build_usage(spec),
+        summary,
+        effect: spec.effect,
+        tool: spec.tool.clone(),
+        operands: spec.operands.clone(),
+        optional_operand: spec.optional_operand.clone(),
+        variadic: spec.variadic,
+        options: spec.options.clone(),
+        aliases,
+        switches: spec.switches.clone(),
+        example,
+    }
+}
+
+priv fn format_option_label(opt: str) -> str {
+    if opt == "--target-org" { return "-o, --target-org <value>" }
+    if opt == "--file" { return "-f, --file <value>" }
+    "$opt <value>"
+}
+
+priv fn render_spec_help_text(spec: CommandSpec, ascii: bool) -> str {
+    let doc = build_help_doc(spec)
+    let out = "${doc.summary}\n\nUsage:\n  ${doc.usage}\n"
+    if doc.name == "schema field" {
+        out.push("  bsf schema field <object.field> [options]\n")
+    }
+    out.push("\nEffect: ${effect_label(doc.effect)}\n")
+    if doc.tool is .Some(tool) {
+        out.push("MCP tool: $tool\n")
+    }
+    if !doc.operands.is_empty() || doc.optional_operand.is_some() {
+        out.push("\nOperands:\n")
+        for op in doc.operands {
+            let suffix = if doc.variadic { "..." } else { "" }
+            out.push("  <$op>$suffix\n")
+        }
+        if doc.optional_operand is .Some(opt) {
+            let suffix = if doc.variadic { "..." } else { "" }
+            out.push("  [$opt]$suffix\n")
+        }
+    }
+    if !doc.options.is_empty() {
+        out.push("\nOptions (--opt <value> or --opt=<value>):\n")
+        for opt in doc.options {
+            out.push("  ${format_option_label(opt)}\n")
+        }
+    }
+    out.push("\nFlags:\n  ")
+    for i in 0..doc.switches.len() {
+        if i > 0 { out.push(", ") }
+        out.push(doc.switches[i])
+    }
+    out.push(", -h, --help\n")
+    out.push("\nExample:\n  ${doc.example}\n")
+    if ascii { return escape_json_ascii(out) }
+    out
+}
+
+priv fn render_help_by_index(index: u8, ascii: bool) -> str {
+    let specs = catalog()
+    let idx = index.to_u64()
+    if idx >= specs.len() { return "" }
+    render_spec_help_text(specs[idx], ascii)
+}
+
+priv fn render_help_json_by_index(index: u8, style: JsonHelpStyle) -> str {
+    let specs = catalog()
+    let idx = index.to_u64()
+    if idx >= specs.len() { return "{}\n" }
+    let doc = build_help_doc(specs[idx])
+    let val = std.json.Value.parse(std.json.encode(doc)) ?? .Null
+    let resp = success(.None, move val, .{ rows: 1 })
+    let ascii = style == .PrettyAscii || style == .CompactAscii
+    let pretty = style == .Pretty || style == .PrettyAscii
+    if pretty {
+        let formatted = std.json.format_pretty_with(resp.json, .{ escape_non_ascii: ascii })
+            ?? (if ascii { escape_json_ascii(resp.json) } else { resp.json.clone() })
+        return "$formatted\n"
+    }
+    let line = if ascii { escape_json_ascii(resp.json) } else { resp.json.clone() }
+    "$line\n"
+}
+
+pub fn command_help(name: str) -> Option<str> {
+    let specs = catalog()
+    for i in 0..specs.len() {
+        if specs[i].name == name {
+            return .Some(render_spec_help_text(specs[i], false))
+        }
+    }
+    .None
+}
+
+pub fn command_help_json(name: str) -> Option<str> {
+    let specs = catalog()
+    for i in 0..specs.len() {
+        if specs[i].name == name {
+            let text = render_help_json_by_index(i.to_u8(), .Compact)
+            return .Some(text[0..text.len() - 1].clone())
+        }
+    }
+    .None
+}

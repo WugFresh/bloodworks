@@ -18,7 +18,7 @@ test "pipe emits one compact bsf/1 line including org and paging metadata" {
     }
 }
 
-test "explicit machine modes win on tty and auto prints a human table" {
+test "explicit machine modes win on tty and auto prints a human table with outer and child truncation notices" {
     provide { std.sys.Stdio.Capture } {
         std.sys.Stdio.Capture.set_tty(true)
         let data = std.json.Value.parse(r#"{"cols":["Id","Name"],"rows":[[1,"A"],[42,"line\nbreak"]]}"#)?
@@ -32,9 +32,71 @@ test "explicit machine modes win on tty and auto prints a human table" {
         assert response.emit(.Auto)? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "Id  Name\n--  -----------\n1   A\n42  line\\nbreak\nResults truncated\n"
         std.sys.Stdio.Capture.clear_stdout()
-        assert response.emit(.Jsonl)? == 0
+        assert response.emit(.JsonlBounded)? == 0
         assert std.sys.Stdio.Capture.stdout_text()? == "{\"Id\":1,\"Name\":\"A\"}\n{\"Id\":42,\"Name\":\"line\\nbreak\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let child_data = std.json.Value.parse(r#"{"cols":["Id"],"rows":[["1"]]}"#)?
+        let child_trunc = success(.None, move child_data, .{ rows: 1, truncated_subqueries: true })
+        assert child_trunc.emit(.Auto)? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "Id\n--\n1\nChild subqueries truncated\n"
         assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "unbounded jsonl surfaces completeness errors on outer or child truncation unless bounded" {
+    provide { std.sys.Stdio.Capture } {
+        let grid_data = std.json.Value.parse(r#"{"cols":["Id"],"rows":[["001"]]}"#)?
+        let outer_trunc = success(
+            .Some(.{ id: "00D000000000001AAA", tier: "sandbox", read_only: true }),
+            grid_data.clone(),
+            .{ rows: 1, truncated: true, next_cursor: .Some("cur-2") }
+        )
+        let .Some(strict_call) = parse(["q", "SELECT Id FROM Account", "--jsonl"]) else { assert false; return }
+        assert outer_trunc.emit(strict_call.format())? == 8
+        let err_doc = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert err_doc.get("ok")? == .Bool(false)
+        assert err_doc.get("error")?.get("code")? == .Str("E_JSONL_TRUNCATED")
+        assert err_doc.get("meta")?.get("next_cursor")? == .Str("cur-2")
+        assert err_doc.get("meta")?.get("truncated")? == .Bool(true)
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let sub_trunc = success(.None, move grid_data, .{ rows: 1, truncated_subqueries: true })
+        assert sub_trunc.emit(strict_call.format())? == 8
+        let sub_doc = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?
+        assert sub_doc.get("error")?.get("code")? == .Str("E_JSONL_TRUNCATED")
+        assert sub_doc.get("meta")?.get("truncatedSubqueries")? == .Bool(true)
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let .Some(limited_call) = parse(["q", "SELECT Id FROM Account", "--limit", "1", "--jsonl"]) else { assert false; return }
+        assert outer_trunc.emit(limited_call.format())? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"Id\":\"001\"}\n"
+        std.sys.Stdio.Capture.clear_stdout()
+
+        let .Some(allowed_call) = parse(["q", "SELECT Id FROM Account", "--allow-truncated", "--jsonl"]) else { assert false; return }
+        assert sub_trunc.emit(allowed_call.format())? == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"Id\":\"001\"}\n"
+    }
+}
+
+test "ascii flag escapes non-ASCII BMP and surrogate pairs as pure 7-bit JSON uXXXX" {
+    provide { std.sys.Stdio.Capture } {
+        let payload = std.json.Value.parse("{\"name\":\"Café 日本 🚀\"}")?
+        let resp = success(.None, move payload, .{ rows: 1 })
+        for fmt in [Format.CompactAscii, Format.JsonAscii, Format.JsonlAscii] {
+            assert resp.emit(fmt)? == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.is_ascii()
+            assert out.contains("\\u00e9")
+            assert out.contains("\\ud83d\\ude80")
+            let roundtrip = std.json.Value.parse(out)?
+            if fmt == .JsonlAscii {
+                assert roundtrip.get("name")? == .Str("Café 日本 🚀")
+            } else {
+                assert roundtrip.get("data")?.get("name")? == .Str("Café 日本 🚀")
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+        }
     }
 }
 
@@ -123,5 +185,18 @@ test "handoff is a non-success exit with an exact deploy template" {
         assert response.emit(.Auto)? == 10
         let error = std.json.Value.parse(std.sys.Stdio.Capture.stdout_text()?)?.get("error")?
         assert error.get("next")?.encode() == r#"["sf project deploy start --metadata CustomObject:Widget__c"]"#
+        let auth_resp = failure(.Auth, .None, .{
+            code: "E_SF_AUTH_REQUIRED",
+            message: "Target org is not authenticated in sf",
+            next: [
+                .OrgList,
+                .SfOrgList,
+                .SfLoginWeb { target: .Some("bsf-de") },
+                .AuthLogin { target: .Some("bsf-de") },
+                .AuthLogin { target: .Some("bad;inject") }
+            ],
+        }, .{})
+        let auth_next = std.json.Value.parse(auth_resp.compact())?.get("error")?.get("next")?
+        assert auth_next.encode() == r#"["bsf org list","sf org list","sf org login web --alias bsf-de","bsf auth login -a bsf-de"]"#
     }
 }

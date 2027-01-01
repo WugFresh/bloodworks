@@ -42,6 +42,10 @@ priv fn source_hint(paths: [str], check_only: bool, target: Option<str>) -> Opti
 pub enum Hint {
     Doctor,
     Context,
+    OrgList,
+    SfOrgList,
+    SfLoginWeb { target: Option<str> },
+    AuthLogin { target: Option<str> },
     Fields { object: str, prefix: str },
     Deploy { metadata_type: str, api_name: str },
     DeploySources { paths: Vec<str>, check_only: bool, target: Option<str> },
@@ -51,6 +55,22 @@ pub fn Hint.render(hint: Hint) -> Option<str> {
     match hint {
         .Doctor => .Some("bsf doctor"),
         .Context => .Some("bsf ctx"),
+        .OrgList => .Some("bsf org list"),
+        .SfOrgList => .Some("sf org list"),
+        .SfLoginWeb { target } => {
+            if target is .Some(alias) {
+                if !is_api_name(alias) || alias.len() > 128 { return .None }
+                return .Some("sf org login web --alias $alias")
+            }
+            .Some("sf org login web")
+        },
+        .AuthLogin { target } => {
+            if target is .Some(alias) {
+                if !is_api_name(alias) || alias.len() > 128 { return .None }
+                return .Some("bsf auth login -a $alias")
+            }
+            .Some("bsf auth login")
+        },
         .Fields { object, prefix } => {
             if !is_api_name(object) || !is_api_name(prefix) { return .None }
             .Some("bsf schema fields $object --match $prefix")

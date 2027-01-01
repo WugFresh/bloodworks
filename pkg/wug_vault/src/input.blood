@@ -24,14 +24,45 @@ priv fn check_process_args() needs { std.sys.Env } fails { VaultError } {
     }
 }
 
+priv fn is_sf_token_tail(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 46 || b == 95
+}
+
+/// Match contiguous Salesforce session tokens (`00[dD][A-Za-z0-9]{12,15}![A-Za-z0-9._]+`)
+/// on lowercased ASCII input without false-positiving on SOQL `001...00D...` + `!=` clauses.
+priv fn contains_sf_session_token(lower: str) -> bool {
+    let n = lower.len()
+    if n < 17 { return false }
+    loop (i: u64 = 0) {
+        if i + 17 > n { break }
+        if lower.byte(i) == 48 && lower.byte(i + 1) == 48 && lower.byte(i + 2) == 100
+            && (i == 0 || !std.text.is_ascii_alnum(lower.byte(i - 1))) {
+            let j = i + 3
+            let digits: u64 = 0
+            loop {
+                if j >= n || digits >= 16 || !std.text.is_ascii_alnum(lower.byte(j)) { break }
+                j += 1
+                digits += 1
+            }
+            if digits >= 12 && digits <= 15 && j + 1 < n
+                && lower.byte(j) == 33 && is_sf_token_tail(lower.byte(j + 1)) {
+                return true
+            }
+        }
+        continue(i + 1)
+    }
+    false
+}
+
 priv fn secret_argument(arg: str) -> bool {
     if arg.contains("force://") || arg.contains("bearer ") || arg.contains("access_token=")
-        || arg.contains("refresh_token=") || (arg.contains("00d") && arg.contains("!")) {
+        || arg.contains("refresh_token=") || contains_sf_session_token(arg) {
         return true
     }
     for flag in ["--token", "--access-token", "--refresh-token", "--auth-url",
         "--sfdx-url", "--sfdx-auth-url", "--client-secret", "--password", "--authorization",
-        "--access_token", "--refresh_token", "--session-id", "--accesstoken", "--refreshtoken"] {
+        "--access_token", "--refresh_token", "--session-id", "--accesstoken", "--refreshtoken",
+        "--private-key", "--jwt-key"] {
         if arg == flag || arg.starts_with("$flag=") { return true }
     }
     arg.starts_with("--token-stdin=")
@@ -74,11 +105,18 @@ priv fn private_regular(kind: std.sys.FileKind, mode: u16) -> bool {
     kind is .File && (mode & 0o7777) == 0o600
 }
 
-priv fn file_token(path: str) -> std.Redacted<str> needs { std.sys.Fs } fails { VaultError } {
+priv fn file_token(path: str) -> std.Redacted<str>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { VaultError }
+{
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch { _ => fail .UnsafeFile }
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) catch { _ => fail .UnsafeFile }
-    if !private_regular(st.kind, st.mode) { fail .UnsafeFile }
+    let ok = if std.os.windows() && std.sys.Fs.native_fd(fd).is_some() {
+        win_verify_open_file(path, st)
+    } else {
+        private_regular(st.kind, st.mode)
+    }
+    if !ok { fail .UnsafeFile }
     if st.len == 0 || st.len >= INPUT_CAP { fail .InvalidInput }
     let buf = std.bytes.Bytes.with_capacity(INPUT_CAP)
     loop {
@@ -95,7 +133,7 @@ priv fn file_token(path: str) -> std.Redacted<str> needs { std.sys.Fs } fails { 
 /// Explicit CI inputs bypass credential caching and never fall through on error.
 /// An org prefix is a hint only; identity must still be confirmed by the server.
 pub fn explicit_session(token_stdin: bool) -> Option<Session>
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { VaultError }
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { VaultError }
 {
     check_process_args()?
     let path = std.sys.Env.var("BSF_ACCESS_TOKEN_FILE")

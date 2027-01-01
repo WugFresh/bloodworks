@@ -7,15 +7,90 @@ pub struct Invocation {
     options: Map<str, str> = Map.new<str, str>(),
     input: Option<str> = .None,
     priv output: Format = .Auto,
+    priv help_name: Option<str> = .None,
 }
 
 pub fn Invocation.format(call: Invocation) -> Format {
     call.output
 }
 
-/// Syntactic routing only. Operation handlers still validate payloads, input
-/// sources, paths and org policy before use. Never echo invalid arguments.
-priv fn route(move spec: CommandSpec, args: [str]) -> Option<Invocation> {
+pub fn Invocation.ascii(call: Invocation) -> bool {
+    call.switches.contains("--ascii")
+}
+
+pub fn Invocation.help_topic(call: Invocation) -> Option<str> {
+    call.help_name.clone()
+}
+
+priv fn cli_short_alias(flag: str) -> str {
+    if flag == "-o" { return "--target-org" }
+    if flag == "-f" { return "--file" }
+    flag.clone()
+}
+
+priv fn is_leading_switch(flag: str) -> bool {
+    for known in ["--compact", "--json", "--jsonl", "--ascii", "--allow-truncated", "--token-stdin", "--refresh"] {
+        if flag == known { return true }
+    }
+    false
+}
+
+priv fn is_leading_option(flag: str) -> bool {
+    flag == "--target-org" || flag == "--config" || flag == "--file"
+}
+
+@derive(Copy, Eq)
+priv struct FormatModifiers {
+    ascii: bool,
+    bounded_jsonl: bool,
+}
+
+priv fn finalize_format(base: Format, mods: FormatModifiers) -> Format {
+    match base {
+        .Auto => if mods.ascii { .AutoAscii } else { .Auto },
+        .Compact => if mods.ascii { .CompactAscii } else { .Compact },
+        .Json => if mods.ascii { .JsonAscii } else { .Json },
+        .Jsonl => {
+            if mods.bounded_jsonl {
+                if mods.ascii { .JsonlBoundedAscii } else { .JsonlBounded }
+            } else {
+                if mods.ascii { .JsonlAscii } else { .Jsonl }
+            }
+        },
+        _ => base,
+    }
+}
+
+priv fn split_eq(arg: str) -> Option<(str, str)> {
+    let .Ok(eq) = try arg.find("=") else { return .None }
+    .Some((arg[0..eq].clone(), arg[eq + 1 .. arg.len()].clone()))
+}
+
+priv fn validate_invocation_arity(move call: Invocation) -> Option<Invocation> {
+    let required = call.spec.operands.len()
+    if call.switches.contains("--stdin") && (call.switches.contains("--token-stdin") || call.options.contains("--file")) {
+        return .None
+    }
+    if call.spec.name == "schema field" && call.operands.len() == 1 {
+        let parts = call.operands[0].split(".")
+        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
+        call.operands = move parts
+    }
+    if call.spec.name == "apex test" && call.switches.contains("--tests") == call.operands.is_empty() {
+        return .None
+    }
+    if call.operands.len() < required || (!call.spec.variadic && call.operands.len() > required
+        && !(call.spec.optional_operand.is_some() && call.operands.len() == required + 1)) {
+        return .None
+    }
+    let ascii = call.switches.contains("--ascii")
+    let bounded = call.options.contains("--limit") || call.switches.contains("--allow-truncated")
+    call.output = finalize_format(call.output, .{ ascii, bounded_jsonl: bounded })
+    .Some(call)
+}
+
+/// Strict MCP tool router: no short CLI aliases, `--opt=val` splitting, or host flags.
+priv fn route_strict(move spec: CommandSpec, args: [str]) -> Option<Invocation> {
     if (try wug_vault.reject_secret_args(args)).is_err() { return .None }
     let call = Invocation { spec }
     loop (i: u64 = 0) {
@@ -42,32 +117,275 @@ priv fn route(move spec: CommandSpec, args: [str]) -> Option<Invocation> {
         }
         continue(i + 1)
     }
-    let required = call.spec.operands.len()
-    if call.switches.contains("--stdin") && (call.switches.contains("--token-stdin") || call.options.contains("--file")) { return .None }
-    if call.spec.name == "schema field" && call.operands.len() == 1 {
-        let parts = call.operands[0].split(".")
-        if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() { return .None }
-        call.operands = move parts
-    }
-    if call.spec.name == "apex test" && call.switches.contains("--tests") == call.operands.is_empty() { return .None }
-    if call.operands.len() < required || (!call.spec.variadic && call.operands.len() > required
-        && !(call.spec.optional_operand.is_some() && call.operands.len() == required + 1)) {
-        return .None
-    }
-    .Some(call)
+    validate_invocation_arity(move call)
 }
 
-pub fn parse(args: [str]) -> Option<Invocation> {
-    for spec in move catalog() {
-        let parts = spec.name.split(" ")
-        if parts.len() > args.len() { continue }
-        let matches = true
-        for i in 0..parts.len() {
-            if parts[i] != args[i] { matches = false }
+priv fn record_cli_switch(mut call: Invocation, flag: str) -> bool {
+    if !call.spec.switches.contains(flag) || call.switches.contains(flag) { return false }
+    for pair in output_flags() {
+        if flag == pair.0 {
+            if call.output != .Auto { return false }
+            call.output = pair.1
         }
-        if matches { return route(move spec, args[parts.len()..args.len()]) }
+    }
+    call.switches.push(flag.clone())
+    true
+}
+
+priv fn record_cli_option(mut call: Invocation, flag: str, value: str) -> bool {
+    if !call.spec.options.contains(flag) || call.options.contains(flag) { return false }
+    if value.is_empty() || value.starts_with("-") { return false }
+    call.options.insert(flag.clone(), value.clone())
+    true
+}
+
+/// Flexible CLI router supporting `-o`/`-f`, `--opt=value`, and `--` operand separator.
+priv fn route_cli(move spec: CommandSpec, pre_args: [str], post_args: [str]) -> Option<Invocation> {
+    let call = Invocation { spec }
+    loop (p: u64 = 0) {
+        if p == pre_args.len() { break }
+        let item = pre_args[p]
+        if call.spec.switches.contains(item) {
+            if !record_cli_switch(mut call, item) { return .None }
+            continue(p + 1)
+        }
+        if p + 1 >= pre_args.len() || !record_cli_option(mut call, item, pre_args[p + 1]) {
+            return .None
+        }
+        continue(p + 2)
+    }
+    let literal_operands = false
+    loop (i: u64 = 0) {
+        if i == post_args.len() { break }
+        let arg = post_args[i]
+        if literal_operands {
+            if arg.is_empty() { return .None }
+            call.operands.push(arg.clone())
+            continue(i + 1)
+        }
+        if arg == "--" {
+            literal_operands = true
+            continue(i + 1)
+        }
+        if arg.starts_with("-") {
+            if split_eq(arg) is .Some((raw_flag, val)) {
+                let norm = cli_short_alias(raw_flag)
+                if !record_cli_option(mut call, norm, val) { return .None }
+                continue(i + 1)
+            }
+            let norm = cli_short_alias(arg)
+            if call.spec.switches.contains(norm) {
+                if !record_cli_switch(mut call, norm) { return .None }
+                continue(i + 1)
+            }
+            if call.spec.options.contains(norm) {
+                if i + 1 >= post_args.len() || !record_cli_option(mut call, norm, post_args[i + 1]) {
+                    return .None
+                }
+                continue(i + 2)
+            }
+            return .None
+        }
+        if arg.is_empty() { return .None }
+        call.operands.push(arg.clone())
+        continue(i + 1)
+    }
+    validate_invocation_arity(move call)
+}
+
+priv fn make_subcommand_help(index: u8, topic: str, base_fmt: Format, ascii: bool) -> Invocation {
+    let specs = catalog()
+    let fmt = match base_fmt {
+        .Json => Format.HelpJson { index, style: if ascii { .PrettyAscii } else { .Pretty } },
+        .Compact | .Jsonl => Format.HelpJson { index, style: if ascii { .CompactAscii } else { .Compact } },
+        _ => Format.HelpText { index, ascii },
+    }
+    let switches = Vec.new<str>()
+    if ascii { switches.push("--ascii") }
+    Invocation {
+        spec: specs[0].clone(),
+        switches,
+        output: fmt,
+        help_name: .Some(topic.clone()),
+    }
+}
+
+priv fn parse_help_flags_and_target(spec: CommandSpec, pre_args: [str], post_args: [str]) -> Option<(Format, bool)> {
+    let seen = Set.new<str>()
+    let seen_opts = Set.new<str>()
+    let base = Format.Auto
+    let ascii = false
+    loop (p: u64 = 0) {
+        if p == pre_args.len() { break }
+        let tok = pre_args[p]
+        if tok == "-h" || tok == "--help" { continue(p + 1) }
+        if spec.switches.contains(tok) {
+            if !seen.insert(tok.clone()) { return .None }
+            if tok == "--ascii" { ascii = true }
+            for pair in output_flags() {
+                if tok == pair.0 {
+                    if base != .Auto { return .None }
+                    base = pair.1
+                }
+            }
+            continue(p + 1)
+        }
+        if p + 1 >= pre_args.len() || !spec.options.contains(tok) || !seen_opts.insert(tok.clone()) {
+            return .None
+        }
+        continue(p + 2)
+    }
+    loop (i: u64 = 0) {
+        if i == post_args.len() { break }
+        let arg = post_args[i]
+        if arg == "--" { break }
+        if arg == "-h" || arg == "--help" { continue(i + 1) }
+        if arg.starts_with("-") {
+            if split_eq(arg) is .Some((raw_flag, val)) {
+                let norm = cli_short_alias(raw_flag)
+                if !spec.options.contains(norm) || val.is_empty() || val.starts_with("-") || !seen_opts.insert(norm) {
+                    return .None
+                }
+                continue(i + 1)
+            }
+            let norm = cli_short_alias(arg)
+            if spec.switches.contains(norm) {
+                if !seen.insert(norm.clone()) { return .None }
+                if norm == "--ascii" { ascii = true }
+                for pair in output_flags() {
+                    if norm == pair.0 {
+                        if base != .Auto { return .None }
+                        base = pair.1
+                    }
+                }
+                continue(i + 1)
+            }
+            if spec.options.contains(norm) {
+                if i + 1 >= post_args.len() { return .None }
+                let next = post_args[i + 1]
+                if next == "-h" || next == "--help" || next.is_empty() || next.starts_with("-") || !seen_opts.insert(norm) {
+                    return .None
+                }
+                continue(i + 2)
+            }
+            return .None
+        }
+        continue(i + 1)
+    }
+    .Some((base, ascii))
+}
+
+priv fn has_help_flag(args: [str]) -> bool {
+    for arg in args {
+        if arg == "--" { return false }
+        if arg == "-h" || arg == "--help" { return true }
+    }
+    false
+}
+
+priv fn match_command_at(specs: [CommandSpec], args: [str]) -> Option<u64> {
+    for idx in 0..specs.len() {
+        let parts = specs[idx].name.split(" ")
+        if parts.len() > args.len() { continue }
+        let ok = true
+        for j in 0..parts.len() {
+            if parts[j] != args[j] { ok = false }
+        }
+        if ok { return .Some(idx) }
     }
     .None
+}
+
+priv fn parse_explicit_help_subcommand(
+    specs: [CommandSpec], pre_args: [str], tail: [str], saw_leading_help: bool
+) -> Option<Invocation> {
+    let words = Vec.new<str>()
+    let flags = Vec.new<str>()
+    let saw_tail_help = false
+    for tok in tail {
+        if tok.is_empty() { return .None }
+        if tok.starts_with("-") {
+            if tok == "-h" || tok == "--help" {
+                saw_tail_help = true
+                continue
+            }
+            flags.push(tok.clone())
+        } else {
+            words.push(tok.clone())
+        }
+    }
+    if words.is_empty() {
+        if saw_leading_help || saw_tail_help {
+            let (base, ascii) = parse_help_flags_and_target(specs[0], pre_args, flags)?
+            return .Some(make_subcommand_help(0, "help", base, ascii))
+        }
+        return route_cli(specs[0].clone(), pre_args, flags)
+    }
+    let topic = std.text.join(words, " ")
+    let found: Option<u64> = loop (idx: u64 = 0) {
+        if idx == specs.len() { break .None }
+        if specs[idx].name == topic { break .Some(idx) }
+        continue(idx + 1)
+    }
+    let .Some(cmd_idx) = found else { return .None }
+    let (base, ascii) = parse_help_flags_and_target(specs[0], pre_args, flags)?
+    .Some(make_subcommand_help(cmd_idx.to_u8(), topic, base, ascii))
+}
+
+/// Syntactic CLI routing. Rejects secrets in argv up front; supports leading global flags,
+/// `-o`/`-f` short aliases, `--opt=value` splitting, `--` operand separator, `--ascii`,
+/// and offline `bsf <cmd> --help` / `-h` / `bsf help <cmd> [--json]`.
+pub fn parse(args: [str]) -> Option<Invocation> {
+    if args.is_empty() { return .None }
+    if (try wug_vault.reject_secret_args(args)).is_err() { return .None }
+    let pre_args = Vec.new<str>()
+    let saw_help = false
+    let pos: u64 = loop (i: u64 = 0) {
+        if i == args.len() { break i }
+        let arg = args[i]
+        if !arg.starts_with("-") || arg == "--" { break i }
+        if arg == "-h" || arg == "--help" {
+            saw_help = true
+            continue(i + 1)
+        }
+        if split_eq(arg) is .Some((raw_flag, val)) {
+            let norm = cli_short_alias(raw_flag)
+            if !is_leading_option(norm) || val.is_empty() || val.starts_with("-") { return .None }
+            pre_args.push(norm)
+            pre_args.push(val)
+            continue(i + 1)
+        }
+        let norm = cli_short_alias(arg)
+        if is_leading_switch(norm) {
+            pre_args.push(norm)
+            continue(i + 1)
+        }
+        if is_leading_option(norm) {
+            if i + 1 >= args.len() { return .None }
+            let val = args[i + 1]
+            if val == "-h" || val == "--help" || val.is_empty() || val.starts_with("-") { return .None }
+            pre_args.push(norm)
+            pre_args.push(val.clone())
+            continue(i + 2)
+        }
+        return .None
+    }
+    let specs = catalog()
+    if pos == args.len() {
+        if !saw_help { return .None }
+        return route_cli(specs[0].clone(), pre_args, [])
+    }
+    if args[pos] == "help" {
+        return parse_explicit_help_subcommand(specs, pre_args, args[pos + 1 .. args.len()], saw_help)
+    }
+    let .Some(idx) = match_command_at(specs, args[pos..args.len()]) else { return .None }
+    let word_count = specs[idx].name.split(" ").len()
+    let rest = args[pos + word_count .. args.len()]
+    if saw_help || has_help_flag(rest) {
+        let (base, ascii) = parse_help_flags_and_target(specs[idx], pre_args, rest)?
+        return .Some(make_subcommand_help(idx.to_u8(), specs[idx].name.clone(), base, ascii))
+    }
+    route_cli(specs[idx].clone(), pre_args, rest)
 }
 
 /// A tool may only dispatch operations assigned to it. The effect comes
@@ -76,10 +394,15 @@ pub fn parse_tool(tool: str, command: str, args: [str]) -> Option<Invocation> {
     // Stdio belongs to framing. The host owns target, files and policy.
     for arg in args {
         if arg == "--token-stdin" || arg == "--stdin" || arg == "--config"
-            || arg == "--target-org" || arg == "--file" { return .None }
+            || arg == "--target-org" || arg == "--file" || arg == "-o" || arg == "-f"
+            || arg == "-h" || arg == "--help" || arg == "--"
+            || arg.starts_with("--config=") || arg.starts_with("--target-org=")
+            || arg.starts_with("--file=") || arg.starts_with("-o=") || arg.starts_with("-f=") {
+            return .None
+        }
     }
     let .Some(spec) = lookup(command) else { return .None }
     let .Some(name) = spec.tool else { return .None }
     if name != tool { return .None }
-    route(move spec, args)
+    route_strict(move spec, args)
 }
