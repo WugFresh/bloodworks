@@ -37,6 +37,8 @@ jobs:
           sudo apt-get install -y dbus-daemon gnome-keyring libsecret-tools
           python -m pip install pytest==9.2.0 tiktoken==0.14.0
           BSF_BIN="$PWD/bsf" python -m pytest tests/test_bsf_e2e.py tests/invariants/test_bsf_budget.py
+      - name: Check offline benchmark fixtures, isolation and session accounting
+        run: python -m pytest ops/bench
       - name: Check doctor initialization twice under an isolated BSF_HOME
         shell: python
         run: |

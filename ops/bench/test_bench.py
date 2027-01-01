@@ -10,6 +10,7 @@ import socket
 import pytest
 
 import adapter
+import startup
 from fixtures import BASE, ROWS, SIGNALS, SOQL, describe, log_template, serve, tokens
 from run import ARMS, MIX, summarize
 from workloads import EXPECTED, answer, setup
@@ -101,3 +102,23 @@ def test_session_charges_cold_and_discovery_once():
     result = summarize(samples, {k: [42] for k in samples}, 123)["session"]
     assert [result[arm]["p50"] for arm in ARMS] == [50, 50, 54, 64]
     assert [result[arm]["tokens"] for arm in ARMS] == [500, 550, 500, 623]
+
+
+def test_startup_rejects_failed_runs_and_uses_nearest_rank():
+    data = dict(times=list(range(1, 51)), exit_codes=[0] * 50)
+    result = startup.summarize(data, 50)
+    assert result["median_ms"] == 25500 and result["p95_ms"] == 48000
+    data["exit_codes"][4] = 1
+    with pytest.raises(startup.BenchmarkError):
+        startup.summarize(data, 50)
+
+
+def test_audit_distinguishes_affected_names_from_advisory_ids():
+    counts = dict(info=0, low=0, moderate=2, high=0, critical=0, total=2)
+    report = dict(metadata=dict(vulnerabilities=counts), vulnerabilities={
+        "a": dict(via=[{"source": 17}]), "b": dict(via=["a", {"source": 17}]),
+    })
+    result = startup.audit_summary(subprocess.CompletedProcess([], 1, json.dumps(report)))
+    assert result["vulnerabilities"] == counts
+    assert result["unique_advisories"] == 1
+    assert startup.audit_summary(subprocess.CompletedProcess([], 1, '{"error":{}}'))["error"]

@@ -15,8 +15,6 @@ import tempfile
 import threading
 import time
 
-import psutil
-
 import adapter
 from fixtures import serve, tokens
 from workloads import COMMANDS, EXPECTED, SF, SF_VERSION, answer, cli, setup, tool
@@ -109,6 +107,8 @@ class Client:
 @contextmanager
 def rss(peak):
     """Sample all client descendants, never the Python parent/server. Separate from timing."""
+    import psutil
+
     stop = threading.Event()
     parent = psutil.Process()
 
