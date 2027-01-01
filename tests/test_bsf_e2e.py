@@ -634,7 +634,7 @@ def test_banner_and_full_catalog_non_tty_stdout_purity(host):
     cwd, env = host
     for args in (["--version"], ["--blood"], ["banner"]):
         run = subprocess.run([BSF, *args], cwd=cwd, env=env, text=True, capture_output=True, timeout=15, check=True)
-        assert run.stdout == "bsf 0.2.0\n"
+        assert run.stdout == "bsf 0.2.1\n"
         assert run.stderr == "" and "\x1b" not in run.stdout
 
     for help_args in (["--help"], ["q", "--help"], ["help", "code", "status", "--json"], ["help", "--json"]):
@@ -692,7 +692,7 @@ def test_banner_and_full_catalog_non_tty_stdout_purity(host):
             assert proc.wait(timeout=10) == 0 and err == b""
             out = b"".join(chunks).decode("utf-8")
             assert len(out.encode("utf-8")) <= 550
-            assert "BLOODFORCE" in out and "bsf 0.2.0" in out
+            assert "BLOODFORCE" in out and "bsf 0.2.1" in out
             assert ("\x1b[" in out) is has_ansi
             if not has_ansi:
                 assert all(ord(ch) < 128 for ch in out)

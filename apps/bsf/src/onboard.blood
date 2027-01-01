@@ -115,10 +115,9 @@ fn build_offline_health(lens: sfdc_project.Lens, target: ResolvedTarget) -> Resu
     })
 }
 
-fn doctor(lens: sfdc_project.Lens, root: str = "", call: Option<wug_cli.Invocation> = .None) -> Reply
+fn doctor(lens: sfdc_project.Lens, target: ResolvedTarget = .{}) -> Reply
     needs { std.sys.Env, std.sys.Fs }
 {
-    let target = if call is .Some(inv) { resolve_target_org(inv, root) } else { ResolvedTarget {} }
     match build_offline_health(lens, target) {
         .Ok(status) => success_none(std.json.Value.parse(std.json.encode(status)) ?? .Null, .{}),
         .Err(err) => err,

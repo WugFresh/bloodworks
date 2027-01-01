@@ -14,9 +14,16 @@ test "help is the machine catalog and subcommand help covers extended commands" 
         std.sys.Env.Test.set("BSF_HOME", "/scratch")
         assert help().compact().contains("code status")
         assert help().compact().contains("--probe")
-        assert usage().contains("org login jwt")
-        assert usage().contains("schema fields <object>")
-        assert usage().contains("code status <job_id>")
+        let expected_usage = "Bloodforce - independent CLI for Salesforce orgs\nUsage: bsf <command> [args] [--json]\n"
+        for spec in extended_command_specs() {
+            expected_usage.push("  ${spec.name}")
+            for operand in spec.operands { expected_usage.push(" <$operand>") }
+            if spec.optional_operand is .Some(name) { expected_usage.push(" [$name]") }
+            if spec.variadic { expected_usage.push("...") }
+            expected_usage.push("\n")
+        }
+        expected_usage.push("See bsf help --json for flags, --version for version and --licenses for notices.\n")
+        assert usage() == expected_usage
         if parse_cli_action(["q", "--help"]) is .Some(.Help(text)) {
             assert text.contains("--shape")
         } else {
@@ -76,11 +83,11 @@ test "malformed arguments never reflect input and symmetric banner stays pure" {
         assert issue(2, "USAGE").emit(.Compact)? == 2
         assert !std.sys.Stdio.Capture.stdout_text()?.contains("unexpected")
         let plain = banner_text(true)
-        assert plain.contains("BLOODFORCE  bsf 0.2.0")
+        assert plain.contains("BLOODFORCE  bsf 0.2.1")
         assert plain.contains("  /\\") && !plain.contains("/\\\\")
         assert !plain.contains("\x1b")
         assert banner_text(false).len() <= 550
-        assert blood_banner() == "bsf 0.2.0\n"
+        assert blood_banner() == "bsf 0.2.1\n"
     }
 }
 
@@ -137,7 +144,7 @@ test "bsf init supports dry-run and writes bloodforce.toml, cursor mcp config, a
 
 test "banner fast-path emits compact version on pipes, 7-bit <=550B crest on TTY, and checks Windows VT support" {
     provide { Harness } {
-        assert blood_banner() == "bsf 0.2.0\n"
+        assert blood_banner() == "bsf 0.2.1\n"
         let plain = banner_text(true)
         let ansi = banner_text(false)
         assert plain.len() <= 550 && ansi.len() <= 550
@@ -152,5 +159,22 @@ test "banner fast-path emits compact version on pipes, 7-bit <=550B crest on TTY
         std.sys.Env.Test.unset("TERM_PROGRAM")
         std.sys.Env.Test.set("TERM", "dumb")
         assert !windows_ansi_capable()
+    }
+}
+
+test "dispatch_offline runs doctor, init, and intents under pure Host services without network runtime" {
+    provide { Harness } {
+        std.sys.Fs.make_dir_all("/repo/.sf")?
+        std.sys.write_text("/repo/.sf/config.json", r#"{"target-org":"offline-sbx"}"#)?
+        std.sys.Env.Test.set("BSF_HOME", "/scratch/home")
+        let .Some(doc_call) = parse_cli(["doctor", "--json"]) else { assert false; return }
+        let doc = dispatch_offline(doc_call, "/repo")
+        assert doc.exit_code() == 0
+        assert doc.compact().contains("\"targetOrg\":\"offline-sbx\"")
+        assert doc.compact().contains("\".sf/config.json\"")
+        let .Some(intents_call) = parse_cli(["intents", "list"]) else { assert false; return }
+        let intents = dispatch_offline(intents_call, "/repo")
+        assert intents.exit_code() == 0
+        assert intents.compact().contains("\"rows\":0")
     }
 }

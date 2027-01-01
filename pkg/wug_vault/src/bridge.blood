@@ -70,12 +70,12 @@ priv fn same_dir_as_cwd(flavor: std.path.PathFlavor, dir: str, cwd_real: str) ->
 pub fn resolve_sf_bin_for(flavor: std.path.PathFlavor) -> Option<str>
     needs { std.sys.Env, std.sys.Fs }
 {
-    let cwd_real = std.sys.Fs.resolve(".") ?? ""
     if std.sys.Env.var("BSF_SF_BIN") is .Some(explicit) {
         if !clean_trusted_dir(flavor, explicit) || !is_sf_executable(flavor, explicit) {
             return .None
         }
         if (try std.path.parent_in(flavor, explicit)) is .Ok(parent) {
+            let cwd_real = std.sys.Fs.resolve(".") ?? ""
             if same_dir_as_cwd(flavor, parent, cwd_real) { return .None }
         }
         return .Some(explicit)
@@ -85,17 +85,32 @@ pub fn resolve_sf_bin_for(flavor: std.path.PathFlavor) -> Option<str>
         .Posix => std.sys.Env.var("PATH") ?? ""
     }
     if path_raw.is_empty() { return .None }
+    let seen = Set.new<str>()
+    let cwd_loaded = false
+    let cwd_real = ""
     for dir in std.path.split_paths_in(flavor, path_raw) {
-        if !clean_trusted_dir(flavor, dir) || same_dir_as_cwd(flavor, dir, cwd_real) { continue }
+        if !clean_trusted_dir(flavor, dir) { continue }
+        let dedup_key = match flavor {
+            .Windows => strip_sep(dir.replace("/", "\\"), 92).ascii_lower_str(),
+            .Posix => strip_sep(dir, 47),
+        }
+        if !seen.insert(dedup_key) { continue }
         match flavor {
             .Posix => {
                 let candidate = std.path.join_in(.Posix, dir, "sf")
-                if is_sf_executable(.Posix, candidate) { return .Some(candidate) }
+                if is_sf_executable(.Posix, candidate) {
+                    if !cwd_loaded { cwd_real = std.sys.Fs.resolve(".") ?? ""; cwd_loaded = true }
+                    if !same_dir_as_cwd(.Posix, dir, cwd_real) { return .Some(candidate) }
+                }
             },
             .Windows => {
-                for leaf in ["sf.exe", "sf.com", "sf.cmd", "sf.bat"] {
+                for leaf in ["sf.cmd", "sf.exe", "sf.bat"] {
                     let candidate = std.path.join_in(.Windows, dir, leaf)
-                    if is_sf_executable(.Windows, candidate) { return .Some(candidate) }
+                    if is_sf_executable(.Windows, candidate) {
+                        if !cwd_loaded { cwd_real = std.sys.Fs.resolve(".") ?? ""; cwd_loaded = true }
+                        if !same_dir_as_cwd(.Windows, dir, cwd_real) { return .Some(candidate) }
+                        break
+                    }
                 }
             }
         }

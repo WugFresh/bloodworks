@@ -1,6 +1,6 @@
 Package {
     name: "sfdc_project"
-    version: "0.2.0"
+    version: "0.2.1"
     src: "src"
     caps: [.Env, .Stdio, .Clock, .Fs, .Random]
     deps: [

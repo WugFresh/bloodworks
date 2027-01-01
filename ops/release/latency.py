@@ -20,19 +20,26 @@ def measure(argv):
     return time.perf_counter_ns() - start
 
 
+def spawn_control(target):
+    if target == "windows-x64":
+        cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
+        return "windows_spawn_baseline_ms", [cmd, "/d", "/c", "exit", "0"]
+    if target.startswith("macos-"):
+        return "macos_spawn_baseline_ms", [Path("/usr/bin/true")]
+    return None, None
+
+
 def benchmark(exe, app, target):
     commands = {"--version": [exe, "--version"], "--help": [exe, "--help"]}
     if app == "bsf":
         commands["doctor --json"] = [exe, "doctor", "--json"]
     timings = {key: [] for key in commands}
     baseline = []
-    if target == "windows-x64":
-        cmd = Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe"
-        control = [cmd, "/d", "/c", "exit", "0"]
+    baseline_key, control = spawn_control(target)
 
     # Interleave the control and commands so they see the same runner load.
     for _ in range(SAMPLES):
-        if target == "windows-x64":
+        if control is not None:
             baseline.append(measure(control))
         for key, argv in commands.items():
             timings[key].append(measure(argv))
@@ -40,7 +47,7 @@ def benchmark(exe, app, target):
     report = {"target": target, "samples": SAMPLES, "commands": {}}
     if baseline:
         floor = statistics.median(baseline)
-        report["windows_spawn_baseline_ms"] = floor / 1_000_000
+        report[baseline_key] = floor / 1_000_000
     for key, samples in timings.items():
         median = statistics.median(samples)
         result = {
@@ -49,15 +56,18 @@ def benchmark(exe, app, target):
             "p95_ms": sorted(samples)[-2] / 1_000_000,
         }
         if baseline:
-            # Subtract integer nanoseconds before converting at the 8 ms boundary.
+            # Subtract integer nanoseconds before converting at the millisecond boundary.
             result["net_median_ms"] = max(0, median - floor) / 1_000_000
         report["commands"][key] = result
     return report
 
 
 def enforce(receipt):
-    if receipt["target"] == "windows-x64":
+    target = receipt["target"]
+    if target == "windows-x64":
         metric, limit = "net_median_ms", 8.0
+    elif target.startswith("macos-"):
+        metric, limit = "net_median_ms", 5.0
     else:
         metric, limit = "median_ms", 5.0
     for name, durations in receipt["commands"].items():

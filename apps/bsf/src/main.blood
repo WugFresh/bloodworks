@@ -4,26 +4,52 @@ fn help() -> Reply {
     success_none(std.json.Value.parse(extended_help_json()) ?? .Null, .{})
 }
 
+priv const USAGE_TEXT: str = r#"Bloodforce - independent CLI for Salesforce orgs
+Usage: bsf <command> [args] [--json]
+  help
+  doctor
+  mcp
+  org login jwt
+  ctx
+  org list
+  org display
+  org limits
+  schema objects
+  schema fields <object>
+  schema field <object> <field>
+  schema rels <object>
+  schema path <from> <to>
+  q [soql]
+  data get <object> <id>
+  data create <object>
+  data update <object> [id]
+  data upsert <object> <field> [key]
+  data delete <object> [id]
+  code check <path>...
+  code push <path>...
+  apex run
+  apex test [test]...
+  apex logs
+  apex log <id>
+  code status <job_id>
+  intents [action]
+  init
+  auth login
+  auth logout
+See bsf help --json for flags, --version for version and --licenses for notices.
+"#
+
 fn usage() -> str {
-    let text = "Bloodforce - independent CLI for Salesforce orgs\nUsage: bsf <command> [args] [--json]\n"
-    for spec in extended_command_specs() {
-        text.push("  ${spec.name}")
-        for operand in spec.operands { text.push(" <$operand>") }
-        if spec.optional_operand is .Some(name) { text.push(" [$name]") }
-        if spec.variadic { text.push("...") }
-        text.push("\n")
-    }
-    text.push("See bsf help --json for flags, --version for version and --licenses for notices.\n")
-    text
+    USAGE_TEXT
 }
 
-// Uncataloged < 1 ms fast-path: "bsf 0.2.0\n" on pipes/non-TTY; <= 550B 7-bit
+// Uncataloged < 1 ms fast-path: "bsf 0.2.1\n" on pipes/non-TTY; <= 550B 7-bit
 // ASCII Bloodforce crest on interactive TTY (honoring NO_COLOR / TERM=dumb).
 fn banner_text(plain: bool) -> str {
     let red = if plain { "" } else { "\x1b[1;31m" }
     let bold = if plain { "" } else { "\x1b[1m" }
     let reset = if plain { "" } else { "\x1b[0m" }
-    "${red}  /\\${reset}      ${bold}BLOODFORCE${reset}  bsf 0.2.0\n${red} /  \\${reset}     native org cli + mcp\n${red}< () >${reset}    blood 0.0.30 | bsf/1 wire\n${red} \\  /${reset}     compact. deterministic. guarded.\n${red}  \\/${reset}\n"
+    "${red}  /\\${reset}      ${bold}BLOODFORCE${reset}  bsf 0.2.1\n${red} /  \\${reset}     native org cli + mcp\n${red}< () >${reset}    blood 0.0.30 | bsf/1 wire\n${red} \\  /${reset}     compact. deterministic. guarded.\n${red}  \\/${reset}\n"
 }
 
 fn windows_ansi_capable() -> bool needs { std.sys.Env } {
@@ -37,7 +63,7 @@ fn windows_ansi_capable() -> bool needs { std.sys.Env } {
 
 fn blood_banner() -> str needs { std.sys.Env, std.sys.Stdio } {
     if !std.sys.Stdio.is_tty(1) {
-        return "bsf 0.2.0\n"
+        return "bsf 0.2.1\n"
     }
     let no_color = std.sys.Env.var("NO_COLOR").is_some()
         || (std.sys.Env.var("TERM") ?? "") == "dumb"
@@ -49,24 +75,31 @@ pub fn main() -> u8
     needs { std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError }
 {
-    let args = std.os.args()
-    if (try wug_vault.reject_secret_args(args)).is_err() { return issue(2, "E_SECRET_IN_ARGV").emit(.Compact)? }
-    if args.is_empty() || (args.len() == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help")) {
+    let first_arg = std.sys.Env.arg(0)
+    if first_arg is .None {
         std.sys.Stdio.write_out(usage())?
         return 0
     }
-    if args.len() == 1 && args[0] == "--version" {
-        std.sys.Stdio.write_out("bsf 0.2.0\n")?
-        return 0
+    if std.sys.Env.arg(1).is_none() && first_arg is .Some(only) {
+        if only == "--version" {
+            std.sys.Stdio.write_out("bsf 0.2.1\n")?
+            return 0
+        }
+        if only == "--help" || only == "-h" || only == "help" {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        }
+        if only == "--blood" || only == "banner" {
+            std.sys.Stdio.write_out(blood_banner())?
+            return 0
+        }
+        if only == "--licenses" {
+            std.sys.Stdio.write_out("Bloodforce: Apache-2.0. See LICENSE, NOTICE and THIRD_PARTY_NOTICES.md in the release archive for Blood and AWS-LC terms.\nIndependent; not affiliated with, endorsed by, or sponsored by Salesforce, Inc.\n")?
+            return 0
+        }
     }
-    if args.len() == 1 && (args[0] == "--blood" || args[0] == "banner") {
-        std.sys.Stdio.write_out(blood_banner())?
-        return 0
-    }
-    if args.len() == 1 && args[0] == "--licenses" {
-        std.sys.Stdio.write_out("Bloodforce: Apache-2.0. See LICENSE, NOTICE and THIRD_PARTY_NOTICES.md in the release archive for Blood and AWS-LC terms.\nIndependent; not affiliated with, endorsed by, or sponsored by Salesforce, Inc.\n")?
-        return 0
-    }
+    let args = std.os.args()
+    if (try wug_vault.reject_secret_args(args)).is_err() { return issue(2, "E_SECRET_IN_ARGV").emit(.Compact)? }
     let .Some(action) = parse_cli_action(args) else { return issue(2, "USAGE").emit(.Compact)? }
     let call = match move action {
         .Help(text) => {
@@ -76,6 +109,12 @@ pub fn main() -> u8
         .Run(inv) => move inv,
     }
     if call.spec.name == "help" { return help().emit(call.format())? }
+    if call.spec.name == "init" || call.spec.name == "intents"
+        || (call.spec.name == "doctor" && !call.switches.contains("--probe")) {
+        return provide { std.sys.Host } {
+            dispatch_offline(call).emit(call.format())?
+        }
+    }
     provide { std.sys.Host, sfdc_core.Native, sfdc_core.SalesCloud, wug_vault.SystemKeyring } {
         let provider = wug_vault.SessionProvider.new()
         if call.spec.name == "mcp" {
