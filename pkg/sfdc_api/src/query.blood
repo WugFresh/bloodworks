@@ -27,7 +27,10 @@ pub fn QueryOptions.from_lens(lens: sfdc_project.Lens, rows: Option<u64> = .None
 }
 
 /// On success response.body is a bounded JSON array of whole records,
-/// with Salesforce attributes removed recursively before applying the cap.
+/// with attributes removed and complete child pages reduced to ordered
+/// arrays recursively before applying the cap. Partial pages gain
+/// truncated:true and keep their records and any validated locator;
+/// they are never followed implicitly.
 /// If a record alone exceeds the byte budget, rows is zero and the cursor
 /// points at that record; increase max_bytes before attempting to resume.
 pub struct QueryPage {
@@ -66,22 +69,90 @@ priv fn rest_locator(value: str) -> Option<str> {
     .Some("$resource/$id")
 }
 
+@derive(Copy)
+priv enum ChildError { InvalidChild }
+
+@derive(Copy)
+priv enum ChildShape { Keep, Unwrap, Partial }
+
+// Only discard a recognized page envelope, never a record that merely has
+// a "records" field. Unknown siblings may contain data and must survive.
+// Check escaped and repeated metadata keys before using any of them: Cursor
+// lookups take the first match while consumers may use the last.
+priv fn child_shape(value: std.json.Cursor, move records: std.json.Cursor) -> ChildShape
+    fails { std.json.Bad, ChildError }
+{
+    let fields = value
+    let done: Option<bool> = .None
+    let total: Option<u64> = .None
+    let seen_records = false
+    let seen_next = false
+    let more = false
+    let extra = false
+    loop {
+        let .Some(field) = fields.next_field()? else { break }
+        if field.key_eq("records") {
+            if seen_records { fail .InvalidChild }
+            seen_records = true
+        } else if field.key_eq("done") {
+            if done.is_some() { fail .InvalidChild }
+            done = .Some(field.value.as_bool()?)
+        } else if field.key_eq("totalSize") {
+            if total.is_some() { fail .InvalidChild }
+            total = .Some(field.value.as_u64()?)
+        } else if field.key_eq("nextRecordsUrl") {
+            if seen_next { fail .InvalidChild }
+            seen_next = true
+            if field.value.kind()? != .Null {
+                if rest_locator(field.value.as_str()?).is_none() { fail .InvalidChild }
+                more = true
+            }
+        } else if field.key_eq("truncated") {
+            // Reserved for the projection. Never let a server value shadow it.
+            fail .InvalidChild
+        } else if !field.key_eq("attributes") {
+            extra = true
+        }
+    }
+    if done.is_none() && !more { return .Keep }
+    let count = 0u64
+    loop {
+        let .Some(record) = records.next_elem()? else { break }
+        if record.kind()? != .Object { fail .InvalidChild }
+        count += 1
+    }
+    if more || !(done ?? false) { return .Partial }
+    if (total ?? count) != count { fail .InvalidChild }
+    if extra { .Keep } else { .Unwrap }
+}
+
 // Rebuild containers, but copy scalar tokens verbatim (no f64 round trip).
 // Keep one bounded scratch row so a cutoff never emits a partial record or
 // reports unfinished subqueries from records the caller has not yet seen.
-priv fn rest_project(value: std.json.Cursor, mut row: std.bytes.Bytes, budget: u64, mut unfinished: bool) -> bool fails { std.json.Bad } {
+priv fn rest_project(value: std.json.Cursor, mut row: std.bytes.Bytes, budget: u64, mut unfinished: bool, root: bool = false) -> bool
+    fails { std.json.Bad, ChildError }
+{
     if row.len() >= budget { return false }
     let iter = value
     let kind = value.kind()?
     if kind == .Object {
-        if value.get_field("records")?.is_some() {
-            if !value.bool_or("done", true)? || value.opt_field("nextRecordsUrl")?.is_some() { unfinished = true }
+        let children = value.get_field("records")?
+        let partial = false
+        if children is .Some(records) {
+            let shape = child_shape(value, records)?
+            if shape is .Unwrap && !root {
+                return rest_project(records, mut row, budget, mut unfinished)?
+            }
+            partial = shape is .Partial
         }
         row.push_str("{")
         let first = true
         loop {
             let .Some(field) = iter.next_field()? else { break }
             if field.key_eq("attributes") { continue }
+            if children.is_none() && field.key_eq("nextRecordsUrl") && field.value.kind()? != .Null {
+                fail .InvalidChild
+            }
             if !first { row.push_str(",") }
             first = false
             if row.len() + field.key_raw.len() + 3 > budget { return false }
@@ -89,6 +160,12 @@ priv fn rest_project(value: std.json.Cursor, mut row: std.bytes.Bytes, budget: u
             row.push_bytes(field.key_raw)
             row.push_str("\":")
             if !rest_project(field.value, mut row, budget, mut unfinished)? { return false }
+        }
+        if partial {
+            let marker = r#","truncated":true"#
+            if row.len() + marker.len() + 1 > budget { return false }
+            row.push_str(marker)
+            unfinished = true
         }
         row.push_str("}")
     } else if kind == .Array {
@@ -111,7 +188,9 @@ priv fn rest_project(value: std.json.Cursor, mut row: std.bytes.Bytes, budget: u
 
 // Read one validated server page with borrowed cursors. The accumulator
 // contains only records that fit; reserve one byte for its closing bracket.
-priv fn rest_collect(body: str, cursor: QueryCursor, opts: QueryOptions, mut page: QueryPage, mut out: std.bytes.Bytes) -> bool fails { std.json.Bad } {
+priv fn rest_collect(body: str, cursor: QueryCursor, opts: QueryOptions, mut page: QueryPage, mut out: std.bytes.Bytes) -> bool
+    fails { std.json.Bad, ChildError }
+{
     let stream = std.json.Cursor.new(body)
     let .Some(doc) = stream.next_doc()? else { return false }
     if !stream.at_end() { return false }
@@ -132,7 +211,7 @@ priv fn rest_collect(body: str, cursor: QueryCursor, opts: QueryOptions, mut pag
         let separator: u64 = if page.rows == 0 { 0 } else { 1 }
         let reserved = out.len() + separator + 1
         if page.rows >= opts.max_rows || reserved >= opts.max_bytes ||
-           !rest_project(row, mut projected, opts.max_bytes - reserved, mut unfinished)? {
+           !rest_project(row, mut projected, opts.max_bytes - reserved, mut unfinished, true)? {
             page.next_cursor = .Some(QueryCursor { locator: cursor.locator.clone(), skip: index })
             page.truncated = true
             return true

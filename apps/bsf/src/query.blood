@@ -154,8 +154,11 @@ priv fn query_grid(records: [std.json.Value], count: u64, budget: u64) -> Option
 // server page. Don't flag unfinished subqueries in rows not yet returned.
 priv fn query_unfinished(value: std.json.Value) -> bool {
     if value is .Object { values, .. } {
-        if value.get_view("records").is_some() && ((value.get("done") ?? .Null) == .Bool(false)
-            || !(value.get("nextRecordsUrl") ?? .Null).is_null()) { return true }
+        // Only the REST projector writes this marker on a records wrapper.
+        // A selected field named "truncated" by itself is ordinary data.
+        if value.get_view("records").is_some() && (value.get("truncated") ?? .Null) == .Bool(true) {
+            return true
+        }
         for i in 0..values.len() {
             if query_unfinished(values.get(i)) { return true }
         }

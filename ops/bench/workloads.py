@@ -87,6 +87,23 @@ def tuples(rows):
     return [[r["Id"], r["Name"], [child["Id"] for child in r["Contacts"]["records"]]] for r in rows]
 
 
+def native_query(data):
+    # Compare every ordered parent/name/child tuple to EXPECTED from the
+    # original REST fixtures. A raw child wrapper is not a native result.
+    cols = data["cols"]
+    if sorted(cols) != ["Contacts", "Id", "Name"]:
+        raise ValueError("Unexpected native query columns")
+    result = []
+    for row in data["rows"]:
+        record = dict(zip(cols, row, strict=True))
+        children = record["Contacts"]
+        if not isinstance(children, list) or any(
+                not isinstance(child, dict) or child.keys() != {"Id"} for child in children):
+            raise ValueError("Expected projected child records")
+        result.append([record["Id"], record["Name"], [child["Id"] for child in children]])
+    return result
+
+
 def fields(data):
     return [[f["name"], f["type"]] for f in data["fields"] if f["name"].startswith("Metric_01")]
 
@@ -138,7 +155,7 @@ def answer(task, arm, outputs):
         if task == "query":
             if doc["meta"]["truncatedSubqueries"]:
                 raise ValueError("Missing child rows")
-            return tuples([dict(zip(data["cols"], row, strict=True)) for row in data["rows"]])
+            return native_query(data)
         if task == "code":
             return [not data.get("cleanupError"), data["state"] == "Completed", "Succeeded"]
         if task == "apex":

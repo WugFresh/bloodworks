@@ -33,9 +33,97 @@ test "query follows relative server locators and reports nested child truncation
     provide { sfdc_core.StubTransport(move replies) } {
         let result = query("SELECT Id FROM Account")
         assert result.response.exit == 0 && result.rows == 2 && result.total_size == 2
-        assert result.response.body == "[{\"Id\":1},$row]"
+        assert result.response.body == r#"[{"Id":1},{"Owner":{"Accounts":{"records":[{"Id":1}],"done":false,"nextRecordsUrl":"/services/data/v63.0/query/child-1","truncated":true}}}]"#
         assert !result.truncated && result.truncated_subqueries && result.next_cursor.is_none()
         assert sfdc_core.Recorder.calls() == 2 && sfdc_core.Recorder.last().path == "query/parent-1"
+    }
+}
+
+test "query projects complete child pages recursively before budgeting and preserves sparse records" {
+    let body = r#"{"done":true,"totalSize":1,"records":[{
+        "attributes":{"type":"Account"},"Manager":null,
+        "Owner":{"attributes":{},"Name":null,"Teams":{"done":true,"totalSize":0,"records":[]}},
+        "Contacts":{"records":[
+            {"attributes":{},"Id":"a","Owner":{"attr\u0069butes":{},"Id":"p"},"Score":1234567890123456789.123400,
+             "Tasks":{"totalSize":2,"done":true,"records":[{"attributes":{},"Id":"t1"},{"Id":"t2","Name":null}]}},
+            {"Name":"attributes","Id":"b","Owner":null,"Tasks":null},
+            {"attributes":{}}
+        ],"nextRecordsUrl":null,"totalSize":3,"d\u006fne":true}
+    }]}"#
+    let expected = r#"[{"Manager":null,"Owner":{"Name":null,"Teams":[]},"Contacts":[{"Id":"a","Owner":{"Id":"p"},"Score":1234567890123456789.123400,"Tasks":[{"Id":"t1"},{"Id":"t2","Name":null}]},{"Name":"attributes","Id":"b","Owner":null,"Tasks":null},{}]}]"#
+    provide { sfdc_core.StubTransport(Vec.filled<sfdc_core.Response>(2, .{ body })) } {
+        let exact = query("SELECT Id FROM Account", .{ max_bytes: expected.len() })
+        assert exact.response.exit == 0 && exact.response.body == expected
+        assert exact.rows == 1 && !exact.truncated && !exact.truncated_subqueries
+        let short = query("SELECT Id FROM Account", .{ max_bytes: expected.len() - 1 })
+        assert short.response.body == "[]" && short.rows == 0 && short.truncated
+    }
+}
+
+test "query keeps fields that resemble page metadata and never unwraps the root record" {
+    let rows = r#"[{"records":[],"done":true},{"Label":{"records":"text"},"Detail":{"records":[],"done":true,"extra":null}}]"#
+    let body = "{\"done\":true,\"totalSize\":2,\"records\":$rows}"
+    provide { sfdc_core.StubTransport([.{ body }]) } {
+        let result = query("SELECT Id FROM Account")
+        assert result.response.body == rows && !result.truncated_subqueries
+    }
+}
+
+test "query preserves child continuations inside complete arrays and projects pages inside incomplete ones" {
+    let body = r#"{"done":true,"totalSize":1,"records":[{
+        "Contacts":{"done":true,"records":[{"Id":"c","Owner":{"attributes":{},
+            "Teams":{"records":[{"attributes":{},"Id":"t","Roles":{"records":[],"done":true}}],
+                     "totalSize":2,"done":false,"nextRecordsUrl":"/services/data/v63.0/queryAll/child-1"}}}]}
+    }]}"#
+    provide { sfdc_core.StubTransport([.{ body }]) } {
+        let page = query("SELECT Id FROM Account")
+        assert page.response.body == r#"[{"Contacts":[{"Id":"c","Owner":{"Teams":{"records":[{"Id":"t","Roles":[]}],"totalSize":2,"done":false,"nextRecordsUrl":"/services/data/v63.0/queryAll/child-1","truncated":true}}}]}]"#
+        assert page.truncated_subqueries && !page.truncated && page.next_cursor.is_none()
+        assert sfdc_core.Recorder.calls() == 1
+    }
+}
+
+test "query budgets each child marker including nested incomplete pages and locator-only continuations" {
+    let body = r#"{"done":true,"totalSize":1,"records":[{
+        "Children":{"records":[{"Id":"a","Links":{"nextRecordsUrl":"query/more","records":[]}}],"done":false},
+        "Others":{"records":[],"done":false}
+    }]}"#
+    let expected = r#"[{"Children":{"records":[{"Id":"a","Links":{"nextRecordsUrl":"query/more","records":[],"truncated":true}}],"done":false,"truncated":true},"Others":{"records":[],"done":false,"truncated":true}}]"#
+    let replies = Vec.filled<sfdc_core.Response>(2, .{ body })
+    provide { sfdc_core.StubTransport(move replies) } {
+        let exact = query("SELECT Id FROM Account", .{ max_bytes: expected.len() })
+        assert exact.response.body == expected && exact.truncated_subqueries && !exact.truncated
+        let short = query("SELECT Id FROM Account", .{ max_bytes: expected.len() - 1 })
+        assert short.response.body == "[]" && short.truncated && !short.truncated_subqueries
+        assert short.rows == 0 && short.next_cursor.is_some()
+    }
+}
+
+test "query rejects unsafe or ambiguous child pages without returning partial rows" {
+    let invalid = [
+        r#"{"done":false,"nextRecordsUrl":"https://example.test/query/id"}"#,
+        r#"{"records":[],"done":false,"nextRecordsUrl":"https://example.test/query/id"}"#,
+        r#"{"records":[],"done":true,"nextRecordsUrl":"query/../evil"}"#,
+        r#"{"records":[],"nextRecordsUrl":"query/id?x"}"#,
+        r#"{"records":[],"done":false,"nextRecordsUrl":true}"#,
+        r#"{"records":[],"done":false,"nextRecordsUrl":null,"nextRecords\u0055rl":"query/id"}"#,
+        r#"{"records":[],"done":true,"d\u006fne":false}"#,
+        r#"{"records":[],"done":false,"truncated":false}"#,
+        r#"{"records":[],"done":true,"trunc\u0061ted":true}"#,
+        r#"{"records":[],"truncated":true,"nextRecordsUrl":"query/more"}"#,
+        r#"{"records":[],"done":true,"records":[{"Id":"c"}]}"#,
+        r#"{"records":[],"done":true,"totalSize":1}"#,
+        r#"{"records":[null],"done":true}"#,
+        r#"{"records":{},"done":true}"#,
+        r#"{"records":[],"done":"true"}"#,
+    ]
+    for child in invalid {
+        let body = "{\"done\":true,\"totalSize\":2,\"records\":[{\"Id\":1},{\"Owner\":{\"Contacts\":$child}}]}"
+        provide { sfdc_core.StubTransport([.{ body }]) } {
+            let bad = query("SELECT Id FROM Account")
+            assert bad.response.exit == 7 && bad.response.code == "INVALID_QUERY_RESPONSE"
+            assert bad.rows == 0 && bad.response.body.is_empty() && sfdc_core.Recorder.calls() == 1
+        }
     }
 }
 
@@ -88,7 +176,7 @@ test "query strips recursive attributes before budgeting without rounding scalar
          "Values":[null,true,-1.000e+12,"a\"b"],"attributes":{}}
     ]}"#
     let first = r#"[{"Name":"attributes","Owner":{"Id":9999999999999999999999}}]"#
-    let expected = r#"[{"Name":"attributes","Owner":{"Id":9999999999999999999999}},{"Contacts":{"done":false,"records":[{"N":1234567890123456789.123400},{}]},"Values":[null,true,-1.000e+12,"a\"b"]}]"#
+    let expected = r#"[{"Name":"attributes","Owner":{"Id":9999999999999999999999}},{"Contacts":{"done":false,"records":[{"N":1234567890123456789.123400},{}],"truncated":true},"Values":[null,true,-1.000e+12,"a\"b"]}]"#
     let replies = Vec.filled<sfdc_core.Response>(3, .{ body })
     provide { sfdc_core.StubTransport(move replies) } {
         let exact = query("SELECT Id FROM Account", .{ max_bytes: expected.len(), max_rows: 2 })
