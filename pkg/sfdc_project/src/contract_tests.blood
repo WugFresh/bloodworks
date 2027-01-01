@@ -1,0 +1,190 @@
+namespace sfdc_project
+
+priv fn contract_opportunity_describe() -> Describe {
+    let body = r#"{
+        "name": "Opportunity",
+        "recordTypeInfos": [
+            {
+                "recordTypeId": "012000000000010AAA",
+                "name": "Enterprise",
+                "developerName": "Enterprise",
+                "active": true,
+                "available": true,
+                "defaultRecordTypeMapping": true
+            }
+        ],
+        "fields": [
+            {"name": "Id", "type": "id", "nillable": false, "createable": false, "updateable": false, "defaultedOnCreate": true},
+            {"name": "Name", "type": "string", "nillable": false, "createable": true, "updateable": true, "defaultedOnCreate": false},
+            {"name": "CloseDate", "type": "date", "nillable": false, "createable": true, "updateable": true, "defaultedOnCreate": false},
+            {"name": "IsPrivate", "type": "boolean", "nillable": false, "createable": true, "updateable": true, "defaultedOnCreate": true},
+            {"name": "ForecastAmount__c", "type": "currency", "nillable": false, "createable": true, "updateable": true, "calculated": true},
+            {"name": "AccountId", "type": "reference", "nillable": true, "createable": true, "updateable": true, "referenceTo": ["Account"]},
+            {"name": "NextStep", "type": "string", "nillable": true, "createable": true, "updateable": true},
+            {
+                "name": "StageName",
+                "type": "picklist",
+                "nillable": false,
+                "createable": true,
+                "updateable": true,
+                "restrictedPicklist": true,
+                "picklistValues": [
+                    {"value": "Prospecting", "label": "Prospecting", "active": true},
+                    {"value": "Closed Lost", "label": "Closed Lost", "active": true},
+                    {"value": "SMB Only", "label": "SMB Only", "active": true}
+                ]
+            },
+            {
+                "name": "Loss_Reason__c",
+                "type": "picklist",
+                "nillable": true,
+                "createable": true,
+                "updateable": true,
+                "restrictedPicklist": true,
+                "controllerName": "StageName",
+                "picklistValues": [
+                    {"value": "Price", "label": "Price", "active": true, "validFor": "QA=="},
+                    {"value": "Timing", "label": "Timing", "active": true, "validFor": "QA=="}
+                ]
+            }
+        ]
+    }"#
+    parse_describe("Opportunity", body) ?? Describe { name: "", fields: [] }
+}
+
+test "contract merges schema_v2, RecordType layout, UI-API picklists, QuickAction and lens rules" {
+    let desc = contract_opportunity_describe()
+    let layout = parse_layout_overlay(r#"{
+        "id": "012000000000010AAA",
+        "editLayoutSections": [{
+            "layoutRows": [{
+                "layoutItems": [
+                    {"required": true, "editableForNew": true, "editableForUpdate": true, "layoutComponents": [{"type": "Field", "value": "AccountId"}]},
+                    {"required": false, "editableForNew": true, "editableForUpdate": true, "layoutComponents": [{"type": "Field", "value": "NextStep"}]}
+                ]
+            }]
+        }],
+        "picklistForRecordType": [{
+            "picklistName": "StageName",
+            "picklistValues": [
+                {"value": "Prospecting", "label": "Prospecting", "active": true},
+                {"value": "Closed Lost", "label": "Closed Lost", "active": true}
+            ]
+        }]
+    }"#)
+    let ui_api = parse_ui_api_picklists(r#"{
+        "picklistFieldValues": {
+            "StageName": {
+                "controllerValues": {},
+                "values": [
+                    {"value": "Prospecting", "label": "Prospecting", "validFor": []},
+                    {"value": "Closed Lost", "label": "Closed Lost", "validFor": []}
+                ]
+            },
+            "Loss_Reason__c": {
+                "controllerValues": {"Prospecting": 0, "Closed Lost": 1},
+                "values": [
+                    {"value": "Price", "label": "Price", "validFor": [1]},
+                    {"value": "Timing", "label": "Timing", "validFor": [1]}
+                ]
+            }
+        }
+    }"#)
+    assert layout.is_some() && ui_api.is_some()
+
+    let lens = ObjectLens {
+        name: "Opportunity",
+        required_on_create: ["NextStep"],
+        required_on_update: ["NextStep"],
+    }
+    let contract = build_write_contract(desc, .Create, lens, "Enterprise", layout, ui_api, .None)
+    assert contract.guarantee == "schema+layout+config"
+    assert contract.record_type_id == .Some("012000000000010AAA")
+    // Required: Name, CloseDate, StageName (schema), AccountId (layout), NextStep (lens).
+    // Excluded: IsPrivate (defaultedOnCreate), ForecastAmount__c (calculated).
+    let req_names = Vec.new<str>()
+    for f in contract.required_fields { req_names.push(f.name.clone()) }
+    assert req_names == ["Name", "CloseDate", "AccountId", "NextStep", "StageName"]
+
+    let missing_check = validate_record_against_contract(contract, r#"{"Name": "Acme Expansion"}"#)
+    assert !missing_check.ready
+    assert missing_check.missing == ["CloseDate", "AccountId", "NextStep", "StageName"]
+
+    // SMB Only was excluded for Enterprise RecordType; @ref syntax is valid for AccountId!
+    let bad_picklist = validate_record_against_contract(contract, r#"{
+        "Name": "Acme Expansion",
+        "CloseDate": "2027-03-31",
+        "AccountId": "@{acct.id}",
+        "NextStep": "Send MSA",
+        "StageName": "SMB Only"
+    }"#)
+    assert !bad_picklist.ready
+    assert bad_picklist.invalid.len() == 1 && bad_picklist.invalid[0].code == "INVALID_PICKLIST_VALUE"
+
+    // Dependent picklist mismatch: Loss_Reason__c = Price requires StageName = Closed Lost.
+    let bad_dep = validate_record_against_contract(contract, r#"{
+        "Name": "Acme Expansion",
+        "CloseDate": "2027-03-31",
+        "AccountId": "@{acct.id}",
+        "NextStep": "Send MSA",
+        "StageName": "Prospecting",
+        "Loss_Reason__c": "Price"
+    }"#)
+    assert !bad_dep.ready
+    assert bad_dep.invalid.len() == 1 && bad_dep.invalid[0].code == "DEPENDENT_PICKLIST_MISMATCH"
+
+    let ok_check = validate_record_against_contract(contract, r#"{
+        "Name": "Acme Expansion",
+        "CloseDate": "2027-03-31",
+        "AccountId": "@{acct.id}",
+        "NextStep": "Post-mortem",
+        "StageName": "Closed Lost",
+        "Loss_Reason__c": "Price"
+    }"#)
+    assert ok_check.ready
+
+    // QuickAction overlay narrows layout fields and waives defaulted fields.
+    let qa = parse_quick_action_overlay(r#"{
+        "name": "New_Deal",
+        "targetSobjectType": "Opportunity",
+        "defaultValues": [{"field": "StageName"}],
+        "layout": {
+            "layoutRows": [{
+                "layoutItems": [
+                    {"required": true, "editableForNew": true, "layoutComponents": [{"type": "Field", "value": "Name"}]},
+                    {"required": true, "editableForNew": true, "layoutComponents": [{"type": "Field", "value": "CloseDate"}]}
+                ]
+            }]
+        }
+    }"#)
+    let qa_contract = build_write_contract(desc, .Create, ObjectLens { name: "Opportunity" }, "", .None, .None, qa)
+    assert qa_contract.guarantee == "schema+quickAction"
+    assert qa_contract.required_fields.len() == 2
+    assert decode_valid_for_indices("QA==", 4) == [1]
+}
+
+test "Task and Event contracts reject Lead WhoId combined with WhatId" {
+    let task_desc = parse_describe("Task", r#"{
+        "name": "Task",
+        "fields": [
+            {"name": "Subject", "type": "string", "nillable": false, "createable": true},
+            {"name": "WhoId", "type": "reference", "nillable": true, "createable": true, "referenceTo": ["Contact", "Lead"]},
+            {"name": "WhatId", "type": "reference", "nillable": true, "createable": true, "referenceTo": ["Account", "Opportunity"]}
+        ]
+    }"#) ?? Describe { name: "", fields: [] }
+    let contract = build_write_contract(task_desc, .Create, ObjectLens { name: "Task" })
+    let conflict = validate_record_against_contract(contract, r#"{
+        "Subject": "Follow up",
+        "WhoId": "00Q000000000001AAA",
+        "WhatId": "001000000000001AAA"
+    }"#)
+    assert !conflict.ready
+    assert conflict.invalid.len() == 1 && conflict.invalid[0].code == "LEAD_WHOID_WHATID_CONFLICT"
+
+    let contact_ok = validate_record_against_contract(contract, r#"{
+        "Subject": "Follow up",
+        "WhoId": "003000000000001AAA",
+        "WhatId": "001000000000001AAA"
+    }"#)
+    assert contact_ok.ready
+}

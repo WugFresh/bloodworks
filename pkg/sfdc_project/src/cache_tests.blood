@@ -69,13 +69,16 @@ test "empty cache reads are lazy and invalid scopes never create state" {
     }
 }
 
-test "cache initialization supports rollback journals when WAL is unavailable" {
+test "cache initialization migrates legacy schema_v1 table to schema_v2 and supports rollback journals" {
     provide { CacheHarness } {
         cache_test_root()
         provide { sql.sqlite.Open(schema_cache_path() ?? "unexpected", busy_ms: 5000) } {
             sql.sqlite.Sqlite.pragma_exec("journal_mode = DELETE")?
+            sql.Db.exec_script("CREATE TABLE schema_v1 (instance_url TEXT, org_id TEXT, user_id TEXT, api_version TEXT, sobject TEXT, fetched_at INTEGER, projection TEXT); INSERT INTO schema_v1 VALUES ('https://demo.my.salesforce.com','00D000000000001AAA','005000000000001AAA','v62.0','account',10,'{}');")?
             init_schema_cache()?
             assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "delete"
+            assert sql.scalar<str>("SELECT type FROM sqlite_master WHERE name='schema_v2'", [])? == "table"
+            assert sql.scalar<i64>("SELECT count(*) FROM schema_v2", [])? == 0
             assert sql.scalar<i64>("SELECT count(*) FROM schema_v1", [])? == 0
         }
     }
@@ -105,6 +108,7 @@ test "SQLite cache reopens, refreshes, expires and rejects future rows" {
         provide { sql.sqlite.Open(schema_cache_path() ?? "unexpected", busy_ms: 5000) } {
             assert sql.sqlite.Sqlite.pragma_str("journal_mode")? == "wal"
             assert sql.sqlite.Sqlite.pragma_i64("busy_timeout")? == 5000
+            assert sql.scalar<i64>("SELECT count(*) FROM schema_v2", [])? == 1
             assert sql.scalar<i64>("SELECT count(*) FROM schema_v1", [])? == 1
         }
     }
@@ -140,7 +144,7 @@ test "all five key dimensions are isolated and invalidation is principal specifi
     }
 }
 
-test "cache stores only describe projections and treats corrupted projections as misses" {
+test "cache stores only schema_v2 projections and treats corrupted projections as misses" {
     provide { CacheHarness } {
         cache_test_root()
         let scope = cache_test_scope()
@@ -148,9 +152,9 @@ test "cache stores only describe projections and treats corrupted projections as
         assert parsed.is_some()
         if parsed is .Some(desc) { cache_put(scope, desc, 100)? }
         provide { sql.sqlite.Open(schema_cache_path() ?? "unexpected", busy_ms: 5000) } {
-            let raw = sql.scalar<str>("SELECT projection FROM schema_v1", [])?
+            let raw = sql.scalar<str>("SELECT projection FROM schema_v2", [])?
             assert !raw.contains("ignored")
-            let _ = sql.exec("UPDATE schema_v1 SET projection = ?", [sql.Val.Text("not JSON")])?
+            let _ = sql.exec("UPDATE schema_v2 SET projection = ?", [sql.Val.Text("not JSON")])?
         }
         assert cache_get(scope, "Account", 100, 60)?.is_none()
     }

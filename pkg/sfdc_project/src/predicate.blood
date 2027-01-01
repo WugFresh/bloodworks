@@ -1,5 +1,53 @@
 namespace sfdc_project
 
+// Table of parameterless Salesforce SOQL relative and fiscal date literals.
+priv const FIXED_DATE_LITERALS: [str; 23] = [
+    "yesterday", "today", "tomorrow",
+    "last_week", "this_week", "next_week",
+    "last_month", "this_month", "next_month",
+    "last_90_days", "next_90_days",
+    "last_quarter", "this_quarter", "next_quarter",
+    "last_year", "this_year", "next_year",
+    "last_fiscal_quarter", "this_fiscal_quarter", "next_fiscal_quarter",
+    "last_fiscal_year", "this_fiscal_year", "next_fiscal_year",
+]
+
+// Table of parameterized `:N` Salesforce SOQL relative and fiscal date literals.
+priv const PARAMETERIZED_DATE_LITERALS: [str; 21] = [
+    "last_n_days", "next_n_days",
+    "last_n_weeks", "next_n_weeks",
+    "last_n_months", "next_n_months",
+    "last_n_quarters", "next_n_quarters",
+    "last_n_years", "next_n_years",
+    "last_n_fiscal_quarters", "next_n_fiscal_quarters",
+    "last_n_fiscal_years", "next_n_fiscal_years",
+    "n_days_ago", "n_weeks_ago", "n_months_ago",
+    "n_quarters_ago", "n_years_ago",
+    "n_fiscal_quarters_ago", "n_fiscal_years_ago",
+]
+
+priv fn is_pred_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_pred_delim(b: u8) -> bool {
+    b == 0 || is_pred_ws(b) || b == ')' || b == ','
+}
+
+priv fn is_fixed_date_literal(word: str) -> bool {
+    for entry in FIXED_DATE_LITERALS {
+        if word == entry { return true }
+    }
+    false
+}
+
+priv fn is_parameterized_date_literal(word: str) -> bool {
+    for entry in PARAMETERIZED_DATE_LITERALS {
+        if word == entry { return true }
+    }
+    false
+}
+
 // A deliberately small WHERE grammar, not a query sanitizer. Consume the
 // entire expression; no calls, bind variables, subqueries or trailing clauses.
 priv struct PredicateCursor { text: str, pos: u64 = 0 }
@@ -10,7 +58,7 @@ priv fn PredicateCursor.peek(c: PredicateCursor) -> u8 {
 
 priv fn PredicateCursor.spaces(mut c: PredicateCursor) {
     loop {
-        if c.peek() != ' ' { break }
+        if !is_pred_ws(c.peek()) { break }
         c.pos += 1
     }
 }
@@ -35,8 +83,13 @@ priv fn PredicateCursor.word(mut c: PredicateCursor) -> str {
 priv fn PredicateCursor.quoted(mut c: PredicateCursor) -> bool {
     loop {
         if c.pos >= c.text.len() { return false }
+        let b = c.peek()
+        // Reject raw control bytes (including unescaped literal newlines) inside SOQL strings.
+        if b < 32 { return false }
         if c.take('\'') { return true }
-        if c.take('\\') && c.peek() != '\\' && c.peek() != '\'' { return false }
+        if c.take('\\') {
+            if c.peek() != '\\' && c.peek() != '\'' { return false }
+        }
         c.pos += 1
     }
 }
@@ -48,6 +101,19 @@ priv fn PredicateCursor.digits(mut c: PredicateCursor) -> bool {
         c.pos += 1
     }
     start != c.pos
+}
+
+priv fn PredicateCursor.positive_count(mut c: PredicateCursor) -> bool {
+    let start = c.pos
+    let val = 0u64
+    loop {
+        let b = c.peek()
+        if !std.text.is_ascii_digit(b) { break }
+        if c.pos - start >= 6 { return false }
+        val = val * 10 + (b - 48).to_u64()
+        c.pos += 1
+    }
+    c.pos > start && val >= 1 && is_pred_delim(c.peek())
 }
 
 priv fn PredicateCursor.fixed_digits(mut c: PredicateCursor, count: u64) -> Option<u64> {
@@ -91,8 +157,7 @@ priv fn PredicateCursor.iso_temporal(mut c: PredicateCursor) -> bool {
             if tz_m > 59 { return false }
         }
     }
-    let next = c.peek()
-    next == 0 || next == ' ' || next == ')' || next == ','
+    is_pred_delim(c.peek())
 }
 
 priv fn PredicateCursor.literal(mut c: PredicateCursor) -> bool {
@@ -104,17 +169,17 @@ priv fn PredicateCursor.literal(mut c: PredicateCursor) -> bool {
     }
     if c.take('-') || std.text.is_ascii_digit(c.peek()) {
         if !c.digits() { return false }
-        return !c.take('.') || c.digits()
+        if c.take('.') && !c.digits() { return false }
+        return is_pred_delim(c.peek())
     }
-    match c.word() {
-        "true" | "false" | "null" | "today" | "tomorrow" | "yesterday" |
-        "this_week" | "last_week" | "next_week" | "this_month" | "last_month" | "next_month" |
-        "this_quarter" | "last_quarter" | "next_quarter" | "last_year" | "this_year" | "next_year" |
-        "this_fiscal_quarter" | "last_fiscal_quarter" | "next_fiscal_quarter" |
-        "this_fiscal_year" | "last_fiscal_year" | "next_fiscal_year" => true,
-        "last_n_days" | "next_n_days" => c.take(':') && c.digits(),
-        _ => false,
+    let token = c.word()
+    if token == "true" || token == "false" || token == "null" || is_fixed_date_literal(token) {
+        return is_pred_delim(c.peek())
     }
+    if is_parameterized_date_literal(token) {
+        return c.take(':') && c.positive_count()
+    }
+    false
 }
 
 priv fn PredicateCursor.comparison(mut c: PredicateCursor) -> bool {
@@ -155,14 +220,18 @@ priv fn PredicateCursor.expression(mut c: PredicateCursor, depth: u64) -> bool {
     }
 }
 
-priv fn valid_predicate(text: str) -> bool {
+pub fn valid_predicate(text: str) -> bool {
     if text.len() > 4096 { return false }
     for ch in text.chars() {
-        if ch < 32 || (ch >= 127 && ch <= 159) || ch == 8232 || ch == 8233 { return false }
+        if (ch < 32 && ch != 9 && ch != 10 && ch != 13) || (ch >= 127 && ch <= 159) || ch == 8232 || ch == 8233 {
+            return false
+        }
     }
     for marker in ["--", "//", "/*", "*/", ";"] {
         if text.contains(marker) { return false }
     }
     let cursor = PredicateCursor { text: text.clone() }
-    cursor.expression(0) && cursor.pos == text.len()
+    if !cursor.expression(0) { return false }
+    cursor.spaces()
+    cursor.pos == text.len()
 }

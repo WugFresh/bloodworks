@@ -1,0 +1,408 @@
+namespace bsf_engine
+
+// Pure-Blood RFC 8032 Ed25519 implementation over 16x16-bit limbs in GF(2^255 - 19).
+// Uses only 64-bit signed/unsigned integers so `wasm32-unknown-unknown` builds cleanly
+// with zero native C FFI or `u128` dependencies.
+
+// Group order L = 2^252 + 27742317777372353535851937790883648493 (little-endian).
+priv const ED25519_L: [u8; 32] = [
+    0xedu8, 0xd3u8, 0xf5u8, 0x5cu8, 0x1au8, 0x63u8, 0x12u8, 0x58u8,
+    0xd6u8, 0x9cu8, 0xf7u8, 0xa2u8, 0xdeu8, 0xf9u8, 0xdeu8, 0x14u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8,
+]
+
+// Curve constant d = -121665 / 121666 mod p in 16-bit limbs.
+priv const FE_D: [i64; 16] = [
+    0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+    0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203,
+]
+
+// 2 * d mod p in 16-bit limbs.
+priv const FE_2D: [i64; 16] = [
+    0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0,
+    0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406,
+]
+
+// sqrt(-1) = 2^((p - 1) / 4) mod p in 16-bit limbs.
+priv const FE_SQRT_M1: [i64; 16] = [
+    0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43,
+    0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83,
+]
+
+// Base point B = (Bx, By) with By = 4/5 mod p, Bx > 0 even.
+priv const FE_BX: [i64; 16] = [
+    0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
+    0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169,
+]
+
+priv const FE_BY: [i64; 16] = [
+    0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+    0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+]
+
+priv struct ExtPoint {
+    x: [i64; 16],
+    y: [i64; 16],
+    z: [i64; 16],
+    t: [i64; 16],
+}
+
+priv fn fe_zero() -> [i64; 16] { [0i64; 16] }
+
+priv fn fe_one() -> [i64; 16] {
+    let r = [0i64; 16]
+    r[0] = 1
+    r
+}
+
+priv fn fe_carry(mut o: [i64; 16]) {
+    for i in 0u64..16u64 {
+        o[i] += 65536
+        let c = o[i] >> 16
+        if i < 15 {
+            o[i + 1] += c - 1
+        } else {
+            o[0] += 38 * (c - 1)
+        }
+        o[i] -= c << 16
+    }
+}
+
+priv fn fe_add(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let r = [0i64; 16]
+    for i in 0u64..16u64 { r[i] = a[i] + b[i] }
+    r
+}
+
+priv fn fe_sub(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let r = [0i64; 16]
+    for i in 0u64..16u64 { r[i] = a[i] - b[i] }
+    r
+}
+
+priv fn fe_mul(a: [i64; 16], b: [i64; 16]) -> [i64; 16] {
+    let t = [0i64; 31]
+    for i in 0u64..16u64 {
+        for j in 0u64..16u64 {
+            t[i + j] += a[i] * b[j]
+        }
+    }
+    for i in 0u64..15u64 {
+        t[i] += 38 * t[i + 16]
+    }
+    let r = [0i64; 16]
+    for i in 0u64..16u64 { r[i] = t[i] }
+    fe_carry(mut r)
+    fe_carry(mut r)
+    r
+}
+
+priv fn fe_sq(a: [i64; 16]) -> [i64; 16] { fe_mul(a, a) }
+
+// Compute a^(2^255 - 21) = a^(p - 2) mod p via Fermat's little theorem.
+priv fn fe_inv(a: [i64; 16]) -> [i64; 16] {
+    let c = a
+    for i in 0u64..254u64 {
+        let bit_idx = 253u64 - i
+        c = fe_sq(c)
+        if bit_idx != 2 && bit_idx != 4 {
+            c = fe_mul(c, a)
+        }
+    }
+    c
+}
+
+// Compute a^((p - 5) / 8) = a^(2^252 - 3) mod p for square root extraction.
+priv fn fe_pow2523(a: [i64; 16]) -> [i64; 16] {
+    let c = a
+    for i in 0u64..251u64 {
+        let bit_idx = 250u64 - i
+        c = fe_sq(c)
+        if bit_idx != 1 {
+            c = fe_mul(c, a)
+        }
+    }
+    c
+}
+
+priv fn fe_pack(n: [i64; 16]) -> [u8; 32] {
+    let t = n
+    fe_carry(mut t)
+    fe_carry(mut t)
+    fe_carry(mut t)
+    let m = [0i64; 16]
+    for _ in 0u64..2u64 {
+        m[0] = t[0] - 0xffed
+        for i in 1u64..15u64 {
+            m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1)
+            m[i - 1] &= 0xffff
+        }
+        m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1)
+        let borrow = (m[15] >> 16) & 1
+        m[14] &= 0xffff
+        m[15] &= 0xffff
+        let mask = -(1 - borrow)
+        for i in 0u64..16u64 {
+            t[i] = (t[i] & (mask ^ (-1i64))) | (m[i] & mask)
+        }
+    }
+    let out = [0u8; 32]
+    for i in 0u64..16u64 {
+        out[2 * i] = (t[i] & 0xff).to_u8()
+        out[2 * i + 1] = ((t[i] >> 8) & 0xff).to_u8()
+    }
+    out
+}
+
+priv fn fe_eq(a: [i64; 16], b: [i64; 16]) -> bool {
+    let pa = fe_pack(a)
+    let pb = fe_pack(b)
+    let diff = 0u8
+    for i in 0u64..32u64 { diff = diff | (pa[i] ^ pb[i]) }
+    diff == 0
+}
+
+priv fn fe_unpack_canonical(s: [u8]) -> Option<([i64; 16], u8)> {
+    if s.len() != 32 { return .None }
+    let sign = (s[31] >> 7) & 1u8
+    let out = [0i64; 16]
+    for i in 0u64..16u64 {
+        out[i] = s[2 * i].to_i64() + (s[2 * i + 1].to_i64() << 8)
+    }
+    out[15] &= 0x7fff
+    // RFC 8032 §5.1.3: reject non-canonical y >= 2^255 - 19.
+    let repacked = fe_pack(out)
+    repacked[31] = repacked[31] | (sign << 7)
+    let diff = 0u8
+    for i in 0u64..32u64 { diff = diff | (repacked[i] ^ s[i]) }
+    if diff != 0 { return .None }
+    .Some((out, sign))
+}
+
+priv fn point_neutral() -> ExtPoint {
+    ExtPoint { x: fe_zero(), y: fe_one(), z: fe_one(), t: fe_zero() }
+}
+
+priv fn point_base() -> ExtPoint {
+    ExtPoint {
+        x: FE_BX,
+        y: FE_BY,
+        z: fe_one(),
+        t: fe_mul(FE_BX, FE_BY),
+    }
+}
+
+// Unified Hisil et al. (2008) extended twisted Edwards addition/doubling.
+priv fn point_add(p: ExtPoint, q: ExtPoint) -> ExtPoint {
+    let a = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x))
+    let b = fe_mul(fe_add(p.y, p.x), fe_add(q.y, q.x))
+    let c = fe_mul(FE_2D, fe_mul(p.t, q.t))
+    let z2 = fe_mul(p.z, q.z)
+    let d = fe_add(z2, z2)
+    let e = fe_sub(b, a)
+    let f = fe_sub(d, c)
+    let g = fe_add(d, c)
+    let h = fe_add(b, a)
+    ExtPoint {
+        x: fe_mul(e, f),
+        y: fe_mul(g, h),
+        z: fe_mul(f, g),
+        t: fe_mul(e, h),
+    }
+}
+
+priv fn point_encode(p: ExtPoint) -> [u8; 32] {
+    let zi = fe_inv(p.z)
+    let x = fe_mul(p.x, zi)
+    let y = fe_mul(p.y, zi)
+    let out = fe_pack(y)
+    let px = fe_pack(x)
+    out[31] = out[31] | ((px[0] & 1u8) << 7)
+    out
+}
+
+priv fn point_eq(p: ExtPoint, q: ExtPoint) -> bool {
+    // Compare X1*Z2 == X2*Z1 and Y1*Z2 == Y2*Z1 in projective coordinates.
+    fe_eq(fe_mul(p.x, q.z), fe_mul(q.x, p.z))
+        && fe_eq(fe_mul(p.y, q.z), fe_mul(q.y, p.z))
+}
+
+priv fn point_decode_strict(s: [u8]) -> Option<ExtPoint> {
+    let (y, sign) = fe_unpack_canonical(s)?
+    let y2 = fe_sq(y)
+    let u = fe_sub(y2, fe_one())
+    let v = fe_add(fe_mul(FE_D, y2), fe_one())
+    // Candidate root x = u * v^3 * (u * v^7)^((p - 5) / 8) mod p.
+    let v3 = fe_mul(v, fe_sq(v))
+    let uv7 = fe_mul(u, fe_mul(v, fe_sq(v3)))
+    let x = fe_mul(fe_mul(u, v3), fe_pow2523(uv7))
+
+    let vx2 = fe_mul(v, fe_sq(x))
+    if !fe_eq(vx2, u) {
+        if fe_eq(vx2, fe_sub(fe_zero(), u)) {
+            x = fe_mul(x, FE_SQRT_M1)
+        } else {
+            return .None
+        }
+    }
+    let px = fe_pack(x)
+    let is_zero = true
+    for i in 0u64..32u64 {
+        if px[i] != 0 { is_zero = false }
+    }
+    if is_zero && sign == 1u8 { return .None }
+    if (px[0] & 1u8) != sign {
+        x = fe_sub(fe_zero(), x)
+    }
+    .Some(ExtPoint { x, y, z: fe_one(), t: fe_mul(x, y) })
+}
+
+priv fn scalar_mul(p: ExtPoint, scalar_le: [u8]) -> ExtPoint {
+    let acc = point_neutral()
+    let cur = p.clone()
+    for i in 0u64..256u64 {
+        let shift = (i % 8).to_u8()
+        let bit = (scalar_le[i / 8] >> shift) & 1u8
+        if bit == 1u8 {
+            acc = point_add(acc, cur)
+        }
+        cur = point_add(cur, cur)
+    }
+    acc
+}
+
+priv fn scalar_lt_l(s: [u8]) -> bool {
+    if s.len() != 32 { return false }
+    for step in 0u64..32u64 {
+        let i = 31u64 - step
+        if s[i] < ED25519_L[i] { return true }
+        if s[i] > ED25519_L[i] { return false }
+    }
+    false
+}
+
+priv fn ge_l_33(acc: [u8; 33]) -> bool {
+    if acc[32] > 0 { return true }
+    for step in 0u64..32u64 {
+        let i = 31u64 - step
+        if acc[i] > ED25519_L[i] { return true }
+        if acc[i] < ED25519_L[i] { return false }
+    }
+    true
+}
+
+// Exact 512-bit little-endian reduction modulo L (zero carry/limb hazards).
+priv fn reduce_mod_l(hash64: [u8]) -> [u8; 32] {
+    let acc = [0u8; 33]
+    for step in 0u64..512u64 {
+        let bit_pos = 511u64 - step
+        let shift = (bit_pos % 8).to_u8()
+        let bit = (hash64[bit_pos / 8] >> shift) & 1u8
+        let carry = bit
+        for i in 0u64..33u64 {
+            let next_c = (acc[i] >> 7) & 1u8
+            acc[i] = ((acc[i] << 1) | carry) & 0xffu8
+            carry = next_c
+        }
+        if ge_l_33(acc) {
+            let borrow = 0i64
+            for i in 0u64..32u64 {
+                let diff = acc[i].to_i64() - ED25519_L[i].to_i64() - borrow
+                if diff < 0 {
+                    acc[i] = (diff + 256).to_u8()
+                    borrow = 1
+                } else {
+                    acc[i] = diff.to_u8()
+                    borrow = 0
+                }
+            }
+            acc[32] = (acc[32].to_i64() - borrow).to_u8()
+        }
+    }
+    let out = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = acc[i] }
+    out
+}
+
+priv fn point_has_small_order(p: ExtPoint) -> bool {
+    let p2 = point_add(p, p)
+    let p4 = point_add(p2, p2)
+    let p8 = point_add(p4, p4)
+    point_eq(p8, point_neutral())
+}
+
+/// Strict RFC 8032 Ed25519 signature verification (`pubkey`: 32 bytes, `sig`: 64 bytes).
+/// Rejects non-canonical encodings, small-order public keys, and malleable `S >= L`.
+pub fn ed25519_verify(pubkey: [u8], msg: [u8], sig: [u8]) -> bool {
+    if pubkey.len() != 32 || sig.len() != 64 { return false }
+    let r_bytes = sig[0..32]
+    let s_bytes = sig[32..64]
+    if !scalar_lt_l(s_bytes) { return false }
+    let .Some(a_pt) = point_decode_strict(pubkey) else { return false }
+    if point_has_small_order(a_pt) { return false }
+    let .Some(r_pt) = point_decode_strict(r_bytes) else { return false }
+
+    let h = sha512_concat3(r_bytes, pubkey, msg)
+    let k = reduce_mod_l(h)
+
+    let sb = scalar_mul(point_base(), s_bytes)
+    let ka = scalar_mul(a_pt, k)
+    let rhs = point_add(r_pt, ka)
+    point_eq(sb, rhs)
+}
+
+/// Derive a 32-byte RFC 8032 Ed25519 public key from a 32-byte private seed.
+pub fn ed25519_public_key(seed32: [u8]) -> Option<Vec<u8>> {
+    if seed32.len() != 32 { return .None }
+    let h = sha512(seed32)
+    let s = [0u8; 32]
+    for i in 0u64..32u64 { s[i] = h[i] }
+    s[0] &= 248u8
+    s[31] = (s[31] & 127u8) | 64u8
+    let a = point_encode(scalar_mul(point_base(), s))
+    let out = Vec.with_capacity<u8>(32)
+    for i in 0u64..32u64 { out.push(a[i]) }
+    .Some(out)
+}
+
+/// Deterministic RFC 8032 Ed25519 signing helper (used for offline `BSF1` vector tests).
+pub fn ed25519_sign(seed32: [u8], msg: [u8]) -> Option<Vec<u8>> {
+    if seed32.len() != 32 { return .None }
+    let h = sha512(seed32)
+    let a_scalar = [0u8; 32]
+    for i in 0u64..32u64 { a_scalar[i] = h[i] }
+    a_scalar[0] &= 248u8
+    a_scalar[31] = (a_scalar[31] & 127u8) | 64u8
+    let pubkey = point_encode(scalar_mul(point_base(), a_scalar))
+
+    let r_hash_buf = Vec.with_capacity<u8>(32 + msg.len())
+    r_hash_buf.push_bytes(h[32..64])
+    r_hash_buf.push_bytes(msg)
+    let r_scalar = reduce_mod_l(sha512(r_hash_buf))
+    let r_encoded = point_encode(scalar_mul(point_base(), r_scalar))
+
+    let k_scalar = reduce_mod_l(sha512_concat3(r_encoded, pubkey, msg))
+
+    // Compute S = (r + k * a) mod L using 64-byte product buffer + `reduce_mod_l`.
+    let prod = [0u64; 64]
+    for i in 0u64..32u64 { prod[i] = r_scalar[i].to_u64() }
+    for i in 0u64..32u64 {
+        for j in 0u64..32u64 {
+            prod[i + j] += k_scalar[i].to_u64() * a_scalar[j].to_u64()
+        }
+    }
+    let wide = [0u8; 64]
+    let carry = 0u64
+    for i in 0u64..64u64 {
+        let cur = prod[i] + carry
+        wide[i] = (cur & 0xff).to_u8()
+        carry = cur >> 8
+    }
+    let s_scalar = reduce_mod_l(wide)
+
+    let sig = Vec.with_capacity<u8>(64)
+    for i in 0u64..32u64 { sig.push(r_encoded[i]) }
+    for i in 0u64..32u64 { sig.push(s_scalar[i]) }
+    .Some(sig)
+}

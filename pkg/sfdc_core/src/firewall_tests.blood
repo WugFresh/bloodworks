@@ -1,6 +1,8 @@
 namespace sfdc_core
 
 priv const ORG: str = "00Dxx0000001gEREAY"
+priv const REPORT_ID: str = "00Oxx0000001gEREAY"
+priv const RT_ID: str = "012xx0000001gEREAY"
 priv const PRODUCTION: str = r#"{"records":[{"Id":"00Dxx0000001gEREAY","IsSandbox":false,"TrialExpirationDate":null}]}"#
 priv const SANDBOX: str = r#"{"records":[{"Id":"00Dxx0000001gEREAY","IsSandbox":true,"TrialExpirationDate":null}]}"#
 
@@ -33,15 +35,131 @@ test "host allowlist compares complete labels of bare HTTPS origins" {
     }
 }
 
-test "invalid origin paths and headers never reach the sender" {
+test "invalid origin paths, unlisted routes and bad headers never reach the sender" {
     provide { PolicyTest, StubTransport([]) } {
         let policy = Policy { org_id: ORG, journal_dir: "/intents" }
         for path in ["https://evil.test", "//evil.test", "query/../tooling/executeAnonymous",
-            "query/%2E%2E/tooling", "query/..%2Ftooling", "limits\r\nX: a"] {
+            "query/%2E%2E/tooling", "query/..%2Ftooling", "limits\r\nX: a",
+            "unlisted/endpoint", "analytics/reports/$REPORT_ID/clone"] {
             assert simulate(policy, .{ path: path.clone() }).exit == 2
         }
+        assert simulate(policy, .{ method: .Post, path: "analytics/reports/$REPORT_ID?cloneId=$REPORT_ID", body: "{}" }).exit == 2
+        assert simulate(policy, .{ method: .Patch, path: "sobjects/Account", body: "{}" }).exit == 2
         assert simulate(policy, .{ path: "limits", modified_since: "x\nInjected: true" }).exit == 2
+        assert simulate(policy, .{ path: "query?q=SELECT+Id+FROM+Account", headers: [.QueryBatchSize(100)] }).exit == 2
         assert Recorder.calls() == 0
+    }
+}
+
+test "default-deny route table separates Read siblings from MutateMetadata, MutateData and CheckOnly" {
+    // Analytics report runs, parameterizedSearch, layouts, QuickActions, UI-API picklists, tabs & appMenu are Read
+    for req in [
+        Request { method: .Get, path: "analytics/reports/$REPORT_ID" },
+        Request { method: .Get, path: "analytics/reports/$REPORT_ID?includeDetails=false" },
+        Request { method: .Post, path: "analytics/reports/$REPORT_ID", body: r#"{"reportMetadata":{}}"# },
+        Request { method: .Post, path: "parameterizedSearch", body: r#"{"q":"Acme"}"# },
+        Request { method: .Get, path: "sobjects/Opportunity/describe/layouts/$RT_ID" },
+        Request { method: .Get, path: "sobjects/Opportunity/quickActions/New_Deal/describe" },
+        Request { method: .Get, path: "ui-api/object-info/Opportunity/picklist-values/$RT_ID" },
+        Request { method: .Get, path: "tabs" },
+        Request { method: .Get, path: "appMenu/AppSwitcher" },
+    ] {
+        let d = classify_route(req)
+        assert d.effect == .Read
+    }
+
+    // Report create & clone are MutateMetadata
+    assert classify_route(.{ method: .Post, path: "analytics/reports", body: "{}" }).effect == .MutateMetadata
+    assert classify_route(.{ method: .Post, path: "analytics/reports?cloneId=$REPORT_ID", body: "{}" }).effect == .MutateMetadata
+    assert classify_route(.{ method: .Patch, path: "analytics/reports/$REPORT_ID", body: "{}" }).effect == .MutateMetadata
+
+    // Synchronous report runs and streaming queries get LongRead (90s), with retry_on_timeout=false on reports
+    let rep_run = classify_route(.{ method: .Post, path: "analytics/reports/$REPORT_ID", body: "{}" })
+    assert rep_run.timeout == .LongRead && !rep_run.retry_on_timeout
+    let q_run = classify_route(.{ method: .Get, path: "query?q=SELECT+Id+FROM+Account" })
+    assert q_run.timeout == .LongRead && q_run.retry_on_timeout
+
+    // ContainerAsyncRequest distinguishes IsCheckOnly=true from live deploy
+    assert classify_route(.{
+        method: .Post, path: "tooling/sobjects/ContainerAsyncRequest", body: r#"{"IsCheckOnly":true}"#
+    }).effect == .CheckOnly
+    assert classify_route(.{
+        method: .Post, path: "tooling/sobjects/ContainerAsyncRequest", body: r#"{"IsCheckOnly":false}"#
+    }).effect == .MutateCodeOrExec
+
+    // Declared effect mismatch fails closed
+    assert classify_route(.{
+        method: .Post, path: "analytics/reports", body: "{}", declared_effect: .Some(.Read)
+    }).effect == .Denied
+}
+
+test "synchronous report runs allow Read on read-only production and mark timeouts non-retryable" {
+    provide { PolicyTest, StubTransport([
+        Response { status: 200, body: r#"{"allData":true,"factMap":{}}"# },
+        fault(6, "E_TIMEOUT"),
+    ]) } {
+        let policy = Policy { org_id: ORG, journal_dir: "/intents", read_only: true }
+        let ok_run = simulate(policy, .{ method: .Post, path: "analytics/reports/$REPORT_ID", body: "{}" })
+        assert ok_run.exit == 0 && Recorder.calls() == 1
+        assert Recorder.last().timeout_tier == .Some(.LongRead)
+
+        let timed_out = simulate(policy, .{ method: .Get, path: "analytics/reports/$REPORT_ID" })
+        assert timed_out.exit == 6 && timed_out.code == "E_TIMEOUT" && !timed_out.retryable
+        assert Recorder.calls() == 2
+
+        // Sibling clone/create on the exact same read-only production policy is blocked before network!
+        let clone_blocked = simulate(policy, .{ method: .Post, path: "analytics/reports?cloneId=$REPORT_ID", body: "{}" })
+        assert clone_blocked.exit == 4 && clone_blocked.code == "E_PROD_WRITE_BLOCKED"
+        assert Recorder.calls() == 2
+    }
+}
+
+test "write_scope enforces (object, op) ceiling even when BSF_PROD_WRITES=allow:<org> is set" {
+    let scope: Option<Vec<str>> = .Some([
+        "Task:create", "Event:create", "ContentNote:create", "Opportunity:update", "Report:create"
+    ])
+    provide { PolicyTest, StubTransport([
+        Response { body: PRODUCTION },
+        Response { status: 201, body: r#"{"id":"00T000000000001AAA","success":true}"# },
+        Response { status: 204 },
+        Response { status: 200, body: r#"{"compositeResponse":[{"httpStatusCode":201},{"httpStatusCode":201}]}"# },
+        Response { status: 201, body: r#"{"id":"00Oxx0000001gESEAY"}"# },
+    ]) } {
+        std.sys.Env.Test.set("BSF_PROD_WRITES", "allow:$ORG")
+        let policy = Policy { org_id: ORG, journal_dir: "/intents", session_bind: "bind-scope", write_scope: scope }
+
+        // In-scope writes succeed (and share WriteTicket after first Organization verification)
+        let task_res = simulate(policy, .{ method: .Post, path: "sobjects/Task", body: r#"{"Subject":"Call"}"# })
+        assert task_res.status == 201
+        policy.ticket = task_res.ticket
+
+        let opp_res = simulate(policy, .{ method: .Patch, path: "sobjects/Opportunity/006000000000001AAA", body: r#"{"StageName":"Closed Won"}"# })
+        assert opp_res.status == 204
+
+        // Composite batch creating ContentNote + ContentDocumentLink is permitted under ContentNote:create
+        let note_batch = r#"{"allOrNone":true,"compositeRequest":[
+            {"method":"POST","url":"/services/data/v63.0/sobjects/ContentNote","referenceId":"note","body":{"Title":"Call"}},
+            {"method":"POST","url":"/services/data/v63.0/sobjects/ContentDocumentLink","referenceId":"link","body":{"ContentDocumentId":"@{note.id}"}}
+        ]}"#
+        let comp_res = simulate(policy, .{ method: .Post, path: "composite", body: note_batch })
+        assert comp_res.status == 200
+
+        // Report clone is permitted under Report:create
+        let rep_res = simulate(policy, .{ method: .Post, path: "analytics/reports?cloneId=$REPORT_ID", body: "{}" })
+        assert rep_res.status == 201
+        let calls_before_denials = Recorder.calls()
+
+        // Out-of-scope mutations fail closed with E_PROD_WRITE_BLOCKED before hitting transport!
+        for denied_req in [
+            Request { method: .Post, path: "sobjects/Opportunity", body: r#"{"Name":"New"}"# },
+            Request { method: .Delete, path: "sobjects/Account/001000000000001AAA" },
+            Request { method: .Delete, path: "analytics/reports/$REPORT_ID" },
+            Request { method: .Post, path: "composite", body: r#"{"allOrNone":true,"compositeRequest":[{"method":"DELETE","url":"/services/data/v63.0/sobjects/Task/00T000000000001AAA","referenceId":"d1"}]}"# },
+        ] {
+            let blocked = simulate(policy, denied_req)
+            assert blocked.exit == 4 && blocked.code == "E_PROD_WRITE_BLOCKED"
+        }
+        assert Recorder.calls() == calls_before_denials
     }
 }
 
@@ -56,7 +174,7 @@ test "only parent environment grants production permission, scoped to confirmed 
         assert write_allowed(policy, org, false)
         assert !write_allowed(policy, org, true)
         assert !write_allowed(policy, .{ id: "00Dxx0000001gEREAX", tier: .Sandbox }, false)
-        assert simulate(policy, .{ method: .Post, path: "sobjects/Account" }).status == 201
+        assert simulate(policy, .{ method: .Post, path: "sobjects/Account", body: "{}" }).status == 201
         assert Recorder.calls() == 2
         assert Recorder.last().method == .Post
         policy.read_only = true
@@ -97,10 +215,11 @@ test "post-send loss, 408 and 5xx never replay and leave a payload-free durable 
     for method in [Method.Post, Method.Patch, Method.Delete, Method.Get] {
         provide { PolicyTest, StubTransport([Response { body: SANDBOX }, fault(6, "E_CONNECTION")]) } {
             let policy = Policy { org_id: ORG, journal_dir: "/intents", allow_anonymous_apex: true }
-            let req = if method == .Get {
-                Request { path: "tooling/executeAnonymous/?anonymousBody=privateValue" }
-            } else {
-                Request { method, path: "sobjects/Account", body: "{\"Name\":\"privateValue\"}" }
+            let req = match method {
+                .Get => Request { path: "tooling/executeAnonymous/?anonymousBody=privateValue" },
+                .Post => Request { method, path: "sobjects/Account", body: "{\"Name\":\"privateValue\"}" },
+                .Patch => Request { method, path: "sobjects/Account/001000000000001AAA", body: "{\"Name\":\"privateValue\"}" },
+                .Delete => Request { method, path: "sobjects/Account/001000000000001AAA" },
             }
             let reply = simulate(policy, req)
             assert reply.exit == 77 && reply.code == "OUTCOME_UNKNOWN"

@@ -38,6 +38,52 @@ test "version one defaults and typed field curation" {
     assert lens.object_for("Account").default_fields.is_empty()
 }
 
+test "version two supports write_scope, queries, higher binary caps, and object contract fields" {
+    let lens = parse_lens(r#"schema_version = 2
+        [limits]
+        default_query_limit = 500
+        max_rows = 2000
+        max_output_bytes = 1048576
+
+        [orgs.00Dxx0000001gEREAY]
+        tier = "production"
+        write_scope = ["Task:create", "Event:create", "ContentNote:create", "Opportunity:update", "Report:create"]
+
+        [queries.my_open_pipeline]
+        description = "Open pipeline closing next 90 days"
+        soql = """
+SELECT Id, Name, StageName, Amount, CloseDate, Account.Name
+FROM Opportunity
+WHERE IsClosed = false AND CloseDate = NEXT_90_DAYS
+ORDER BY CloseDate ASC
+"""
+
+        [objects.Account]
+        triangulate_fields = ["Name", "BillingStreet", "BillingCity", "BillingState", "Site", "Parent.Name"]
+        required_on_create = ["Name", "BillingState"]
+        required_on_update = ["BillingCity"]
+        intent_field = "Description"
+    "#)?
+    assert lens.limits.default_query_limit == 500
+    assert lens.limits.max_rows == 2000
+    assert lens.limits.max_output_bytes == 1048576
+    assert lens.allows_write_target("00Dxx0000001gEREAY", "Task", "create")
+    assert lens.allows_write_target("00Dxx0000001gEREAY", "Opportunity", "update")
+    assert !lens.allows_write_target("00Dxx0000001gEREAY", "Opportunity", "create")
+    assert !lens.allows_write_target("00Dxx0000001gEREAY", "Account", "delete")
+    assert lens.vetoes_write_scope("00Dxx0000001gEREAY", "Account", "delete")
+    let q = lens.query_for("MY_OPEN_PIPELINE") ?? NamedQuery { name: "", soql: "" }
+    assert q.name == "my_open_pipeline"
+    assert q.soql.contains("NEXT_90_DAYS")
+    let acct = lens.object_for("account")
+    assert acct.triangulate_fields.len() == 6
+    assert acct.required_on_create == ["Name", "BillingState"]
+    assert acct.required_on_update == ["BillingCity"]
+    assert acct.intent_field == "Description"
+    assert lens_failure("schema_version = 2\n[limits]\nmax_rows = 2001") == "E_CONFIG_LIMITS"
+    assert lens_failure("schema_version = 2\n[limits]\nmax_output_bytes = 1048577") == "E_CONFIG_LIMITS"
+}
+
 test "hidden globs are anchored, case insensitive and accept stars in any position" {
     let lens = parse_lens(r#"schema_version = 1
         [objects.Account]
@@ -81,35 +127,43 @@ test "secret markers fail without returning TOML content even in nested and esca
     assert lens_failure("# access_token") == "E_SECRET_IN_CONFIG"
 }
 
-test "curated SObject field API names allow *_Token__c and Secretary_Name__c while reporting line numbers" {
-    let lens = parse_lens(r#"schema_version = 1
-        # Hide legacy Sync_Token__c and expose Secretary_Name__c
+test "curated SObject field API names allow Password_Reset_Date__c, *_Token__c and spans" {
+    let lens = parse_lens_named(r#"schema_version = 2
+        # Hide legacy Sync_Token__c and Password_Reset_Date__c while exposing Secretary_Name__c
         [privacy]
         redact_dml_messages = false
         [objects.Contact]
-        default_fields = ["Id", "Secretary_Name__c", "Sync_Token__c"]
+        default_fields = ["Id", "Secretary_Name__c", "Sync_Token__c", "Password_Reset_Date__c"]
         hidden_fields = ["*_Token__c", "Legacy_Password_Hash__c", "Secretary_*"]
         [objects.Contact.presets]
-        recent = "Secretary_Name__c != null AND Birthdate >= 2027-01-01 AND CreatedDate >= 2027-01-01T00:00:00Z"
-    "#)?
+        recent = """
+            Secretary_Name__c != null
+            AND Password_Reset_Date__c = LAST_90_DAYS
+            AND Birthdate >= 2027-01-01
+            AND CreatedDate >= 2027-01-01T00:00:00Z
+        """
+    "#, "repo/bloodforce.toml")?
     assert lens.redact_dml_messages == .Some(false)
     assert lens.has_source
     let contact = lens.object_for("Contact")
-    assert contact.default_fields.contains("Secretary_Name__c")
+    assert contact.default_fields.contains("Password_Reset_Date__c")
     assert contact.hidden("Push_Token__c")
     assert contact.preset("recent").is_some()
-    let bad = try parse_lens("schema_version = 1\n[objects.Account]\nunknown_key = true\n")
-    assert bad is .Err(err) && err.kind == .Object && err.line == 3
+    let bad = try parse_lens_named("schema_version = 2\n[objects.Account]\nunknown_key = true\n", "repo/bloodforce.toml")
+    assert bad is .Err(err) && err.kind == .Object && err.line == 3 && err.span() == "repo/bloodforce.toml:3:objects.Account.unknown_key"
 }
 
 test "reject unknown keys, invalid policy types, limits, names and unsafe field paths" {
     assert lens_failure("") == "E_CONFIG_VERSION"
-    assert lens_failure("schema_version = 2") == "E_CONFIG_VERSION"
+    assert lens_failure("schema_version = 0") == "E_CONFIG_VERSION"
+    assert lens_failure("schema_version = 3") == "E_CONFIG_VERSION"
     assert lens_failure("schema_version = 1\nschema_version = 1") == "E_CONFIG_SYNTAX"
     for fragment in ["read_only = true", "[limits]\nmax_rows = 0", "[limits]\ndefault_query_limit = 201",
         "[limits]\nmax_output_bytes = -1", "[limits]\nmax_rows = 5.0", "[orgs.prod]\nread_only = true",
         "[orgs.00Dxx0000001gEREAY]\nread_only = 'false'", "[orgs.00Dxx0000001gEREAY]\nreadOnly = true",
         "[orgs.00Dxx0000001gEREAY]\ntier = 'dev_alias'", "[objects.'--bad']",
+        "[orgs.00Dxx0000001gEREAY]\nwrite_scope = ['Account:truncate']",
+        "[queries.bad]\nsoql = 'DELETE FROM Account'",
         "[objects.Account]\nhidden_fields = ['*Name?']", "[objects.Account]\nhidden_fields = ['*;']",
         "[objects.Account]\nhidden_fields = ['A..*']", "[objects.Account]\ndefault_fields = ['*Name']"] {
         assert lens_failure("schema_version = 1\n${fragment}") != "OK"
@@ -119,15 +173,38 @@ test "reject unknown keys, invalid policy types, limits, names and unsafe field 
     }
 }
 
-test "presets accept bounded complete predicates and refuse extra query clauses" {
-    for predicate in ["Name LIKE 'Acme%'", "Owner.Name = 'O\\'Brien'", "CloseDate = LAST_N_DAYS:30",
-        "CloseDate >= 2027-01-01", "CreatedDate >= 2027-01-01T12:30:45Z",
+test "presets accept full SOQL date literal grammar and multiline predicates" {
+    for predicate in [
+        "Name LIKE 'Acme%'",
+        "Owner.Name = 'O\\'Brien'",
+        "CloseDate = LAST_N_DAYS:30",
+        "CloseDate = NEXT_N_DAYS:14",
+        "CloseDate = LAST_90_DAYS",
+        "CloseDate = NEXT_90_DAYS",
+        "CloseDate = LAST_N_WEEKS:4",
+        "CloseDate = NEXT_N_MONTHS:6",
+        "CloseDate = LAST_N_QUARTERS:2",
+        "CloseDate = NEXT_N_YEARS:1",
+        "CloseDate = LAST_N_FISCAL_QUARTERS:3",
+        "CloseDate = NEXT_N_FISCAL_YEARS:2",
+        "CloseDate = N_DAYS_AGO:7",
+        "CloseDate = N_WEEKS_AGO:2",
+        "CloseDate = N_MONTHS_AGO:3",
+        "CloseDate = N_QUARTERS_AGO:1",
+        "CloseDate = N_YEARS_AGO:5",
+        "CloseDate = N_FISCAL_QUARTERS_AGO:2",
+        "CloseDate = N_FISCAL_YEARS_AGO:1",
+        "CloseDate >= 2027-01-01\nAND (\n  StageName = 'Prospecting'\n  OR StageName = 'Qualification'\n)",
+        "CreatedDate >= 2027-01-01T12:30:45Z",
         "CreatedDate < 2027-02-28T23:59:59.999+00:00",
-        "(Amount >= -4.2 OR Amount = null) AND Status NOT IN ('New', 'Open')", "NOT (Active__c = false)"] {
+        "(Amount >= -4.2 OR Amount = null) AND Status NOT IN ('New', 'Open')",
+        "NOT (Active__c = false)",
+    ] {
         assert valid_predicate(predicate)
     }
     for predicate in ["", "Name = 'unclosed", "Id != null LIMIT 9", "Name = 'x' /* bad */", "Name = 'a';",
         "Id IN (SELECT Id FROM Account)", "Name = 'x' --", "Active__c = true FOR UPDATE", "Name = 'a\nb'",
+        "CloseDate = LAST_N_DAYS:0", "CloseDate = LAST_N_CENTURIES:1",
         "CloseDate >= 2027-13-01", "CloseDate >= 2027-02-29", "CreatedDate >= 2027-01-01T25:00:00Z",
         "Id != null)", "(Id != null", "Amount > 1 AND", "SELECT Name FROM User", "Id = :bound", "Name = 'a\\'"] {
         assert !valid_predicate(predicate)
@@ -135,20 +212,29 @@ test "presets accept bounded complete predicates and refuse extra query clauses"
     assert lens_failure("schema_version = 1\n[objects.Account.presets]\nx = 'Id != null ORDER BY Name'") == "E_CONFIG_PREDICATE"
 }
 
-test "discovery selects curation by precedence and retains stricter policy across all layers" {
+test "discovery selects curation by precedence and intersects write_scope one-way across layers" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("global")?
         std.sys.Fs.make_dir_all("repo")?
         assert load_lens("", "repo", "")?.orgs.is_empty()
-        std.sys.write_text("global/bloodforce.toml", "schema_version = 1\n[context]\ndomain_notes = 'global'\n[orgs.00Dxx0000001gEREAY]\nallow_anonymous_apex = false")?
+        std.sys.write_text("global/bloodforce.toml", r#"schema_version = 2
+            [context]
+            domain_notes = 'global'
+            [orgs.00Dxx0000001gEREAY]
+            allow_anonymous_apex = false
+            [orgs.00Dxx0000001gESEAY]
+            write_scope = ["Task:create", "Opportunity:update"]
+        "#)?
         assert load_lens("", "repo", "global")?.domain_notes == "global"
-        std.sys.write_text("repo/bloodforce.toml", r#"schema_version = 1
+        std.sys.write_text("repo/bloodforce.toml", r#"schema_version = 2
             [limits]
             max_rows = 80
             [orgs.00Dxx0000001gEREAY]
             tier = "production"
             alias_hint = "prod"
             read_only = true
+            [orgs.00Dxx0000001gESEAY]
+            write_scope = ["Task:create", "Account:create"]
             [objects.Account]
             default_fields = ["Name"]
             [objects.Account.presets]
@@ -162,6 +248,8 @@ test "discovery selects curation by precedence and retains stricter policy acros
             [orgs.00Dxx0000001gEREAY]
             read_only = false
             tier = "sandbox"
+            [orgs.00Dxx0000001gESEAY]
+            write_scope = ["Task:create", "Opportunity:update", "Account:delete"]
             [objects.Account]
             hidden_fields = ["Old_*"]
             [objects.Account.presets]
@@ -170,6 +258,10 @@ test "discovery selects curation by precedence and retains stricter policy acros
         let lens = load_lens("", "repo", "global")?
         assert lens.domain_notes == "local"
         assert lens.limits.default_query_limit == 25 && lens.limits.max_rows == 80
+        assert lens.allows_write_target("00Dxx0000001gESEAY", "Task", "create")
+        assert !lens.allows_write_target("00Dxx0000001gESEAY", "Opportunity", "update")
+        assert !lens.allows_write_target("00Dxx0000001gESEAY", "Account", "create")
+        assert !lens.allows_write_target("00Dxx0000001gESEAY", "Account", "delete")
         let object = lens.object_for("Account")
         assert object.default_fields[0] == "Name" && object.hidden("Old_Key__c")
         assert object.presets.len() == 1 && object.presets[0].predicate == "Active__c = false"
@@ -183,6 +275,6 @@ test "discovery selects curation by precedence and retains stricter policy acros
         assert (try load_lens("missing.toml", "repo", "global")).is_err()
         std.sys.write_text("repo/.bloodforce.local.toml", "secret = 1")?
         let secret_res = try load_lens("explicit.toml", "repo", "global")
-        assert secret_res is .Err(err) && err.kind == .Secret && err.line == 1
+        assert secret_res is .Err(err) && err.kind == .Secret && err.line == 1 && err.span() == "repo/.bloodforce.local.toml:1"
     }
 }

@@ -1,0 +1,671 @@
+namespace sfdc_project
+
+@derive(Copy, Eq, Show)
+pub enum ContractOp { Create, Update }
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct DependentPicklistRule {
+    pub controller_value: str,
+    pub allowed_values: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ContractField {
+    pub name: str,
+    @std.Json(rename: "type")
+    pub kind: str,
+    pub required: bool = false,
+    pub nillable: bool = false,
+    pub defaulted_on_create: bool = false,
+    pub restricted_picklist: bool = false,
+    pub source: str = "schema",
+    @std.Json(omit_empty)
+    pub controller_name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub allowed_values: Vec<str> = [],
+    @std.Json(omit_empty)
+    pub dependent_rules: Vec<DependentPicklistRule> = [],
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct WriteContract {
+    pub sobject: str,
+    pub op: str,
+    @std.Json(omit_empty)
+    pub record_type_id: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub record_type_name: Option<str> = .None,
+    @std.Json(omit_empty)
+    pub quick_action: Option<str> = .None,
+    pub guarantee: str,
+    pub required_fields: Vec<ContractField> = [],
+    pub writable_fields: Vec<ContractField> = [],
+}
+
+pub struct LayoutPicklistSubset {
+    pub field: str,
+    pub entries: Vec<PicklistEntry> = [],
+}
+
+pub struct LayoutOverlay {
+    pub record_type_id: str = "",
+    pub required_for_new: Vec<str> = [],
+    pub required_for_update: Vec<str> = [],
+    pub picklists: Vec<LayoutPicklistSubset> = [],
+}
+
+pub struct UiApiFieldPicklist {
+    pub field: str,
+    pub controller_values: Map<str, u64> = Map.new<str, u64>(),
+    pub entries: Vec<PicklistEntry> = [],
+}
+
+pub struct UiApiPicklistOverlay {
+    pub fields: Vec<UiApiFieldPicklist> = [],
+}
+
+pub struct QuickActionOverlay {
+    pub action_name: str = "",
+    pub target_sobject: str = "",
+    pub required_fields: Vec<str> = [],
+    pub layout_fields: Vec<str> = [],
+    pub defaulted_fields: Vec<str> = [],
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ContractIssue {
+    pub field: str,
+    pub code: str,
+    pub message: str,
+    @std.Json(omit_empty)
+    pub allowed_values: Vec<str> = [],
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ContractCheck {
+    pub ready: bool,
+    pub missing: Vec<str> = [],
+    pub invalid: Vec<ContractIssue> = [],
+}
+
+/// Test whether `controller_index` is enabled in a Salesforce `validFor` Base64 bitmask.
+pub fn valid_for_matches(valid_for_b64: str, controller_index: u64) -> bool {
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(valid_for_b64), .Standard) else { return false }
+    let byte_idx = controller_index / 8
+    if byte_idx >= bytes.len() { return false }
+    let bit_mask = (1u64 << (7 - (controller_index % 8))).to_u8()
+    (bytes[byte_idx] & bit_mask) != 0
+}
+
+/// Decode all set controller indices `[0..max_count)` in a `validFor` Base64 bitmask.
+pub fn decode_valid_for_indices(valid_for_b64: str, max_count: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(valid_for_b64), .Standard) else { return out }
+    let cap = std.num.min(max_count, bytes.len() * 8)
+    for idx in 0..cap {
+        let mask = (1u64 << (7 - (idx % 8))).to_u8()
+        if (bytes[idx / 8] & mask) != 0 {
+            out.push(idx)
+        }
+    }
+    out
+}
+
+priv fn push_unique_name(mut list: Vec<str>, candidate: str) {
+    if !api_name(candidate) { return }
+    for existing in list {
+        if std.text.eq_ignore_ascii_case(existing, candidate) { return }
+    }
+    list.push(candidate.clone())
+}
+
+priv fn contains_name_ci(list: [str], needle: str) -> bool {
+    for item in list {
+        if std.text.eq_ignore_ascii_case(item, needle) { return true }
+    }
+    false
+}
+
+priv fn parse_layout_node(layout: std.json.Value, mut out: LayoutOverlay) {
+    if (layout.get("id") ?? .Null).as_str() is .Some(id) {
+        if valid_record_type_id(id) || id.len() == 15 || id.len() == 18 {
+            out.record_type_id = id
+        }
+    }
+    let sections = layout.get("editLayoutSections") ?? .Null
+    if sections.is_array() {
+        for s_idx in 0..sections.len() {
+            let sec = sections.at(s_idx) ?? .Null
+            let rows = sec.get("layoutRows") ?? .Null
+            if !rows.is_array() { continue }
+            for r_idx in 0..rows.len() {
+                let row = rows.at(r_idx) ?? .Null
+                let items = row.get("layoutItems") ?? .Null
+                if !items.is_array() { continue }
+                for i_idx in 0..items.len() {
+                    let item = items.at(i_idx) ?? .Null
+                    let req = (item.get("required") ?? .Null).as_bool() ?? false
+                    if !req { continue }
+                    let edit_new = (item.get("editableForNew") ?? .Null).as_bool() ?? true
+                    let edit_upd = (item.get("editableForUpdate") ?? .Null).as_bool() ?? true
+                    let comps = item.get("layoutComponents") ?? .Null
+                    if !comps.is_array() { continue }
+                    for c_idx in 0..comps.len() {
+                        let comp = comps.at(c_idx) ?? .Null
+                        let comp_type = (comp.get("type") ?? .Null).as_str() ?? "Field"
+                        if comp_type != "Field" { continue }
+                        let val = (comp.get("value") ?? .Null).as_str() ?? ""
+                        if edit_new { push_unique_name(mut out.required_for_new, val) }
+                        if edit_upd { push_unique_name(mut out.required_for_update, val) }
+                    }
+                }
+            }
+        }
+    }
+    let rt_picklists = layout.get("picklistForRecordType") ?? .Null
+    if rt_picklists.is_array() {
+        for p_idx in 0..rt_picklists.len() {
+            let p_obj = rt_picklists.at(p_idx) ?? .Null
+            let field_name = (p_obj.get("picklistName") ?? .Null).as_str() ?? ""
+            if !api_name(field_name) { continue }
+            let vals = p_obj.get("picklistValues") ?? .Null
+            if !vals.is_array() { continue }
+            let entries = Vec.new<PicklistEntry>()
+            for v_idx in 0..vals.len() {
+                let v = vals.at(v_idx) ?? .Null
+                let active = (v.get("active") ?? .Null).as_bool() ?? true
+                if !active { continue }
+                let value = (v.get("value") ?? .Null).as_str() ?? ""
+                if value.is_empty() || value.len() > 512 { continue }
+                let label = (v.get("label") ?? .Null).as_str() ?? ""
+                let default_value = (v.get("defaultValue") ?? .Null).as_bool() ?? false
+                let vf_raw = (v.get("validFor") ?? .Null).as_str() ?? ""
+                let valid_for: Option<str> = if !vf_raw.is_empty() && valid_base64_mask(vf_raw) { .Some(vf_raw) } else { .None }
+                entries.push(PicklistEntry { value, label, active: true, default_value, valid_for })
+            }
+            out.picklists.push(LayoutPicklistSubset { field: field_name, entries })
+        }
+    }
+}
+
+/// Parse `GET sobjects/<SObject>/describe/layouts/<RecordTypeId>` (or `/describe/layouts`).
+pub fn parse_layout_overlay(body: str) -> Option<LayoutOverlay> {
+    let root = std.json.Value.parse(body) ?? return .None
+    if !root.is_object() { return .None }
+    let out = LayoutOverlay {}
+    let layouts = root.get("layouts") ?? .Null
+    if layouts.is_array() && layouts.len() > 0 {
+        parse_layout_node(layouts.at(0) ?? .Null, mut out)
+        return .Some(out)
+    }
+    if (try root.get("editLayoutSections")).is_ok() || (try root.get("picklistForRecordType")).is_ok() {
+        parse_layout_node(root, mut out)
+        return .Some(out)
+    }
+    .None
+}
+
+/// Parse `GET ui-api/object-info/<SObject>/picklist-values/<RecordTypeId>`.
+pub fn parse_ui_api_picklists(body: str) -> Option<UiApiPicklistOverlay> {
+    let stream = std.json.Cursor.new(body)
+    let doc = (stream.next_doc() ?? return .None)?
+    if !stream.at_end() { return .None }
+    let field_map = doc.field("picklistFieldValues") ?? return .None
+    let fields = Vec.new<UiApiFieldPicklist>()
+    loop {
+        let .Some(entry) = (field_map.next_field() ?? return .None) else { break }
+        let field_name = entry.key_str() ?? return .None
+        if !api_name(field_name) { continue }
+        let controller_values = Map.new<str, u64>()
+        if (try entry.value.field("controllerValues")) is .Ok(ctrl_cur) {
+            let c_iter = ctrl_cur
+            loop {
+                let .Ok(.Some(cf)) = try c_iter.next_field() else { break }
+                if (try cf.key_str()) is .Ok(ck) && (try cf.value.as_u64()) is .Ok(idx) {
+                    controller_values.insert(ck, idx)
+                }
+            }
+        }
+        let entries = Vec.new<PicklistEntry>()
+        if (try entry.value.field("values")) is .Ok(vals_cur) {
+            let v_iter = vals_cur
+            loop {
+                let .Ok(.Some(v_elem)) = try v_iter.next_elem() else { break }
+                let val_str = v_elem.str_or("value", "") ?? ""
+                if val_str.is_empty() || val_str.len() > 512 { continue }
+                let label_str = v_elem.str_or("label", "") ?? ""
+                let valid_for: Option<str> = if (try v_elem.field("validFor")) is .Ok(vf_arr) {
+                    let indices = Vec.new<u64>()
+                    let max_idx = 0u64
+                    let vf_iter = vf_arr
+                    loop {
+                        let .Ok(.Some(idx_elem)) = try vf_iter.next_elem() else { break }
+                        if (try idx_elem.as_u64()) is .Ok(n) && n < 2048 {
+                            if n + 1 > max_idx { max_idx = n + 1 }
+                            indices.push(n)
+                        }
+                    }
+                    if indices.is_empty() {
+                        .None
+                    } else {
+                        let packed = Vec.filled<u8>((max_idx + 7) / 8, 0u8)
+                        for idx in indices {
+                            packed[idx / 8] = packed[idx / 8] | (1u64 << (7 - (idx % 8))).to_u8()
+                        }
+                        .Some(std.enc.base64_str(packed, .Standard))
+                    }
+                } else {
+                    .None
+                }
+                entries.push(PicklistEntry { value: val_str, label: label_str, active: true, valid_for })
+            }
+        }
+        fields.push(UiApiFieldPicklist { field: field_name, controller_values, entries })
+    }
+    .Some(UiApiPicklistOverlay { fields })
+}
+
+/// Parse `GET sobjects/<SObject>/quickActions/<ActionName>/describe`.
+pub fn parse_quick_action_overlay(body: str) -> Option<QuickActionOverlay> {
+    let root = std.json.Value.parse(body) ?? return .None
+    if !root.is_object() { return .None }
+    let out = QuickActionOverlay {
+        action_name: (root.get("name") ?? .Null).as_str() ?? "",
+        target_sobject: (root.get("targetSobjectType") ?? .Null).as_str() ?? "",
+    }
+    let defaults = root.get("defaultValues") ?? .Null
+    if defaults.is_array() {
+        for i in 0..defaults.len() {
+            let d = defaults.at(i) ?? .Null
+            let fname = (d.get("field") ?? .Null).as_str() ?? ""
+            push_unique_name(mut out.defaulted_fields, fname)
+        }
+    }
+    let layout = root.get("layout") ?? .Null
+    let rows = layout.get("layoutRows") ?? .Null
+    if rows.is_array() {
+        for r_idx in 0..rows.len() {
+            let row = rows.at(r_idx) ?? .Null
+            let items = row.get("layoutItems") ?? .Null
+            if !items.is_array() { continue }
+            for i_idx in 0..items.len() {
+                let item = items.at(i_idx) ?? .Null
+                let req = (item.get("required") ?? .Null).as_bool() ?? false
+                let edit = (item.get("editableForNew") ?? .Null).as_bool() ?? true
+                let comps = item.get("layoutComponents") ?? .Null
+                if !comps.is_array() { continue }
+                for c_idx in 0..comps.len() {
+                    let comp = comps.at(c_idx) ?? .Null
+                    let comp_type = (comp.get("type") ?? .Null).as_str() ?? "Field"
+                    if comp_type != "Field" { continue }
+                    let fname = (comp.get("value") ?? .Null).as_str() ?? ""
+                    if edit { push_unique_name(mut out.layout_fields, fname) }
+                    if req && edit { push_unique_name(mut out.required_fields, fname) }
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn resolve_record_type(desc: Describe, selector: str) -> Option<RecordTypeInfo> {
+    if !selector.is_empty() {
+        for rt in desc.record_type_infos {
+            if rt.record_type_id == selector || std.text.eq_ignore_ascii_case(rt.developer_name, selector)
+                || std.text.eq_ignore_ascii_case(rt.name, selector) {
+                return .Some(rt.clone())
+            }
+        }
+        return .None
+    }
+    for rt in desc.record_type_infos {
+        if rt.default_record_type_mapping && rt.available { return .Some(rt.clone()) }
+    }
+    for rt in desc.record_type_infos {
+        if rt.available { return .Some(rt.clone()) }
+    }
+    .None
+}
+
+priv fn controller_values_for(desc: Describe, controller_name: str, ui_ctrl: Map<str, u64>) -> Vec<(str, u64)> {
+    let pairs = Vec.new<(str, u64)>()
+    for field in desc.fields {
+        if !std.text.eq_ignore_ascii_case(field.name, controller_name) { continue }
+        if field.kind == "boolean" {
+            pairs.push(("false", 0u64))
+            pairs.push(("true", 1u64))
+            return pairs
+        }
+        for idx in 0..field.picklist_values.len() {
+            let val = field.picklist_values[idx].value.clone()
+            let bit_idx = ui_ctrl.lookup(val) ?? idx
+            pairs.push((val, bit_idx))
+        }
+        return pairs
+    }
+    pairs
+}
+
+priv fn build_dependent_rules(
+    desc: Describe,
+    controller_name: str,
+    entries: [PicklistEntry],
+    ui_ctrl: Map<str, u64>,
+) -> Vec<DependentPicklistRule> {
+    let rules = Vec.new<DependentPicklistRule>()
+    let has_mask = false
+    for e in entries {
+        if e.valid_for.is_some() { has_mask = true }
+    }
+    if !has_mask { return rules }
+    let ctrl_vals = controller_values_for(desc, controller_name, ui_ctrl)
+    for (ctrl_val, bit_idx) in ctrl_vals {
+        let allowed = Vec.new<str>()
+        for e in entries {
+            if e.valid_for is .Some(mask) {
+                if valid_for_matches(mask, bit_idx) { allowed.push(e.value.clone()) }
+            } else {
+                allowed.push(e.value.clone())
+            }
+        }
+        rules.push(DependentPicklistRule { controller_value: ctrl_val.clone(), allowed_values: allowed })
+    }
+    rules
+}
+
+/// Assemble a universal write contract across `schema_v2` `Describe`, RecordType layout/UI-API
+/// picklist overlays, optional QuickAction metadata, and `bloodforce.toml` `ObjectLens` rules.
+pub fn build_write_contract(
+    desc: Describe,
+    op: ContractOp,
+    lens: ObjectLens,
+    record_type_selector: str = "",
+    layout: Option<LayoutOverlay> = .None,
+    ui_api: Option<UiApiPicklistOverlay> = .None,
+    quick_action: Option<QuickActionOverlay> = .None,
+) -> WriteContract {
+    let chosen_rt = resolve_record_type(desc, record_type_selector)
+    let lens_reqs = if op is .Create { lens.required_on_create } else { lens.required_on_update }
+    let has_config = !lens_reqs.is_empty() || !lens.hidden_fields.is_empty()
+    let guarantee = if quick_action.is_some() {
+        if has_config { "schema+quickAction+config" } else { "schema+quickAction" }
+    } else if layout.is_some() || ui_api.is_some() {
+        if has_config { "schema+layout+config" } else { "schema+layout" }
+    } else if has_config {
+        "schema+config"
+    } else {
+        "schema"
+    }
+
+    let required_fields = Vec.new<ContractField>()
+    let writable_fields = Vec.new<ContractField>()
+
+    for field in desc.fields {
+        if field.calculated || lens.hidden(field.name) { continue }
+        let writable = if op is .Create { field.createable } else { field.updateable }
+        if !writable { continue }
+        if quick_action is .Some(qa) {
+            if !qa.layout_fields.is_empty() && !contains_name_ci(qa.layout_fields, field.name)
+                && !contains_name_ci(lens_reqs, field.name) {
+                continue
+            }
+        }
+        let qa_defaulted = if quick_action is .Some(qa) {
+            contains_name_ci(qa.defaulted_fields, field.name)
+        } else {
+            false
+        }
+        let schema_req = (op is .Create) && !field.nillable && !field.defaulted_on_create && !qa_defaulted
+        let layout_req = if layout is .Some(lay) {
+            if op is .Create {
+                contains_name_ci(lay.required_for_new, field.name) && !field.defaulted_on_create && !qa_defaulted
+            } else {
+                contains_name_ci(lay.required_for_update, field.name)
+            }
+        } else {
+            false
+        }
+        let qa_req = if quick_action is .Some(qa) {
+            (op is .Create) && contains_name_ci(qa.required_fields, field.name) && !qa_defaulted
+        } else {
+            false
+        }
+        let lens_req = contains_name_ci(lens_reqs, field.name)
+        let is_req = schema_req || layout_req || qa_req || lens_req
+        let source = if schema_req {
+            "schema"
+        } else if qa_req {
+            "quickAction"
+        } else if layout_req {
+            "layout"
+        } else if lens_req {
+            "lens"
+        } else {
+            "schema"
+        }
+
+        // Select narrowest active RecordType picklist entries: UI-API -> Layout -> schema_v2 Describe.
+        let entries = field.picklist_values.clone()
+        let ui_ctrl = Map.new<str, u64>()
+        if layout is .Some(lay) {
+            for sub in lay.picklists {
+                if std.text.eq_ignore_ascii_case(sub.field, field.name) && !sub.entries.is_empty() {
+                    entries = sub.entries.clone()
+                }
+            }
+        }
+        if ui_api is .Some(ui) {
+            for sub in ui.fields {
+                if std.text.eq_ignore_ascii_case(sub.field, field.name) && !sub.entries.is_empty() {
+                    entries = sub.entries.clone()
+                    ui_ctrl = sub.controller_values.clone()
+                }
+            }
+        }
+
+        let allowed_values = Vec.new<str>()
+        for e in entries { allowed_values.push(e.value.clone()) }
+        let dependent_rules = if field.controller_name is .Some(ctrl) {
+            build_dependent_rules(desc, ctrl, entries, ui_ctrl)
+        } else {
+            []
+        }
+
+        let cf = ContractField {
+            name: field.name.clone(),
+            kind: field.kind.clone(),
+            required: is_req,
+            nillable: field.nillable,
+            defaulted_on_create: field.defaulted_on_create || qa_defaulted,
+            restricted_picklist: field.restricted_picklist,
+            source,
+            controller_name: field.controller_name.clone(),
+            allowed_values,
+            dependent_rules,
+        }
+        if is_req { required_fields.push(cf.clone()) }
+        writable_fields.push(move cf)
+    }
+
+    let rt_id: Option<str> = if chosen_rt is .Some(rt) { .Some(rt.record_type_id.clone()) } else { .None }
+    let rt_name: Option<str> = if chosen_rt is .Some(rt) {
+        .Some(if !rt.developer_name.is_empty() { rt.developer_name.clone() } else { rt.name.clone() })
+    } else {
+        .None
+    }
+    let qa_name: Option<str> = if quick_action is .Some(qa) {
+        if !qa.action_name.is_empty() { .Some(qa.action_name.clone()) } else { .None }
+    } else {
+        .None
+    }
+
+    WriteContract {
+        sobject: desc.name.clone(),
+        op: if op is .Create { "create" } else { "update" },
+        record_type_id: rt_id,
+        record_type_name: rt_name,
+        quick_action: qa_name,
+        guarantee,
+        required_fields,
+        writable_fields,
+    }
+}
+
+priv fn is_composite_ref(value: str) -> bool {
+    if !value.starts_with("@{") || !value.ends_with(".id}") || value.len() < 7 { return false }
+    let ref_name = value[2..value.len() - 4]
+    api_name(ref_name)
+}
+
+/// Offline preflight validator for `record plan` steps against a `WriteContract`,
+/// including `Task`/`Event` `Lead`-`WhoId` (`00Q...`) vs `WhatId` exclusivity and `validFor` rules.
+pub fn validate_record_against_contract(contract: WriteContract, fields_json: str) -> ContractCheck {
+    let stream = std.json.Cursor.new(fields_json)
+    let .Ok(.Some(doc)) = try stream.next_doc() else {
+        return ContractCheck {
+            ready: false,
+            invalid: [ContractIssue { field: "", code: "INVALID_JSON", message: "Expected a single JSON object." }],
+        }
+    }
+    if !stream.at_end() || (doc.kind() ?? .Null) != .Object {
+        return ContractCheck {
+            ready: false,
+            invalid: [ContractIssue { field: "", code: "INVALID_JSON", message: "Expected a single JSON object." }],
+        }
+    }
+
+    let provided_str = Map.new<str, str>()
+    let provided_null = Set.new<str>()
+    let provided_keys = Vec.new<str>()
+    let iter = doc
+    loop {
+        let .Ok(.Some(entry)) = try iter.next_field() else { break }
+        let .Ok(k) = try entry.key_str() else { continue }
+        let lower_k = std.text.ascii_lower_str(k)
+        provided_keys.push(k.clone())
+        let v_kind = entry.value.kind() ?? .Null
+        if v_kind == .Null {
+            let _ = provided_null.insert(lower_k)
+        } else if (try entry.value.as_str()) is .Ok(s) {
+            provided_str.insert(lower_k, s)
+        } else if v_kind == .Bool {
+            if (try entry.value.as_bool()) is .Ok(b) {
+                provided_str.insert(lower_k, if b { "true" } else { "false" })
+            }
+        } else {
+            if (try entry.value.raw()) is .Ok(raw) {
+                if (try std.bytes.to_str(raw)) is .Ok(s) {
+                    provided_str.insert(lower_k, s)
+                }
+            }
+        }
+    }
+
+    let missing = Vec.new<str>()
+    let invalid = Vec.new<ContractIssue>()
+
+    for req_f in contract.required_fields {
+        let key = std.text.ascii_lower_str(req_f.name)
+        if provided_null.contains(key) || (!provided_str.contains(key) && contract.op == "create") {
+            missing.push(req_f.name.clone())
+        } else if contract.op == "update" && req_f.source == "lens" && !provided_str.contains(key) {
+            missing.push(req_f.name.clone())
+        }
+    }
+
+    for key in provided_keys {
+        let lower_k = std.text.ascii_lower_str(key)
+        let matched: Option<ContractField> = .None
+        for wf in contract.writable_fields {
+            if std.text.ascii_lower_str(wf.name) == lower_k {
+                matched = .Some(wf.clone())
+                break
+            }
+        }
+        let .Some(wf) = matched else {
+            invalid.push(ContractIssue {
+                field: key.clone(),
+                code: "FIELD_NOT_WRITABLE",
+                message: "Field is not writable or visible in this contract.",
+            })
+            continue
+        }
+        if provided_null.contains(lower_k) {
+            if !wf.nillable {
+                invalid.push(ContractIssue {
+                    field: wf.name.clone(),
+                    code: "NON_NILLABLE_FIELD",
+                    message: "Field cannot be set to null.",
+                })
+            }
+            continue
+        }
+        let val = provided_str.lookup(lower_k) ?? ""
+        if wf.kind == "reference" && is_composite_ref(val) {
+            continue
+        }
+        if (wf.kind == "picklist" || wf.kind == "multipicklist") && wf.restricted_picklist && !wf.allowed_values.is_empty() {
+            let parts = if wf.kind == "multipicklist" {
+                val.split(";")
+            } else {
+                let single = Vec.new<str>()
+                single.push(val.clone())
+                single
+            }
+            for part in parts {
+                if !wf.allowed_values.contains(part) {
+                    invalid.push(ContractIssue {
+                        field: wf.name.clone(),
+                        code: "INVALID_PICKLIST_VALUE",
+                        message: "Value is not active for the selected RecordType.",
+                        allowed_values: wf.allowed_values.clone(),
+                    })
+                    break
+                }
+            }
+        }
+        if wf.controller_name is .Some(ctrl) && !wf.dependent_rules.is_empty() {
+            let ctrl_key = std.text.ascii_lower_str(ctrl)
+            if provided_str.lookup(ctrl_key) is .Some(ctrl_val) {
+                for rule in wf.dependent_rules {
+                    if rule.controller_value == ctrl_val {
+                        if !rule.allowed_values.contains(val) {
+                            invalid.push(ContractIssue {
+                                field: wf.name.clone(),
+                                code: "DEPENDENT_PICKLIST_MISMATCH",
+                                message: "Value is not valid for controlling field $ctrl = $ctrl_val.",
+                                allowed_values: rule.allowed_values.clone(),
+                            })
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Platform invariant: on Task and Event, a Lead `WhoId` (`00Q...`) cannot combine with `WhatId`.
+    if std.text.eq_ignore_ascii_case(contract.sobject, "Task")
+        || std.text.eq_ignore_ascii_case(contract.sobject, "Event") {
+        let who = provided_str.lookup("whoid") ?? ""
+        let what = provided_str.lookup("whatid") ?? ""
+        if who.starts_with("00Q") && !what.is_empty() {
+            invalid.push(ContractIssue {
+                field: "WhatId",
+                code: "LEAD_WHOID_WHATID_CONFLICT",
+                message: "Salesforce forbids setting WhatId when WhoId references a Lead (00Q).",
+            })
+        }
+    }
+
+    ContractCheck {
+        ready: missing.is_empty() && invalid.is_empty(),
+        missing,
+        invalid,
+    }
+}
