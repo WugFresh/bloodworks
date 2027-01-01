@@ -168,7 +168,9 @@ priv fn classify(move reply: Response) -> Response {
     if status >= 300 && status < 400 { return fault(6, "E_REDIRECT") }
     if status == 401 { return Response { status, exit: 3, code: "E_SESSION" } }
     if status == 408 { return Response { status, exit: 6, code: "E_TIMEOUT" } }
-    if status == 403 && !reply.body.contains("REQUEST_LIMIT_EXCEEDED") { return fault(4, "E_ACCESS") }
+    if status == 403 && !reply.body.contains("REQUEST_LIMIT_EXCEEDED") {
+        return Response { status, exit: 4, code: "E_ACCESS" }
+    }
     if status == 403 || status == 429 || status >= 500 {
         return Response { status, exit: 7, code: "E_SERVER" }
     }

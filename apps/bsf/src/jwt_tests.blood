@@ -30,6 +30,8 @@ layer JwtPrivateFile: std.sys.Fs needs { std.sys.Fs } {
 }
 
 layer JwtStub: sfdc_core.Gateway needs { std.sys.Env, std.sys.Env.TestControl } {
+    fn identity_tag(_session: wug_vault.Session, _payload: str) -> Option<str> { .None }
+
     fn exchange(claims: sfdc_core.JwsClaims, move key: std.Redacted<Vec<u8>>) -> sfdc_core.Response {
         let bytes = key.into_inner()
         let valid = bytes == jwt_envelope() && claims.iss == "demo" && claims.sub == "user@example.test"

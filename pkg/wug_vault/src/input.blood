@@ -92,7 +92,7 @@ priv fn file_token(path: str) -> std.Redacted<str> needs { std.sys.Fs } fails { 
     take_token(move buf)?
 }
 
-/// Explicit CI inputs bypass all caching and never fall through on error.
+/// Explicit CI inputs bypass credential caching and never fall through on error.
 /// An org prefix is a hint only; identity must still be confirmed by the server.
 pub fn explicit_session(token_stdin: bool) -> Option<Session>
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { VaultError }

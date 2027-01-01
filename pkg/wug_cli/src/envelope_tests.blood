@@ -1,5 +1,11 @@
 namespace wug_cli
 
+test "compact budget measures serialized UTF-8 bytes before the pipe newline" {
+    let response = success(.None, .Str("á\n\""), .{ rows: 1 })
+    assert response.compact_len() == response.compact().len()
+    assert response.compact_len() == std.bytes.of_str(response.compact()).len()
+}
+
 test "pipe emits one compact bsf/1 line including org and paging metadata" {
     provide { std.sys.Stdio.Capture } {
         let org = Org { id: "example", tier: "sandbox", read_only: true }

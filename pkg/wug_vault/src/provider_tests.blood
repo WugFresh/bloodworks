@@ -9,6 +9,10 @@ priv fn success(move body: str) -> std.sys.Output {
 }
 
 test "bridge extracts only necessary fields and rejects ambiguous output" {
+    provide { FakeSf } { check_display()? }
+}
+
+priv fn check_display() needs { std.sys.Process } fails { VaultError } {
     let s = consume_display(success(fixture()))?
     assert s.org_id == TEST_ORG
     assert s.instance_url == TEST_ORIGIN
@@ -17,7 +21,7 @@ test "bridge extracts only necessary fields and rejects ambiguous output" {
     s.wipe()
     for body in ["", "{}", "${fixture()}{}", fixture().replace("\"status\":0", "\"status\":1"),
         fixture().replace("\"accessToken\":", "\"accessToken\":\"\", \"accessToken\":"),
-        fixture().replace("accessToken", "missing"), fixture().replace("63.0", "bad")] {
+        fixture().replace("username", "missing"), fixture().replace("63.0", "bad")] {
         let parsed = try consume_display(success(body.clone()))
         assert parsed is .Err(.InvalidSession)
     }
@@ -63,6 +67,14 @@ layer FakeSf: std.sys.Process, Calls {
             return success("")
         }
         std.sync.Shared.with_mutex<u64, ()>(counter, |mut n: u64| { n += 1 })
+        if cmd.args[1] == "auth" {
+            if cmd.args != ["org", "auth", "show-access-token", "--target-org", "test@example.test", "--json"]
+                || !(cmd.stdout is .Capture) || !(cmd.stderr is .Null) || cmd.timeout_ns == 0 {
+                return success("")
+            }
+            return success("{\"status\":0,\"result\":{\"accessToken\":\"${sample()}\"},\"warnings\":[\"private\"]}")
+        }
+        if cmd.args[3] == "masked" { return success(fixture().replace(sample(), "[REDACTED]")) }
         success(fixture())
     }
     fn self_path() -> str { "test" }
@@ -75,6 +87,47 @@ layer FakeSf: std.sys.Process, Calls {
 layer Offline = {
     std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.MemFs, std.sys.Clock.Fixed,
     FakeSf
+}
+
+test "redacted sf display resolves the username once under the existing session lock" {
+    provide { Offline, MemoryOnly } {
+        let p = SessionProvider.new()
+        for i in 0..2 {
+            let s = p.resolve("masked", "/locks", false)?
+            assert s.org_id == TEST_ORG && s.username == "test@example.test"
+            assert s.token.eq_str(sample())
+            s.wipe()
+        }
+        assert Calls.count() == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == "" && std.sys.Stdio.Capture.stderr_text()? == ""
+        p.clear()
+    }
+}
+
+test "missing and masked display fields use resolved username but invalid identity cannot start auth" {
+    provide { FakeSf } {
+        for body in [fixture().replace("accessToken", "omitted"), fixture().replace(sample(), "***"),
+            fixture().replace(sample(), "prefix-REDACTED"), fixture().replace(sample(), "bad input")] {
+            let s = consume_display(success(body.clone()))?
+            assert s.token.eq_str(sample()) && s.org_id == TEST_ORG
+            s.wipe()
+        }
+        let masked = fixture().replace(sample(), "REDACTED")
+        for target in ["other@example.test", "00D000000000002AAA"] {
+            let refused = try consume_display(success(masked.clone()), target)
+            assert refused is .Err(.InvalidSession)
+        }
+        assert Calls.count() == 4
+    }
+}
+
+test "second sf result requires one successful envelope and one credential" {
+    for body in [r#"{"status":0,"result":{}}"#, r#"{"status":1,"result":{"accessToken":"x"}}"#,
+        r#"{"status":0,"result":{"accessToken":"x","access\u0054oken":"y"}}"#,
+        r#"{"status":0,"result":{"accessToken":"x"}}{}"#] {
+        let parsed: Option<std.Redacted<str>> = try parse_access(body)
+        assert parsed.is_none()
+    }
 }
 
 test "miss serializes bridge; memory hit and concurrent 401 reuse newer generation" {
@@ -162,7 +215,7 @@ test "shared cache rechecked inside lock; newer generation avoids redundant sf" 
 test "expiry and clock rollback evict stale memory entries" {
     let p = SessionProvider.new()
     for now in [0i64, 5_400_000_000_001i64] {
-        let s = consume_display(success(fixture()))?
+        let s = provide { FakeSf } { consume_display(success(fixture()))? }
         s.generation = MAX_TTL_NS + 1
         p.cache.push(CacheEntry { target: "dev", session: move s })
         assert recall(mut p, "dev", -1, now) is .None

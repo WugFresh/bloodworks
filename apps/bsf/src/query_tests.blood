@@ -22,12 +22,36 @@ test "query command compacts sparse reordered rows and flags unfinished child pa
         let compact = response.compact()
         assert response.exit_code() == 0 && !compact.contains("attributes")
         assert compact.contains(r#""cols":["Id","N","Contacts"]"#)
-        assert compact.contains(r#"["a",1234567890123456789.1234,null],["b",null,{"done":false,"records":[{"Id":1}]}]"#)
+        assert compact.contains(r#"["a",1234567890123456789.1234,null],["b",null,{"done":false,"records":[{"Id":1}],"truncated":true}]"#)
         assert compact.contains(r#""total":3"#) && compact.contains(r#""truncatedSubqueries":true"#)
         assert compact.contains(r#""next_cursor":"1:query/two""#)
         let resume = run_query(ctx, ["q", soql, "--cursor", "1:query/two"])
         assert sfdc_core.Recorder.calls() == 3 && sfdc_core.Recorder.last().path == "query/two"
         assert resume.compact().contains(r#""rows":[["c"]]"#) && resume.compact().contains(r#""truncatedSubqueries":false"#)
+    }
+}
+
+test "query command retains deeply nested child continuations when cutting the outer envelope" {
+    let name = "é".repeat(80)
+    let child = r#"{"attributes":{},"Owner":{"attributes":{},"Name":null},"Tasks":{"done":true,"records":[],"nextRecordsUrl":"query/child-1"}}"#
+    let first = "{\"Name\":\"$name\",\"Contacts\":{\"done\":true,\"records\":[$child]}}"
+    let second = "{\"Name\":\"$name\",\"Contacts\":{\"done\":true,\"records\":[]}}"
+    let body = "{\"totalSize\":2,\"done\":true,\"records\":[$first,$second]}"
+    let replies = Vec.filled<sfdc_core.Response>(2, .{ body })
+    provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
+        let ctx = slice_context()
+        ctx.lens.limits.max_output_bytes = 530
+        let soql = "SELECT Name,(SELECT Owner.Name,(SELECT Id FROM Tasks) FROM Contacts) FROM Account"
+        let page = run_query(ctx, ["q", soql.clone()])
+        let compact = page.compact()
+        assert page.exit_code() == 0 && compact.len() < 530 && !compact.contains("attributes")
+        assert compact.contains(r#""cols":["Name","Contacts"]"#)
+        assert compact.contains(r#"[{"Owner":{"Name":null},"Tasks":{"done":true,"records":[],"nextRecordsUrl":"query/child-1","truncated":true}}]"#)
+        assert compact.contains(r#""next_cursor":"1:""#) && compact.contains(r#""truncatedSubqueries":true"#)
+        let resumed = run_query(ctx, ["q", soql, "--cursor", "1:"])
+        assert resumed.exit_code() == 0 && resumed.compact().contains(",[]]]")
+        assert resumed.compact().contains(r#""truncatedSubqueries":false"#)
+        assert sfdc_core.Recorder.calls() == 2
     }
 }
 

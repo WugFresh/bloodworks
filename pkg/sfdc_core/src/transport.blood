@@ -176,6 +176,7 @@ pub layer Live(session: wug_vault.Session, target: Target): Transport
 pub service Gateway {
     fn send(session: wug_vault.Session, target: Target, req: Request) -> Response
     fn exchange(claims: JwsClaims, move key: std.Redacted<Vec<u8>>) -> Response
+    fn identity_tag(session: wug_vault.Session, payload: str) -> Option<str>
 }
 
 pub layer SalesCloud: Gateway
@@ -184,6 +185,20 @@ pub layer SalesCloud: Gateway
 {
     fn send(session: wug_vault.Session, target: Target, req: Request) -> Response {
         provide { Live(session, target) } { Transport.request(req) }
+    }
+
+    // Keep the bearer inside the transport. HMAC-SHA-256 binds a validated
+    // origin to the exact session, without storing credentials. The version
+    // goes into the row seal, not the lookup: reject all versions together.
+    fn identity_tag(session: wug_vault.Session, payload: str) -> Option<str> {
+        if !allowed_origin(session.instance_url) { return .None }
+        let header = session.clone().bearer_header()
+        let input = "bsf/1 identity\n${session.instance_url}\n$payload"
+        let bearer = header.into_inner()
+        let tag = try crypto.hmac.sha256(bearer, input)
+        bearer.zeroize()
+        let .Ok(bytes) = tag else { return .None }
+        .Some(std.enc.hex_str(bytes))
     }
 
     fn exchange(claims: JwsClaims, move key: std.Redacted<Vec<u8>>) -> Response {
@@ -214,6 +229,22 @@ pub layer SalesCloud: Gateway
     }
 }
 
-pub layer Bound(session: wug_vault.Session, target: Target): Transport needs { Gateway } {
-    fn request(req: Request) -> Response { Gateway.send(session, target, req) }
+// Observe auth failures here, before optional userinfo, cleanup and log
+// handlers can turn a rejected request into a successful command.
+pub service SessionHealth {
+    fn rejected() -> bool
+}
+
+pub layer Bound(session: wug_vault.Session, target: Target): Transport, SessionHealth needs { Gateway } {
+    let denied: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+
+    fn request(req: Request) -> Response {
+        let reply = Gateway.send(session, target, req)
+        if reply.status == 401 || reply.status == 403 || reply.code == "E_PROD_WRITE_BLOCKED" {
+            denied.store(true, .Relaxed)
+        }
+        reply
+    }
+
+    fn rejected() -> bool { denied.load(.Relaxed) }
 }

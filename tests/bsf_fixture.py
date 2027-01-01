@@ -30,11 +30,22 @@ def trace(event):
 def main():
     mode = os.getenv("FIXTURE", "sandbox")
     if Path(sys.argv[0]).name == "sf":
+        if sys.argv[1:4] == ["org", "auth", "show-access-token"]:
+            assert mode in ("masked", "missing", "invalid", "failed")
+            assert sys.argv[4:] == ["--target-org", "example@unit.test", "--json"]
+            trace("auth")
+            value = "***" if mode == "invalid" else "synthetic-only"
+            print(json.dumps(dict(status=0, result=dict(accessToken=value), warnings=["synthetic-warning"])))
+            sys.exit(1 if mode == "failed" else 0)
         trace("sf")
         org = dict(alias="dev", orgId=ORG, id=ORG, instanceUrl=ORIGIN, apiVersion="63.0",
                    username="example@unit.test", accessToken="synthetic-only")
         if mode == "renew":
             org["accessToken"] = "synthetic-renewed"
+        if mode in ("masked", "invalid", "failed"):
+            org["accessToken"] = "[REDACTED] Use 'sf org auth show-access-token' to view"
+        if mode == "missing":
+            del org["accessToken"]
         if sys.argv[1:3] == ["org", "list"]:
             org = {"nonScratchOrgs": [org]}
         else:
@@ -58,30 +69,39 @@ def main():
         assert json.loads(base64.urlsafe_b64decode(claims + "=="))["aud"] == "https://test.salesforce.com"
         trace("login")
         respond(dict(instance_url=ORIGIN, access_token="synthetic-only"))
-    assert url.netloc == urlsplit(ORIGIN).netloc
+    assert url.netloc == urlsplit(os.getenv("BSF_INSTANCE_URL", ORIGIN)).netloc
     if mode == "renew":
         if cfg["header"] == "Authorization: Bearer synthetic-only":
             trace("expired")
             respond({}, 401)
         assert cfg["header"] == "Authorization: Bearer synthetic-renewed"
     else:
-        assert cfg["header"] == "Authorization: Bearer synthetic-only"
-    path = url.path.removeprefix("/services/data/v63.0/").rstrip("/")
+        token = "synthetic-rotated" if mode == "rotated" else "synthetic-only"
+        assert cfg["header"] == "Authorization: Bearer " + token
+    path = url.path.removeprefix("/services/data/v" + os.getenv("BSF_API_VERSION", "63.0") + "/").rstrip("/")
     method = cfg["request"]
     text = unquote(url.query)
+    if mode == "expired" and not Path("expired").exists():
+        Path("expired").touch()
+        trace("expired")
+        respond({}, 401)
     if "FROM Organization LIMIT" in text:
         trace("identity")
-        if mode == "expired" and not Path("expired").exists():
-            Path("expired").touch()
-            respond({}, 401)
         org = {"Id": ORG}
         if mode != "unknown":
             org["IsSandbox"] = mode != "production"
         respond({"records": [org]})
     trace(f"{method} {path}")
     if path == "/services/oauth2/userinfo":
+        if mode == "no-scope":
+            respond({}, 403)
         respond(dict(organization_id=ORG, user_id=os.getenv("PRINCIPAL", USER)))
     if path == "limits":
+        if mode in ("401", "403", "quota") and not Path("denied").exists():
+            Path("denied").touch()
+            if mode == "quota":
+                respond({"errorCode": "REQUEST_LIMIT_EXCEEDED"}, 403)
+            respond({}, int(mode))
         respond({"DailyApiRequests": {"Max": 15000, "Remaining": 14991}})
     if path == "sobjects":
         respond({"sobjects": [dict(name="Account", queryable=True)]})
@@ -95,7 +115,10 @@ def main():
         assert text.startswith("q=SELECT ")
         rows = [dict(Id=RECORD, Name=name, attributes={"url": "unused"}) for name in ("one", "two")]
         if "Contacts" in text:
-            rows[0]["Contacts"] = {"records": [], "done": False}
+            rows[0]["Contacts"] = dict(totalSize=2, done=False, nextRecordsUrl="/services/data/v63.0/query/kids",
+                                       records=[dict(Id="c1", attributes={"url": "unused"})])
+            rows[1]["Contacts"] = dict(totalSize=1, done=True, records=[
+                dict(Id="c2", attributes={}, Owner=dict(Name=None, attributes={"type": "User"}))])
         if "WHERE" in text:
             assert "WHERE Name != null" in text
         respond(dict(done=True, totalSize=2, records=rows))

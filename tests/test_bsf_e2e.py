@@ -95,6 +95,31 @@ def test_context_and_session_sources(host):
     assert invoke(host, "org", "list")["data"][0]["alias"] == "dev"
 
 
+@pytest.mark.parametrize("mode", ["masked", "missing"])
+def test_redacted_display_resolves_once_without_touching_explicit_inputs(host, mode):
+    root, env = host
+    env["FIXTURE"] = mode
+    ctx = invoke(host, "ctx")
+    del env["BSF_ACCESS_TOKEN_FILE"]
+    assert invoke(host, "ctx", "--token-stdin", stdin="synthetic-only\n") == ctx
+    trace = root / "requests"
+    assert trace.read_text().splitlines() == ["identity", "GET limits", "GET limits"]
+    call = ("bsf_ctx", dict(command="ctx"))
+    _, results = mcp(host, [call, call])
+    assert [json.loads(r) for r in results] == [ctx, ctx]
+    assert trace.read_text().splitlines()[3:] == ["sf", "auth", "identity", "GET limits", "GET limits"]
+
+
+@pytest.mark.parametrize("mode", ["invalid", "failed"])
+def test_redacted_display_fails_closed(host, mode):
+    root, env = host
+    del env["BSF_ACCESS_TOKEN_FILE"]
+    env["FIXTURE"] = mode
+    error = invoke(host, "ctx", status=3)
+    assert "synthetic-warning" not in str(error)
+    assert (root / "requests").read_text().splitlines() == ["sf", "auth"]
+
+
 def test_no_transmission_or_secret_echo(host):
     root, env = host
     assert invoke(host, "ctx", "--token", "synthetic-only", status=2)["error"]["code"] == "E_SECRET_IN_ARGV"
@@ -119,6 +144,9 @@ def test_schema_query_cache_and_paging(host):
     assert typo["didYouMean"][0] == "Name" and typo["next"] == ["bsf schema fields Account --match Name"]
     assert (root / "requests").read_text().count("/describe") == 1
     invoke(host, "schema", "fields", "Account", "--refresh")
+    # A different principal necessarily has a different access session.
+    (root / "session").write_text("synthetic-rotated\n")
+    env["FIXTURE"] = "rotated"
     env["PRINCIPAL"] = "005000000000002AAA"
     invoke(host, "schema", "fields", "Account")
     assert (root / "requests").read_text().count("/describe") == 3
@@ -131,8 +159,97 @@ def test_schema_query_cache_and_paging(host):
     (root / "query").write_text("SELECT Id,(SELECT Id FROM Contacts) FROM Account")
     flagged = invoke(host, "q", "--file", "query", "--include-deleted")
     assert flagged["meta"]["truncatedSubqueries"]
+    children = flagged["data"]["cols"].index("Contacts")
+    assert flagged["data"]["rows"][0][children] == {
+        "totalSize": 2, "done": False, "truncated": True, "nextRecordsUrl": "/services/data/v63.0/query/kids",
+        "records": [{"Id": "c1"}],
+    }
+    assert flagged["data"]["rows"][1][children] == [{"Id": "c2", "Owner": {"Name": None}}]
+    assert "attributes" not in str(flagged) and not flagged["meta"]["truncated"]
     assert "GET queryAll" in (root / "requests").read_text()
     assert invoke(host, "doctor")["data"]["cache"] == "wal"
+
+
+def test_verified_cli_binding_and_private_state(host):
+    root, env = host
+    trace = root / "requests"
+    db = root / "cache/bloodforce/verified/state.db"
+    fields = ("schema", "fields", "Account")
+    answer = invoke(host, *fields)
+    cold = trace.read_text()
+    assert cold.splitlines() == ["identity", "GET /services/oauth2/userinfo", "GET sobjects/Account/describe"]
+    assert invoke(host, *fields) == answer and trace.read_text() == cold
+    assert db.stat().st_mode & 0o7777 == 0o600
+    assert db.parent.stat().st_mode & 0o7777 == 0o700
+    assert all(b"synthetic-only" not in p.read_bytes() for p in db.parent.iterdir() if p.is_file())
+    assert invoke(host, *fields, "--refresh") == answer
+    assert trace.read_text() == cold * 2
+    # An authenticated row cannot be relabeled to select another user's projection.
+    with sqlite3.connect(db) as conn:
+        row, = conn.execute("select org_id,user_id,api_version,length(binding),length(seal) from verified_v1")
+        assert row == (ORG, "005000000000001AAA", "63.0", 64, 64)
+        conn.execute("update verified_v1 set user_id='005000000000002AAA'")
+    assert invoke(host, *fields) == answer
+    assert trace.read_text().splitlines().count("identity") == 3
+    assert trace.read_text().count("userinfo") == 3
+    env["BSF_ORG_ID"] = "00D000000000002AAA"
+    assert invoke(host, *fields, status=3)["error"]["code"] == "E_ORIGIN_OR_ORG"
+    del env["BSF_ORG_ID"]
+    env["BSF_API_VERSION"] = "64.0"
+    invoke(host, *fields)
+    env["BSF_INSTANCE_URL"] = "https://other.sandbox.my.salesforce.com"
+    invoke(host, *fields)
+    assert trace.read_text().splitlines().count("identity") == 5
+    db.chmod(0o644)
+    invoke(host, *fields)
+    invoke(host, *fields)
+    assert trace.read_text().splitlines().count("identity") == 7
+    assert db.stat().st_mode & 0o7777 == 0o644
+
+
+@pytest.mark.parametrize("mode,status", [("401", 3), ("403", 4), ("quota", 7)])
+def test_identity_denial_invalidates_without_replaying_explicit_input(host, mode, status):
+    root, env = host
+    env["FIXTURE"] = mode
+    invoke(host, "org", "display")
+    invoke(host, "ctx", status=status)
+    invoke(host, "org", "display")
+    assert (root / "requests").read_text().splitlines() == ["identity", "GET limits", "identity"]
+
+
+def test_mcp_identity_is_memory_only_and_rechecks_on_refresh_and_denial(host):
+    root, env = host
+    env["FIXTURE"] = "403"
+    fields = ("bsf_schema", dict(command="schema fields", args=["Account"]))
+    refresh = ("bsf_schema", dict(command="schema fields", args=["Account", "--refresh"]))
+    _, results = mcp(host, [fields, fields, refresh, ("bsf_ctx", dict(command="ctx")), fields])
+    assert results[0] == results[1] == results[2] == results[4]
+    assert json.loads(results[3])["error"]["code"] == "E_ACCESS"
+    assert not (root / "cache/bloodforce/verified").exists()
+    cold = ["identity", "GET /services/oauth2/userinfo", "GET sobjects/Account/describe"]
+    assert (root / "requests").read_text().splitlines() == cold * 2 + ["GET limits"] + cold[:2]
+
+
+def test_optional_userinfo_denial_evicts_even_when_describe_succeeds(host):
+    root, env = host
+    invoke(host, "ctx")
+    env["FIXTURE"] = "no-scope"
+    invoke(host, "schema", "fields", "Account")
+    invoke(host, "ctx")
+    assert (root / "requests").read_text().splitlines().count("identity") == 2
+
+
+def test_cached_sandbox_never_authorizes_a_write(host):
+    root, env = host
+    assert invoke(host, "ctx")["org"]["tier"] == "sandbox"
+    env["FIXTURE"] = "production"
+    command = ("data", "delete", "Account", RECORD)
+    assert invoke(host, *command, status=4)["error"]["code"] == "E_PROD_WRITE_BLOCKED"
+    assert invoke(host, "ctx")["org"]["tier"] == "production"
+    env["BSF_PROD_WRITES"] = "allow:" + ORG
+    (root / "bloodforce.toml").write_text(LENS + f'[orgs."{ORG}"]\nread_only=true\n')
+    assert invoke(host, *command, status=4)["error"]["code"] == "E_PROD_WRITE_BLOCKED"
+    assert "DELETE" not in (root / "requests").read_text()
 
 
 def test_crud_and_ambiguous_send(host):

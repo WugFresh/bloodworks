@@ -117,37 +117,48 @@ priv fn query_cursor(text: str) -> Option<sfdc_api.QueryCursor> {
 // Preserve insertion order, JSON nulls and decimal precision. The union of
 // column names can grow in later rows (e.g. polymorphic references). Guard
 // sparse inputs before allocating a dense grid of mostly missing cells.
-priv fn query_grid(records: [std.json.Value], count: u64, budget: u64) -> Option<SliceGrid> {
-    let grid = SliceGrid { cols: [] }
+priv fn query_grid(records: [std.json.Value], count: u64, budget: u64) -> Option<std.json.Value> {
+    let cols = std.buf.new<std.json.Value>()
     let indices = Map.new<str, u64>()
     for i in 0..count {
         let .Object { keys, .. } = records[i] else { return .None }
         for j in 0..keys.len() {
             let key = keys.get(j)
             if indices.contains(key) { continue }
-            indices.insert(key.clone(), grid.cols.len())
-            grid.cols.push(key.clone())
-            if grid.cols.len() > budget / count { return .None }
+            indices.insert(key.clone(), cols.len())
+            cols.push(.Str(key.clone()))
+            if cols.len() > budget / count { return .None }
         }
     }
+    // Build the final JSON rows directly. Keep the source batch available
+    // for byte-budget retries, but never clone a second grid of child trees.
+    let rows = std.buf.new<std.json.Value>()
     for i in 0..count {
         let .Object { keys, values } = records[i] else { return .None }
-        let row = Vec.filled<std.json.Value>(grid.cols.len(), .Null)
+        let row = Vec.filled<std.json.Value>(cols.len(), .Null)
         for j in 0..keys.len() {
             let index = indices.lookup(keys.get(j))?
             row[index] = values.get(j).clone()
         }
-        grid.rows.push(move row)
+        let cells = std.buf.new<std.json.Value>()
+        for value in move row { cells.push(move value) }
+        rows.push(.List(cells))
     }
-    .Some(grid)
+    let data = std.json.object()
+    data.push("cols", .List(cols))
+    data.push("rows", .List(rows))
+    .Some(data.finish())
 }
 
 // Re-evaluate only when the final envelope has to discard a suffix of a
 // server page. Don't flag unfinished subqueries in rows not yet returned.
 priv fn query_unfinished(value: std.json.Value) -> bool {
     if value is .Object { values, .. } {
-        if value.get_view("records").is_some() && ((value.get("done") ?? .Null) == .Bool(false)
-            || !(value.get("nextRecordsUrl") ?? .Null).is_null()) { return true }
+        // Only the REST projector writes this marker on a records wrapper.
+        // A selected field named "truncated" by itself is ordinary data.
+        if value.get_view("records").is_some() && (value.get("truncated") ?? .Null) == .Bool(true) {
+            return true
+        }
         for i in 0..values.len() {
             if query_unfinished(values.get(i)) { return true }
         }
@@ -188,8 +199,8 @@ priv fn query_result(ctx: Context, batch: QueryBatch) -> wug_cli.Response {
         }
         if next is .Some(cursor) { meta.next_cursor = .Some("${cursor.skip}:${cursor.locator}") }
         if query_grid(batch.records, count, budget) is .Some(grid) {
-            let result = grid_reply(ctx, grid, move meta)
-            if result.compact().len() < budget { return result }
+            let result = ok(ctx, move grid, move meta)
+            if result.compact_len() < budget { return result }
         }
         if count <= 1 { return problem(ctx, 2, "OUTPUT_LIMIT_TOO_SMALL") }
         count /= 2

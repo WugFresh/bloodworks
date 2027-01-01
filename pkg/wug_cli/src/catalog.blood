@@ -66,10 +66,10 @@ pub fn catalog() -> Vec<CommandSpec> {
             spec.options.push("--target-org")
             spec.options.push("--config")
             spec.switches.push("--token-stdin")
+            spec.switches.push("--refresh")
         }
         if spec.name.starts_with("schema ") {
             spec.switches.push("--include-hidden")
-            spec.switches.push("--refresh")
             if spec.name == "schema fields" || spec.name == "schema objects" || spec.name == "schema rels" {
                 spec.options.push("--limit")
                 spec.options.push("--cursor")

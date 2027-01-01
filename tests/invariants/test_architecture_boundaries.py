@@ -54,3 +54,15 @@ def dependency_graph(root: Path) -> dict[str, set[str]]:
 
 def test_architecture_boundaries():
     dependency_graph(REPO_ROOT)
+
+
+def test_cache_and_bridge_use_host_path_rules():
+    # The Blood fixture exercises Windows paths on Linux. Also guard the
+    # production call sites: a POSIX-only runner won't catch a reverted helper.
+    for source, operation, argument in [
+        ("apps/bsf/src/dispatch.blood", "parent_in", "cache"),
+        ("pkg/sfdc_project/src/cache.blood", "parent_in", "path"),
+        ("pkg/wug_vault/src/provider.blood", "is_abs_in", "lock_dir"),
+    ]:
+        text = re.sub(r"\s+", "", blood_text(REPO_ROOT / source))
+        assert f"std.path.{operation}(std.path.host_flavor(),{argument})" in text, source

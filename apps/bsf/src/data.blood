@@ -23,7 +23,7 @@ priv fn data_get(ctx: Context, name: str, id: str) -> wug_cli.Response
         record.push(field, values.get(i))
     }
     let response = ok(ctx, record.finish(), .{ rows: 1 })
-    if response.compact().len() >= ctx.lens.limits.max_output_bytes {
+    if response.compact_len() >= ctx.lens.limits.max_output_bytes {
         return problem(ctx, 2, "OUTPUT_LIMIT_TOO_SMALL")
     }
     response

@@ -1,0 +1,153 @@
+namespace bsf
+
+// A non-sliding lifetime. A later userinfo lookup must not extend the
+// lifetime of an older Organization response.
+const IDENTITY_TTL_S: i64 = 300
+
+@derive(sql.Row)
+struct VerifiedIdentity {
+    binding: str
+    org_id: str
+    tier: str
+    api_version: str
+    user_id: str = ""
+    checked_at: i64
+    seal: str = ""
+}
+
+// MCP has one active target and keeps only the last verified session.
+// The one-shot CLI shares non-credential metadata across local processes.
+struct Identities {
+    persistent: bool = false
+    current: Option<VerifiedIdentity> = .None
+}
+
+fn valid_principal(user: str) -> bool {
+    if user.len() != 18 || !user.starts_with("005") { return false }
+    for i in 3..user.len() { if !std.text.is_ascii_alnum(user.byte(i)) { return false } }
+    true
+}
+
+fn identity_seal(session: wug_vault.Session, row: VerifiedIdentity) -> Option<str>
+    needs { sfdc_core.Gateway }
+{
+    sfdc_core.Gateway.identity_tag(session,
+        "row\n${row.org_id}\n${row.tier}\n${row.user_id}\n${row.api_version}\n${row.checked_at}")
+}
+
+fn verified_org(session: wug_vault.Session, row: VerifiedIdentity, key: str, now: i64)
+    -> Option<sfdc_core.Organization> needs { sfdc_core.Gateway }
+{
+    if key.is_empty() || row.binding != key || row.api_version != session.api_version
+        || !sfdc_core.valid_org_id(row.org_id) || (!row.user_id.is_empty() && !valid_principal(row.user_id))
+        || row.checked_at < 0 || now < row.checked_at || now - row.checked_at >= IDENTITY_TTL_S {
+        return .None
+    }
+    let tier = match row.tier {
+        "sandbox" => sfdc_core.Tier.Sandbox
+        "production" => sfdc_core.Tier.Production
+        "trial" => sfdc_core.Tier.Trial
+        _ => return .None
+    }
+    if row.seal != identity_seal(session, row)? { return .None }
+    .Some(.{ id: row.org_id.clone(), tier })
+}
+
+// Keep state separate from optional BSF_HOME (which can be project-local)
+// and from schema eviction. Never repair permissions on an existing file.
+// If the host cannot attest POSIX mode bits, use live verification instead.
+fn identity_path(state: str, create: bool) -> Option<str> needs { std.sys.Fs } {
+    if !std.path.is_abs_in(std.path.host_flavor(), state) || std.os.target() is .Windows { return .None }
+    let dir = std.path.join_in(std.path.host_flavor(), state, "verified")
+    if create {
+        std.sys.Fs.make_dir_all(state) ?? return .None
+        if !(std.sys.Fs.exists(dir) ?? return .None) {
+            std.sys.Fs.create_dir_mode(dir, 0o700) ?? return .None
+        }
+    }
+    let base = std.sys.Fs.stat(state) ?? return .None
+    if !(base.kind is .Dir) || (base.mode & 0o022) != 0 { return .None }
+    let parent = std.sys.Fs.stat(dir) ?? return .None
+    if !(parent.kind is .Dir) || (parent.mode & 0o7777) != 0o700 { return .None }
+    let path = std.path.join_in(std.path.host_flavor(), dir, "state.db")
+    let how = if create { std.sys.OpenHow.ReadWriteCreateNoFollow } else { std.sys.OpenHow.ReadWriteNoFollow }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 0o600) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(st.kind is .File) || (st.mode & 0o7777) != 0o600 || st.nlink != 1 { return .None }
+    for ext in ["-wal", "-shm", "-journal"] {
+        let side = "$path$ext"
+        if std.sys.Fs.exists(side) ?? return .None {
+            let info = std.sys.Fs.stat(side) ?? return .None
+            if !(info.kind is .File) || info.nlink != 1 { return .None }
+        }
+    }
+    .Some(path)
+}
+
+priv fn read_identity(path: str, key: str) -> Option<VerifiedIdentity>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error }
+{
+    provide { sql.sqlite.Open(path, busy_ms: 500) } {
+        sql.query_opt<VerifiedIdentity>(
+            "SELECT binding,org_id,tier,api_version,user_id,checked_at,seal FROM verified_v1 WHERE binding=?",
+            [sql.Val.Text(key.clone())])?
+    }
+}
+
+priv fn write_identity(path: str, row: VerifiedIdentity)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error }
+{
+    provide { sql.sqlite.Open(path, busy_ms: 500) } {
+        sql.Db.exec_script(r#"CREATE TABLE IF NOT EXISTS verified_v1 (
+            binding TEXT PRIMARY KEY, org_id TEXT NOT NULL, tier TEXT NOT NULL,
+            api_version TEXT NOT NULL, user_id TEXT NOT NULL, checked_at INTEGER NOT NULL,
+            seal TEXT NOT NULL
+        );"#)?
+        let _ = sql.exec("DELETE FROM verified_v1 WHERE checked_at <= ?",
+            [sql.Val.Int(row.checked_at - IDENTITY_TTL_S)])?
+        let _ = sql.exec("INSERT OR REPLACE INTO verified_v1 (binding,org_id,tier,api_version,user_id,checked_at,seal) VALUES (?,?,?,?,?,?,?)",
+            [sql.Val.Text(row.binding.clone()), sql.Val.Text(row.org_id.clone()), sql.Val.Text(row.tier.clone()),
+            sql.Val.Text(row.api_version.clone()), sql.Val.Text(row.user_id.clone()), sql.Val.Int(row.checked_at),
+            sql.Val.Text(row.seal.clone())])?
+    }
+}
+
+priv fn remove_binding(path: str, key: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error }
+{
+    provide { sql.sqlite.Open(path, busy_ms: 500) } {
+        let _ = sql.exec("DELETE FROM verified_v1 WHERE binding=?", [sql.Val.Text(key.clone())])?
+    }
+}
+
+fn forget_identity(mut cache: Identities, state: str, key: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    cache.current = .None
+    if key.is_empty() { return }
+    let .Some(path) = identity_path(state, false) else { return }
+    remove_binding(path, key) ?? ()
+}
+
+fn recall_identity(cache: Identities, state: str, key: str) -> Option<VerifiedIdentity>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if key.is_empty() { return .None }
+    if !cache.persistent { return cache.current.clone() }
+    let path = identity_path(state, false)?
+    read_identity(path, key) ?? .None
+}
+
+fn remember_identity(mut cache: Identities, state: str, session: wug_vault.Session, move row: VerifiedIdentity)
+    needs { sfdc_core.Gateway, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if row.binding.is_empty() || row.checked_at < 0 || row.tier == "unknown" { return }
+    row.seal = identity_seal(session, row) ?? return
+    if cache.persistent {
+        let .Some(path) = identity_path(state, true) else { return }
+        write_identity(path, row) ?? ()
+    } else {
+        cache.current = .Some(move row)
+    }
+}
