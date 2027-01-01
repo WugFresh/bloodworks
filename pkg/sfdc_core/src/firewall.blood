@@ -1,10 +1,28 @@
 namespace sfdc_core
 
+@derive(Copy, Eq)
+pub enum Tier { Production, Sandbox, Trial, Unknown }
+
+pub struct Organization {
+    id: str
+    tier: Tier
+    edition: str = ""
+}
+
+pub struct WriteTicket {
+    org: Organization
+    session_bind: str
+    verified_mono_ns: u64
+    intent_id: str = ""
+}
+
 // Require the application to bind a host lens, not individual CLI/MCP flags.
 pub struct Target {
     org_id: str
     journal_dir: str
     lens: sfdc_project.Lens
+    ticket: Option<WriteTicket> = .None
+    session_bind: str = ""
 }
 
 priv struct Policy {
@@ -13,6 +31,8 @@ priv struct Policy {
     read_only: bool = false
     force_production: bool = false
     allow_anonymous_apex: bool = false
+    ticket: Option<WriteTicket> = .None
+    session_bind: str = ""
 }
 
 priv fn bind_policy(target: Target) -> Policy {
@@ -20,16 +40,9 @@ priv fn bind_policy(target: Target) -> Policy {
     Policy {
         org_id: target.org_id.clone(), journal_dir: target.journal_dir.clone(),
         read_only: org.read_only, force_production: org.tier == "production",
-        allow_anonymous_apex: org.allow_anonymous_apex
+        allow_anonymous_apex: org.allow_anonymous_apex,
+        ticket: target.ticket.clone(), session_bind: target.session_bind.clone(),
     }
-}
-
-@derive(Copy, Eq)
-pub enum Tier { Production, Sandbox, Trial, Unknown }
-
-pub struct Organization {
-    id: str
-    tier: Tier
 }
 
 priv fn alnum(c: u8) -> bool {
@@ -39,6 +52,24 @@ priv fn alnum(c: u8) -> bool {
 pub fn valid_org_id(id: str) -> bool {
     if id.len() != 18 || !id.starts_with("00D") { return false }
     for i in 3..18 { if !alnum(id.byte(i)) { return false } }
+    true
+}
+
+pub fn valid_sf_code(code: str) -> bool {
+    if code.len() < 3 || code.len() > 64 || !std.text.is_ascii_upper(code.byte(0)) { return false }
+    for i in 1..code.len() {
+        let b = code.byte(i)
+        if !std.text.is_ascii_upper(b) && !std.text.is_ascii_digit(b) && b != '_' { return false }
+    }
+    true
+}
+
+priv fn safe_field_token(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 || !std.text.is_ascii_alpha(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if !alnum(b) && b != '_' && b != '.' { return false }
+    }
     true
 }
 
@@ -118,6 +149,15 @@ priv fn unique_fields(move object: std.json.Cursor) -> bool fails { std.json.Bad
     true
 }
 
+priv fn clean_edition(raw: str) -> str {
+    if raw.is_empty() || raw.len() > 64 { return "" }
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if !alnum(b) && b != ' ' && b != '-' && b != '_' { return "" }
+    }
+    raw.clone()
+}
+
 pub fn organization(body: str) -> Option<Organization> {
     let docs = std.json.Cursor.new(body)
     let root = (docs.next_doc() ?? return .None)?
@@ -130,12 +170,13 @@ pub fn organization(body: str) -> Option<Organization> {
     if !valid_org_id(id) { return .None }
     let sandbox = row.opt_bool("IsSandbox") ?? return .None
     let trial = row.opt_str("TrialExpirationDate") ?? return .None
+    let edition = clean_edition((row.opt_str("OrganizationType") ?? return .None) ?? "")
     let tier = match sandbox {
         .Some(true) => Tier.Sandbox
         .Some(false) => if trial.is_some() { Tier.Trial } else { Tier.Production }
         .None => Tier.Unknown
     }
-    .Some(Organization { id, tier })
+    .Some(Organization { id, tier, edition })
 }
 
 pub fn identity_request() -> Request {
@@ -157,27 +198,114 @@ pub fn permitted(target: Target, org: Organization, apex: bool) -> bool needs { 
     write_allowed(bind_policy(target), org, apex)
 }
 
+pub struct SfErrorInfo {
+    pub sf_code: str = ""
+    pub message: str = ""
+    pub fields: Vec<str> = []
+    pub line: u64 = 0
+    pub col: u64 = 0
+}
+
+priv fn parse_digits_at(text: str, start: u64) -> Option<(u64, u64)> {
+    let i = start
+    let n = 0u64
+    loop {
+        if i >= text.len() || !std.text.is_ascii_digit(text.byte(i)) { break }
+        n = n * 10 + (text.byte(i) - 48).to_u64()
+        i += 1
+    }
+    if i == start || n == 0 { return .None }
+    .Some((n, i))
+}
+
+priv fn extract_row_col(message: str) -> Option<(u64, u64)> {
+    let lower = std.text.ascii_lower_str(message)
+    let pos = lower.find("row:") ?? return .None
+    let (line, after_line) = parse_digits_at(lower, pos + 4)?
+    let col_marker = ":column:"
+    if after_line + col_marker.len() > lower.len() { return .None }
+    if lower[after_line..after_line + col_marker.len()] != col_marker { return .None }
+    let (col, _) = parse_digits_at(lower, after_line + col_marker.len())?
+    .Some((line, col))
+}
+
+pub fn parse_sf_error(body: str) -> SfErrorInfo {
+    if body.is_empty() { return SfErrorInfo {} }
+    let docs = std.json.Cursor.new(body)
+    let .Ok(.Some(root)) = try docs.next_doc() else { return SfErrorInfo {} }
+    let item = if (try root.next_elem()) is .Ok(.Some(first)) { first } else { root }
+    let raw_code = item.str_or("errorCode", "") ?? ""
+    if raw_code.is_empty() {
+        raw_code = item.str_or("statusCode", "") ?? ""
+    }
+    let sf_code = if valid_sf_code(raw_code) { move raw_code } else { "" }
+    let message = item.str_or("message", "") ?? ""
+    let fields = Vec.new<str>()
+    if (try item.field("fields")) is .Ok(arr) {
+        let cursor = arr
+        loop {
+            if fields.len() >= 8 { break }
+            let .Ok(.Some(elem)) = try cursor.next_elem() else { break }
+            if (try elem.as_str()) is .Ok(name) && safe_field_token(name) {
+                fields.push(move name)
+            }
+        }
+    }
+    let info = SfErrorInfo { sf_code, message, fields }
+    if extract_row_col(info.message) is .Some((line, col)) {
+        info.line = line
+        info.col = col
+    }
+    info
+}
+
+pub fn is_dml_validation_code(sf_code: str) -> bool {
+    match sf_code {
+        "REQUIRED_FIELD_MISSING" | "FIELD_CUSTOM_VALIDATION_EXCEPTION" | "FIELD_INTEGRITY_EXCEPTION"
+        | "FIELD_FILTER_VALIDATION_EXCEPTION" | "DUPLICATE_VALUE" | "STRING_TOO_LONG"
+        | "NUMBER_OUTSIDE_VALID_RANGE" | "INVALID_OR_NULL_FOR_RESTRICTED_PICKLIST"
+        | "INVALID_EMAIL_ADDRESS" | "INVALID_CROSS_REFERENCE_KEY" | "INVALID_TYPE_ON_FIELD_IN_RECORD"
+        | "CANNOT_INSERT_UPDATE_ACTIVATE_ENTITY" | "ENTITY_IS_DELETED" | "ENTITY_IS_LOCKED"
+        | "SELF_REFERENCE_FROM_TRIGGER" | "UNABLE_TO_LOCK_ROW" | "DELETE_FAILED"
+        | "CUSTOM_APEX_ERROR" | "DEPENDENCY_EXISTS" | "STANDARD_PRICE_NOT_DEFINED" => true,
+        _ => false,
+    }
+}
+
 priv fn fault(exit: u8, code: str) -> Response {
     Response { exit, code: code.clone(), status: 0 }
 }
 
-priv fn classify(move reply: Response) -> Response {
+pub fn classify_response(move reply: Response) -> Response {
     if reply.exit != 0 { return reply }
     let status = reply.status
     if status == 304 || (status >= 200 && status < 300) { return reply }
     if status >= 300 && status < 400 { return fault(6, "E_REDIRECT") }
-    if status == 401 { return Response { status, exit: 3, code: "E_SESSION" } }
-    if status == 408 { return Response { status, exit: 6, code: "E_TIMEOUT" } }
-    if status == 403 && !reply.body.contains("REQUEST_LIMIT_EXCEEDED") {
-        return Response { status, exit: 4, code: "E_ACCESS" }
+    let info = parse_sf_error(reply.body)
+    if status == 401 {
+        reply.body.zeroize()
+        return Response { status, exit: 3, code: "E_SESSION", sf_code: info.sf_code }
+    }
+    if status == 408 {
+        return Response { status, body: reply.body, exit: 6, code: "E_TIMEOUT", sf_code: info.sf_code }
+    }
+    if status == 403 && info.sf_code != "REQUEST_LIMIT_EXCEEDED" && !reply.body.contains("REQUEST_LIMIT_EXCEEDED") {
+        return Response { status, body: reply.body, exit: 4, code: "E_ACCESS", sf_code: info.sf_code }
     }
     if status == 403 || status == 429 || status >= 500 {
-        return Response { status, exit: 7, code: "E_SERVER" }
+        return Response { status, body: reply.body, exit: 7, code: "E_SERVER", sf_code: info.sf_code }
     }
-    if status == 404 || reply.body.contains("INVALID_FIELD") {
-        return Response { status, exit: 5, code: "E_SCHEMA" }
+    if status == 404 || info.sf_code == "INVALID_FIELD" || info.sf_code == "NOT_FOUND" || reply.body.contains("INVALID_FIELD") {
+        return Response { status, body: reply.body, exit: 5, code: "E_SCHEMA", sf_code: info.sf_code }
     }
-    Response { status, exit: 2, code: "E_REQUEST" }
+    if status == 400 && is_dml_validation_code(info.sf_code) {
+        return Response { status, body: reply.body, exit: 8, code: "VALIDATION_FAILED", sf_code: info.sf_code }
+    }
+    Response { status, body: reply.body, exit: 2, code: "E_REQUEST", sf_code: info.sf_code }
+}
+
+priv fn pre_transmission_failure(code: str) -> bool {
+    code == "E_BEFORE_SEND" || code == "E_CONNECT" || code == "E_DNS" || code == "E_TLS"
 }
 
 priv fn read_with_backoff(req: Request, send: Request -> Response) -> Response needs { std.sys.Clock } {
@@ -187,44 +315,103 @@ priv fn read_with_backoff(req: Request, send: Request -> Response) -> Response n
     for attempt in 0..3 {
         let reply = send(req)
         if attempt == 2 || !(reply.status == 429 || reply.status == 502 || reply.status == 503
-            || reply.status == 504 || reply.code == "E_CONNECTION" || reply.code == "E_CONNECT") {
-            return classify(move reply)
+            || reply.status == 504 || reply.code == "E_CONNECTION" || reply.code == "E_CONNECT"
+            || reply.code == "E_DNS") {
+            return classify_response(move reply)
         }
         let now = std.sys.Clock.now()
         match driver.step(now, now, .None) {
             .Continue { delay_ns, .. } => std.sys.Clock.sleep(std.time.nanos(delay_ns))
-            .Done => return classify(move reply)
+            .Done => return classify_response(move reply)
         }
     }
     fault(6, "E_CONNECTION")
 }
 
 @derive(std.Json)
-priv struct Intent {
-    intent_id: str
-    org_id: str
-    operation: str
-    payload_hmac_sha256: str
-    started_at: i64
+pub struct Intent {
+    pub intent_id: str
+    pub org_id: str
+    pub operation: str
+    pub payload_hmac_sha256: str
+    pub started_at: i64
 }
 
-// One durable, atomically published file per attempt. No source, record data,
-// query text, URL, or credentials in the journal. The domain-separated digest
-// identifies an operation; it is not an authenticator.
-priv fn journal(policy: Policy, req: Request) -> str
+priv fn valid_hex_id(text: str, len: u64) -> bool {
+    if text.len() != len { return false }
+    for i in 0..len {
+        let b = text.byte(i)
+        if !std.text.is_ascii_digit(b) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+// One durable, atomically published 0600 file per command mutation scope.
+// No source, record data, query text, URL, or credentials in the journal.
+priv fn journal(policy: Policy, req: Request) -> Option<str>
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock, crypto.Crypto }
-    fails { std.sys.IoError, std.os.Errno, crypto.Error }
 {
-    let id = std.enc.hex_str(std.sys.Random.bytes(16)?)
-    let hash = crypto.hmac.sha256("bsf/1 intent", "${req.method} ${req.path}\n${req.body}")?
+    let id = std.enc.hex_str(std.sys.Random.bytes(16) ?? return .None)
+    let hash = crypto.hmac.sha256("bsf/1 intent", "${req.method} ${req.path}\n${req.body}") ?? return .None
     let intent = Intent {
         intent_id: id.clone(), org_id: policy.org_id.clone(), operation: "${req.method}",
         payload_hmac_sha256: std.enc.hex_str(hash), started_at: std.time.wall_ns()
     }
-    std.sys.Fs.make_dir_all(policy.journal_dir)?
+    if !sfdc_project.ensure_private_dir(policy.journal_dir) { return .None }
     let path = std.path.join(policy.journal_dir, "$id.json")
-    std.sys.Fs.write_durable(path, std.json.encode(intent), .Stable)?
-    id
+    if !sfdc_project.write_private_durable(path, std.bytes.of_str(std.json.encode(intent))) {
+        return .None
+    }
+    .Some(id)
+}
+
+pub fn clear_intent(journal_dir: str, intent_id: str) -> bool needs { std.sys.Fs } {
+    if journal_dir.is_empty() || !valid_hex_id(intent_id, 32) { return false }
+    let path = std.path.join(journal_dir, "$intent_id.json")
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+pub fn list_intents(journal_dir: str) -> Vec<Intent> needs { std.sys.Fs } {
+    let out = Vec.new<Intent>()
+    if journal_dir.is_empty() || !(std.sys.Fs.exists(journal_dir) ?? false) { return out }
+    let .Ok(entries) = try std.sys.Fs.list(journal_dir) else { return out }
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") { continue }
+        let stem = entry.name[0..entry.name.len() - 5]
+        if !valid_hex_id(stem, 32) { continue }
+        let path = std.path.join(journal_dir, entry.name)
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(path, 4096) else { continue }
+        let .Ok(text) = try bytes.to_str() else { continue }
+        if (try std.json.decode<Intent>(text)) is .Ok(record) {
+            out.push(move record)
+        }
+    }
+    out
+}
+
+pub fn clear_all_intents(journal_dir: str) -> u64 needs { std.sys.Fs } {
+    let removed = 0u64
+    if journal_dir.is_empty() || !(std.sys.Fs.exists(journal_dir) ?? false) { return 0 }
+    let .Ok(entries) = try std.sys.Fs.list(journal_dir) else { return 0 }
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") { continue }
+        let stem = entry.name[0..entry.name.len() - 5]
+        if !valid_hex_id(stem, 32) { continue }
+        let path = std.path.join(journal_dir, entry.name)
+        if (try std.sys.Fs.remove(path)).is_ok() { removed += 1 }
+    }
+    removed
+}
+
+priv const WRITE_TICKET_WINDOW_NS: u64 = 10_000_000_000
+
+priv fn ticket_valid(policy: Policy, ticket: WriteTicket, now_mono: u64) -> bool {
+    !policy.session_bind.is_empty()
+        && ticket.session_bind == policy.session_bind
+        && ticket.org.id == policy.org_id
+        && now_mono >= ticket.verified_mono_ns
+        && now_mono - ticket.verified_mono_ns <= WRITE_TICKET_WINDOW_NS
 }
 
 priv fn guarded(policy: Policy, req: Request, send: Request -> Response) -> Response
@@ -236,17 +423,65 @@ priv fn guarded(policy: Policy, req: Request, send: Request -> Response) -> Resp
     if policy.read_only || !valid_org_id(policy.org_id)
         || (anonymous(req) && !policy.allow_anonymous_apex) { return blocked }
     if req.method == .Get && !anonymous(req) { return fault(2, "E_PATH") }
-    let identity = read_with_backoff(identity_request(), send)
-    if identity.exit != 0 { return identity }
-    let org = organization(identity.body) ?? return blocked
-    if !write_allowed(policy, org, anonymous(req)) { return blocked }
-    if policy.journal_dir.is_empty() { return fault(4, "E_JOURNAL") }
-    let id = journal(policy, req) ?? return fault(4, "E_JOURNAL")
-    let reply = send(req)
-    if reply.status == 0 && reply.code != "E_BEFORE_SEND" && reply.code != "E_CONNECT" {
-        return Response { status: 0, exit: 77, code: "OUTCOME_UNKNOWN", intent_id: id }
+    let now_mono = std.sys.Clock.now()
+    let existing_intent = ""
+    let verified: Option<Organization> = .None
+    let verified_ns = now_mono
+    if policy.ticket is .Some(t) {
+        if !t.intent_id.is_empty() && t.session_bind == policy.session_bind && t.org.id == policy.org_id {
+            existing_intent = t.intent_id.clone()
+        }
+        if ticket_valid(policy, t, now_mono) {
+            verified = .Some(t.org.clone())
+            verified_ns = t.verified_mono_ns
+        }
     }
-    let result = classify(move reply)
+    let org = if verified is .Some(cached_org) {
+        cached_org
+    } else {
+        let identity = read_with_backoff(identity_request(), send)
+        if identity.exit != 0 { return identity }
+        let .Some(fresh_org) = organization(identity.body) else { return blocked }
+        verified_ns = std.sys.Clock.now()
+        fresh_org
+    }
+    if !write_allowed(policy, org, anonymous(req)) {
+        blocked.verified_org = .Some(org)
+        return blocked
+    }
+    if policy.journal_dir.is_empty() { return fault(4, "E_JOURNAL") }
+    let id = if !existing_intent.is_empty() {
+        existing_intent
+    } else {
+        journal(policy, req) ?? return fault(4, "E_JOURNAL")
+    }
+    let active_ticket = WriteTicket {
+        org: org.clone(), session_bind: policy.session_bind.clone(),
+        verified_mono_ns: verified_ns, intent_id: id.clone(),
+    }
+    let reply = send(req)
+    if reply.status == 0 {
+        if pre_transmission_failure(reply.code) {
+            return Response {
+                status: 0, exit: reply.exit, code: reply.code, intent_id: id,
+                verified_org: .Some(org), ticket: .Some(active_ticket),
+            }
+        }
+        return Response {
+            status: 0, exit: 77, code: "OUTCOME_UNKNOWN", intent_id: id,
+            verified_org: .Some(org), ticket: .Some(active_ticket),
+        }
+    }
+    if reply.status == 408 || reply.status >= 500 {
+        let info = parse_sf_error(reply.body)
+        return Response {
+            status: reply.status, body: reply.body, exit: 77, code: "OUTCOME_UNKNOWN",
+            sf_code: info.sf_code, intent_id: id, verified_org: .Some(org), ticket: .Some(active_ticket),
+        }
+    }
+    let result = classify_response(move reply)
     result.intent_id = id
+    result.verified_org = .Some(org)
+    result.ticket = .Some(active_ticket)
     result
 }

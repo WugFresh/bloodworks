@@ -48,15 +48,35 @@ priv fn is_sf_executable(flavor: std.path.PathFlavor, candidate: str) -> bool ne
     }
 }
 
+priv fn strip_sep(path: str, sep: u8) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == sep { end -= 1 }
+    path[0..end].clone()
+}
+
+priv fn same_dir_as_cwd(flavor: std.path.PathFlavor, dir: str, cwd_real: str) -> bool needs { std.sys.Fs } {
+    if cwd_real.is_empty() { return false }
+    let resolved = std.sys.Fs.resolve(dir) ?? dir.clone()
+    match flavor {
+        .Windows => strip_sep(resolved.replace("/", "\\"), 92).ascii_lower_str()
+            == strip_sep(cwd_real.replace("/", "\\"), 92).ascii_lower_str(),
+        .Posix => strip_sep(resolved, 47) == strip_sep(cwd_real, 47),
+    }
+}
+
 /// Resolve the Salesforce CLI executable exclusively from an explicit absolute `BSF_SF_BIN`
 /// or clean fully-qualified `PATH` directories (explicitly skipping empty, `.`, `..`, and
 /// relative/CWD entries so untrusted repo binaries/scripts in CWD are never executed).
 pub fn resolve_sf_bin_for(flavor: std.path.PathFlavor) -> Option<str>
     needs { std.sys.Env, std.sys.Fs }
 {
+    let cwd_real = std.sys.Fs.resolve(".") ?? ""
     if std.sys.Env.var("BSF_SF_BIN") is .Some(explicit) {
         if !clean_trusted_dir(flavor, explicit) || !is_sf_executable(flavor, explicit) {
             return .None
+        }
+        if (try std.path.parent_in(flavor, explicit)) is .Ok(parent) {
+            if same_dir_as_cwd(flavor, parent, cwd_real) { return .None }
         }
         return .Some(explicit)
     }
@@ -66,7 +86,7 @@ pub fn resolve_sf_bin_for(flavor: std.path.PathFlavor) -> Option<str>
     }
     if path_raw.is_empty() { return .None }
     for dir in std.path.split_paths_in(flavor, path_raw) {
-        if !clean_trusted_dir(flavor, dir) { continue }
+        if !clean_trusted_dir(flavor, dir) || same_dir_as_cwd(flavor, dir, cwd_real) { continue }
         match flavor {
             .Posix => {
                 let candidate = std.path.join_in(.Posix, dir, "sf")

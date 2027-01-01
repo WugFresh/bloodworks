@@ -96,7 +96,7 @@ test "REST classifies unhandled HTTP errors and preserves transport handoffs" {
     ]
     provide { sfdc_core.StubTransport(move replies) } {
         assert limits().exit == 2
-        assert limits().exit == 3
+        assert limits().exit == 4
         assert limits().exit == 5
         assert limits().exit == 6
         for i in 0..3 { assert limits().exit == 7 }

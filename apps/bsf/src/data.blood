@@ -1,7 +1,7 @@
 namespace bsf
 
-priv fn data_get(ctx: Context, name: str, id: str) -> wug_cli.Response
-    needs { sfdc_core.Transport }
+priv fn data_get(ctx: Context, name: str, id: str) -> Reply
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
     let lens = ctx.lens.object_for(name)
     let fields = Vec.new<str>()
@@ -12,7 +12,7 @@ priv fn data_get(ctx: Context, name: str, id: str) -> wug_cli.Response
     // An empty selection tells REST to fetch everything.
     if fields.is_empty() && !lens.default_fields.is_empty() { return problem(ctx, 2, "NO_VISIBLE_FIELDS") }
     let reply = sfdc_api.get_record(name, id, fields)
-    if reply.exit != 0 { return failed(ctx, reply) }
+    if reply.exit != 0 { return failed_with_schema(ctx, reply, name) }
     let value = std.json.Value.parse(reply.body) ?? .Null
     let .Object { keys, values } = value else { return problem(ctx, 7, "INVALID_RECORD_RESPONSE") }
     let record = std.json.object()
@@ -69,8 +69,8 @@ priv fn data_delete_batch(name: str, ids: [str], partial: bool) -> sfdc_core.Res
     sfdc_api.composite(.Delete, ids, partial)
 }
 
-fn data_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
-    needs { sfdc_core.Transport, std.sys.Fs, std.sys.Stdio }
+fn data_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let count = call.operands.len()
     if count == 0 || !schema_name(call.operands[0]) { return problem(ctx, 2, "INVALID_OBJECT") }
@@ -101,10 +101,11 @@ fn data_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
             let code = if index == 200 { "INVALID_BATCH_SIZE" } else { "INVALID_DATA_INPUT" }
             let details = std.json.object()
             details.push("index", std.json.Value.from_u64(index))
-            return wug_cli.failure(.Validation, .Some(ctx.org.clone()), .{
-                code, message: "Expected one record or a batch of 1–200 records. No writes sent.",
-                details: .Some(details.finish()),
-            }, .{})
+            return custom_failure(
+                .Validation, .Some(org_view(ctx)), .Some(ctx.org.clone()), code,
+                "Expected one record or a batch of 1–200 records. No writes sent.",
+                .None, .None, [], [], .Some(details.finish()),
+            )
         }
         if (!(action is .Create) && addressed == input.batch) || (partial && !input.batch) {
             return problem(ctx, 2, "INVALID_DATA_ARGUMENTS")
@@ -118,7 +119,7 @@ fn data_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
         data_single(action, name, key, input)
     }
     if reply.exit != 0 && reply.code != "PARTIAL_FAILURE" && reply.code != "INVALID_COMPOSITE_RESPONSE" {
-        return failed(ctx, reply)
+        return failed_with_schema(ctx, reply, name)
     }
     let id = if action is .Delete | .Update { key.clone() } else { "" }
     data_result(ctx, reply, input.batch, id)

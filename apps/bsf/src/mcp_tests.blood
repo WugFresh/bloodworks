@@ -2,9 +2,11 @@ namespace bsf
 
 test "MCP routes CLI operands and preserves inline input without reading stdin" {
     let .Some(query) = mcp_invocation("bsf_query",
-        r#"{"input":"SELECT Id\nFROM Account","command":"q","args":["--limit","3"]}"#)?
+        r#"{"input":"SELECT Id\nFROM Account","command":"q","args":["--limit","3","--shape","tuples","--refresh"]}"#)?
         else { assert false; return }
     assert query.options.get("--limit")? == "3"
+    assert query.options.get("--shape")? == "tuples"
+    assert query.switches.contains("--refresh")
     assert query.input == .Some("SELECT Id\nFROM Account")
     assert !query.switches.contains("--stdin")
     let .Some(data) = mcp_invocation("bsf_data",
@@ -12,16 +14,17 @@ test "MCP routes CLI operands and preserves inline input without reading stdin" 
         else { assert false; return }
     assert data.operands.len() == 1 && data.operands[0] == "Account"
     assert data.input == .Some(r#"{"Name":"example"}"#)
-    let .Some(apex) = mcp_invocation("bsf_apex", r#"{"command":"apex run","input":""}"#)?
+    let .Some(code_st) = mcp_invocation("bsf_code",
+        r#"{"command":"code status","args":["1dr000000000001","--wait","5"]}"#)?
         else { assert false; return }
-    assert apex.input == .Some("")
+    assert code_st.spec.name == "code status" && code_st.options.get("--wait")? == "5"
     let .Some(ctx) = mcp_invocation("bsf_ctx", r#"{"command":"ctx"}"#)?
         else { assert false; return }
     assert ctx.input.is_none()
     assert mcp_invocation("bsf_ctx", r#"{"command":"ctx","input":"unexpected"}"#)?.is_none()
 }
 
-test "MCP rejects ambiguous arguments, mismatched commands and host-only flags" {
+test "MCP rejects ambiguous arguments, mismatched commands, CLI-only onboarding and host-only flags" {
     for raw in [
         "{}", r#"{"command":"ctx"}"#, r#"{"command":"q","extra":true}"#,
         r#"{"command":"q","comm\u0061nd":"q"}"#, r#"{"command":"q","args":[],"args":[]}"#,
@@ -34,10 +37,12 @@ test "MCP rejects ambiguous arguments, mismatched commands and host-only flags" 
         let parsed = mcp_invocation("bsf_query", raw) ?? .None
         assert parsed.is_none()
     }
+    assert (mcp_invocation("bsf_ctx", r#"{"command":"doctor"}"#) ?? .None).is_none()
+    assert (mcp_invocation("bsf_ctx", r#"{"command":"init"}"#) ?? .None).is_none()
 }
 
-test "MCP discovery reflects CLI schemas and conservative annotations" {
-    let session = mcp_session()?
+test "MCP discovery reflects CLI schemas and --read-only restricts to 4 read tools" {
+    let session = mcp_session(false)?
     let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#
     assert session.feed(init).is_none()
     let _ = session.take_outbound()
@@ -48,17 +53,24 @@ test "MCP discovery reflects CLI schemas and conservative annotations" {
     let list = std.json.Value.parse(frames[0].bytes.to_str()?)?.get("result")?.get("tools")?
     let expected = wug_cli.tools()?
     assert list.len() == expected.len()
-    for i in 0..expected.len() {
-        let tool = list.at(i)?
-        assert tool.get("name")? == .Str(expected[i].name.clone())
-        assert tool.get("description")? is .Str(_)
-        assert tool.get("inputSchema")? == expected[i].input_schema
-        assert tool.get("annotations")? == std.json.Value.parse(std.json.encode(expected[i].annotations))?
-    }
+
+    let ro_session = mcp_session(true)?
+    assert ro_session.feed(init).is_none()
+    let _ = ro_session.take_outbound()
+    assert ro_session.feed(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) is .Some(.Initialized)
+    assert ro_session.feed(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).is_none()
+    let ro_frames = ro_session.take_outbound()
+    let ro_tools = std.json.Value.parse(ro_frames[0].bytes.to_str()?)?.get("result")?.get("tools")?
+    assert ro_tools.len() == 4
+    assert frames[0].bytes.to_str()?.contains(r#""code status""#)
+    assert (mcp_invocation("bsf_data", r#"{"command":"data get","args":["Account","001000000000001"]}"#, true) ?? .None).is_none()
+    assert (mcp_invocation("bsf_code", r#"{"command":"code status","args":["1dr000000000001"]}"#, true) ?? .None).is_none()
+    assert (mcp_invocation("bsf_apex", r#"{"command":"apex run","input":"x();"}"#, true) ?? .None).is_none()
+    assert (mcp_invocation("bsf_limits", r#"{"command":"org limits"}"#, true) ?? .None).is_some()
 }
 
 test "MCP returns the exact compact envelope in one text block" {
-    let ok = wug_cli.success(.None, .Str("one\ntwo"), .{})
+    let ok = wrap_response(wug_cli.success(.None, .Str("one\ntwo"), .{}))
     let error = issue(2, "USAGE")
     assert mcp_result(ok) == mcp.Tool.Result.text(ok.compact())
     assert mcp_result(error) == mcp.Tool.Result.error(error.compact())

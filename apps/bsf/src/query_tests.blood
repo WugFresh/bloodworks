@@ -1,9 +1,9 @@
 namespace bsf
 
-priv fn run_query(ctx: Context, args: [str]) -> wug_cli.Response
+priv fn run_query(ctx: Context, args: [str]) -> Reply
     needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
-    let call = wug_cli.parse(args) ?? return issue(2, "USAGE")
+    let call = parse_cli(args) ?? return issue(2, "USAGE")
     query_command(ctx, call)
 }
 
@@ -28,6 +28,23 @@ test "query command compacts sparse reordered rows and flags unfinished child pa
         let resume = run_query(ctx, ["q", soql, "--cursor", "1:query/two"])
         assert sfdc_core.Recorder.calls() == 3 && sfdc_core.Recorder.last().path == "query/two"
         assert resume.compact().contains(r#""rows":[["c"]]"#) && resume.compact().contains(r#""truncatedSubqueries":false"#)
+    }
+}
+
+test "query command --shape tuples hoists complete child subqueries without altering unfinished child objects" {
+    let complete = r#"{"totalSize":1,"done":true,"records":[{"attributes":{},"Id":"001A","Contacts":{"done":true,"records":[{"attributes":{},"Id":"003A","Name":"Ada"},{"attributes":{},"Id":"003B","Name":"Bob"}]}}]}"#
+    let single_col = r#"{"totalSize":1,"done":true,"records":[{"attributes":{},"Id":"001A","Contacts":{"done":true,"records":[{"attributes":{},"Id":"003A"},{"attributes":{},"Id":"003B"}]}}]}"#
+    provide { SliceHarness, sfdc_core.StubTransport([.{ body: complete }, .{ body: single_col }]) } {
+        let ctx = slice_context()
+        let multi = run_query(ctx, ["q", "SELECT Id,(SELECT Id,Name FROM Contacts) FROM Account", "--shape", "tuples"])
+        assert multi.exit_code() == 0
+        assert multi.compact().contains(r#""cols":["Id","Contacts(Id,Name)"]"#)
+        assert multi.compact().contains(r#""rows":[["001A",[["003A","Ada"],["003B","Bob"]]]]"#)
+
+        let single = run_query(ctx, ["q", "SELECT Id,(SELECT Id FROM Contacts) FROM Account", "--shape", "tuples"])
+        assert single.exit_code() == 0
+        assert single.compact().contains(r#""cols":["Id","Contacts(Id)"]"#)
+        assert single.compact().contains(r#""rows":[["001A",["003A","003B"]]]"#)
     }
 }
 
@@ -70,7 +87,7 @@ test "query command applies curated defaults and presets and accepts file stdin 
         std.sys.Fs.write("query.soql", std.bytes.of_str(text))?
         assert run_query(ctx, ["q", "--file", "query.soql"]).exit_code() == 0
         assert sfdc_core.Recorder.last().path == path
-        let call = wug_cli.parse_tool("bsf_query", "q", ["--query-all"])
+        let call = parse_mcp_tool("bsf_query", "q", ["--query-all"])
         assert call.is_some()
         if call is .Some(invocation) {
             invocation.input = .Some(text)
@@ -91,16 +108,20 @@ test "query command validates sources limits and cursors before transport" {
             ["q", "SELECT Id FROM Account", "--limit", "18446744073709551616"],
             ["q", "SELECT Id FROM Account", "--cursor", "0:query/../evil"],
             ["q", "SELECT Id FROM Account", "--cursor", "0:https://foreign.test/"],
+            ["q", "SELECT Id FROM Account", "--shape", "bogus"],
         ]
         for args in invalid { assert run_query(ctx, args).exit_code() == 2 }
         assert sfdc_core.Recorder.calls() == 0
     }
 }
 
-test "query command preflights flat projections with precise hints and invalidates on server errors" {
+test "query command preflights flat projections, bypasses preflight on --refresh, and extracts live Row:Col + didYouMean" {
+    let live_err = r#"[{"errorCode":"INVALID_FIELD","message":"No such column 'Nmae' on entity 'Account'.\nERROR at Row:1:Column:8\nNo such column"}]"#
     let replies: Vec<sfdc_core.Response> = [
-        .{ body: SLICE_ACCOUNT }, .{ body: r#"{"totalSize":5,"records":[],"done":true}"# },
-        .{ status: 400, code: "INVALID_FIELD" }, .{ body: r#"{"totalSize":0,"records":[],"done":true}"# },
+        .{ body: SLICE_ACCOUNT },
+        .{ body: r#"{"totalSize":1,"records":[{"Id":"001A","BrandNew__c":"ok"}],"done":true}"# },
+        .{ body: SLICE_ACCOUNT },
+        .{ status: 400, exit: 5, code: "SF_INVALID_FIELD", sf_code: "INVALID_FIELD", body: live_err },
     ]
     provide { SliceHarness, sfdc_core.StubTransport(move replies) } {
         let ctx = slice_context()
@@ -109,9 +130,19 @@ test "query command preflights flat projections with precise hints and invalidat
         let typo = run_query(ctx, ["q", "select Id,\n Nmae FROM Account"])
         assert typo.exit_code() == 5 && typo.compact().contains(r#""didYouMean":["Name"]"#)
         assert typo.compact().contains(r#""line":2,"col":2"#) && sfdc_core.Recorder.calls() == 1
-        assert run_query(ctx, ["q", "SELECT COUNT() FROM Account"]).exit_code() == 0
-        assert run_query(ctx, ["q", "SELECT Id FROM Account"]).exit_code() == 5
-        assert run_query(ctx, ["q", "SELECT NewField FROM Account"]).exit_code() == 0
+
+        // `--refresh` bypasses offline preflight for newly added field `BrandNew__c`!
+        let bypassed = run_query(ctx, ["q", "SELECT Id, BrandNew__c FROM Account", "--refresh"])
+        assert bypassed.exit_code() == 0 && bypassed.compact().contains("BrandNew__c")
+        assert sfdc_core.Recorder.calls() == 2
+
+        // Re-warm cache and verify live `INVALID_FIELD` on non-flat SOQL extracts Row:Col + didYouMean!
+        assert run_schema(ctx, ["schema", "fields", "Account"]).exit_code() == 0
+        let live = run_query(ctx, ["q", "SELECT Nmae, (SELECT Id FROM Contacts) FROM Account"])
+        assert live.exit_code() == 5
+        assert live.compact().contains(r#""sfCode":"INVALID_FIELD""#)
+        assert live.compact().contains(r#""line":1,"col":8"#)
+        assert live.compact().contains(r#""didYouMean":["Name"]"#)
         assert sfdc_core.Recorder.calls() == 4
     }
 }

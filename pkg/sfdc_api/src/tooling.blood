@@ -18,6 +18,7 @@ pub struct ToolingResult {
     container_id: str = ""
     job_id: str = ""
     state: str = ""
+    check_only: Option<bool> = .None
     failures: Vec<ToolingFailure> = []
     truncated: bool = false
 }
@@ -50,14 +51,39 @@ priv fn tooling_number(value: std.json.Value, key: str) -> u64 {
     field.as_u64() ?? 0
 }
 
-priv fn tooling_short(text: str, limit: u64) -> str {
+// Match contiguous Salesforce session tokens (00D<12|15 alnum>!<token>) without
+// false-positiving on innocent org IDs + punctuation in validation errors.
+priv fn tooling_has_session_token(lower: str) -> bool {
+    for i in 0..lower.len() {
+        if lower.byte(i) == '0' && i + 16 <= lower.len() && lower.byte(i + 1) == '0' && lower.byte(i + 2) == 'd' {
+            let preceded = i > 0 && (std.text.is_ascii_alnum(lower.byte(i - 1)) || lower.byte(i - 1) == '_')
+            if !preceded {
+                for size in [15u64, 18u64] {
+                    if i + size < lower.len() && lower.byte(i + size) == '!' {
+                        let valid = true
+                        for j in i + 3..i + size {
+                            if !std.text.is_ascii_alnum(lower.byte(j)) { valid = false }
+                        }
+                        let next = lower.byte(i + size + 1)
+                        if valid && (std.text.is_ascii_alnum(next) || next == '.' || next == '_') {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn tooling_short(text: str, limit: u64) -> str {
     // Org diagnostics and debug statements are untrusted, including data
     // embedded after a seemingly harmless prefix. Inspect before truncation.
     let lower = std.text.ascii_lower_str(text)
     if lower.contains("bearer ") || lower.contains("access_token") || lower.contains("accesstoken")
         || lower.contains("refresh_token") || lower.contains("refreshtoken") || lower.contains("force://")
         || lower.contains("sessionid") || lower.contains("private key") || lower.contains("client_secret")
-        || (lower.contains("00d") && lower.contains("!")) {
+        || tooling_has_session_token(lower) {
         return tooling_clip("[REDACTED]", limit)
     }
     tooling_clip(text, limit)
@@ -101,6 +127,12 @@ pub struct CodeTarget {
     content_id: str = ""
 }
 
+pub struct CodeLookupBatch {
+    pub exit: u8 = 0
+    pub code: str = ""
+    pub ids: Map<str, str> = Map.new<str, str>()
+}
+
 // A member edit must bind to exactly one existing, unmanaged entity. Neither
 // the object nor the literal in the query may contain user-supplied syntax.
 pub fn code_lookup(kind: str, name: str) -> CodeTarget needs { sfdc_core.Transport } {
@@ -129,6 +161,58 @@ pub fn code_lookup(kind: str, name: str) -> CodeTarget needs { sfdc_core.Transpo
     CodeTarget { content_id: id }
 }
 
+/// Batch lookup for multiple classes or triggers (`WHERE Name IN (...)`).
+/// Single-item lookups delegate to `code_lookup` for fixture compatibility.
+pub fn code_lookup_batch(kind: str, names: [str]) -> CodeLookupBatch needs { sfdc_core.Transport } {
+    if names.is_empty() { return CodeLookupBatch {} }
+    if (kind != "ApexClass" && kind != "ApexTrigger") || names.len() > 50 {
+        return CodeLookupBatch { exit: 2, code: "INVALID_CODE_NAME" }
+    }
+    for name in names {
+        if !tooling_name(name) { return CodeLookupBatch { exit: 2, code: "INVALID_CODE_NAME" } }
+    }
+    if names.len() == 1 {
+        let single = code_lookup(kind, names[0])
+        if single.exit != 0 { return CodeLookupBatch { exit: single.exit, code: single.code } }
+        let ids = Map.new<str, str>()
+        ids.insert(std.text.ascii_lower_str(names[0]), single.content_id)
+        return CodeLookupBatch { ids }
+    }
+    let quoted = Vec.new<str>()
+    for name in names { quoted.push("'$name'") }
+    let in_list = std.text.join(quoted, ",")
+    let reply = tooling_query("SELECT Id,Name FROM $kind WHERE Name IN ($in_list) AND NamespacePrefix=null LIMIT ${names.len() * 2 + 1}")
+    if !tooling_ok(reply) {
+        let error = tooling_failure(reply)
+        return CodeLookupBatch { exit: error.exit, code: error.code }
+    }
+    let data = std.json.Value.parse(reply.body) ?? .Null
+    let rows = data.get("records") ?? .Null
+    let done = data.get("done") ?? .Null
+    if !rows.is_array() || done.as_bool() is .Some(false) {
+        return CodeLookupBatch { exit: 7, code: "TOOLING_RESPONSE_INVALID" }
+    }
+    let prefix = if kind == "ApexClass" { "01p" } else { "01q" }
+    let ids = Map.new<str, str>()
+    for i in 0..rows.len() {
+        let row = rows.at(i) ?? .Null
+        let id = tooling_text(row, "Id")
+        let row_name = tooling_text(row, "Name")
+        if !tooling_id(id) || !id.starts_with(prefix) || !tooling_name(row_name) {
+            return CodeLookupBatch { exit: 7, code: "TOOLING_RESPONSE_INVALID" }
+        }
+        let key = std.text.ascii_lower_str(row_name)
+        if ids.contains(key) { return CodeLookupBatch { exit: 5, code: "AMBIGUOUS_CODE" } }
+        ids.insert(move key, move id)
+    }
+    for name in names {
+        if !ids.contains(std.text.ascii_lower_str(name)) {
+            return CodeLookupBatch { exit: 5, code: "CODE_NOT_FOUND" }
+        }
+    }
+    CodeLookupBatch { ids }
+}
+
 pub struct CodeSubmission {
     // Caller supplies a fresh, unique name for each submission.
     container: str
@@ -153,6 +237,45 @@ priv fn tooling_create(kind: str, body: str) -> ToolingResult needs { sfdc_core.
     ToolingResult { job_id: id, intent_id: reply.intent_id }
 }
 
+priv fn tooling_create_members_composite(container_id: str, edits: [CodeEdit]) -> ToolingResult
+    needs { sfdc_core.Transport }
+{
+    let records = Vec.new<str>()
+    for edit in edits {
+        let kind = if edit.path.ends_with(".cls") { "ApexClassMember" } else { "ApexTriggerMember" }
+        records.push("{\"attributes\":{\"type\":\"$kind\"},\"MetadataContainerId\":\"$container_id\",\"ContentEntityId\":\"${edit.content_id}\",\"Body\":${std.json.encode(edit.body)}}")
+    }
+    let body = "{\"allOrNone\":true,\"records\":[${std.text.join(records, ",")}]}"
+    let reply = sfdc_core.Transport.request(.{
+        method: .Post, path: "tooling/composite/sobjects", body
+    })
+    if !tooling_ok(reply) {
+        let err = tooling_failure(reply)
+        return ToolingResult { container_id: container_id.clone(), ..err }
+    }
+    let value = std.json.Value.parse(reply.body) ?? .Null
+    if !value.is_array() || value.len() != edits.len() {
+        let unk = tooling_unknown(reply)
+        return ToolingResult { container_id: container_id.clone(), ..unk }
+    }
+    for i in 0..edits.len() {
+        let item = value.at(i) ?? .Null
+        let success = item.get("success") ?? .Null
+        if success.as_bool() is .Some(false) {
+            return ToolingResult {
+                exit: 8, code: "TOOLING_CREATE_FAILED",
+                container_id: container_id.clone(), intent_id: reply.intent_id,
+            }
+        }
+        let id = tooling_text(item, "id")
+        if !tooling_id(id) || !success.as_bool().unwrap_or(false) {
+            let unk = tooling_unknown(reply)
+            return ToolingResult { container_id: container_id.clone(), ..unk }
+        }
+    }
+    ToolingResult { container_id: container_id.clone(), intent_id: reply.intent_id }
+}
+
 // Existing classes/triggers only. Validate the complete batch before creating
 // any remote state. No replay on failure, including ambiguous submissions.
 pub fn code_submit(input: CodeSubmission) -> ToolingResult needs { sfdc_core.Transport } {
@@ -172,16 +295,20 @@ pub fn code_submit(input: CodeSubmission) -> ToolingResult needs { sfdc_core.Tra
     let created = tooling_create("MetadataContainer", "{\"Name\":${std.json.encode(input.container)}}")
     if created.exit != 0 { return created }
     let container_id = created.job_id
-    for edit in input.edits {
+    if input.edits.len() == 1 {
+        let edit = input.edits[0]
         let kind = if edit.path.ends_with(".cls") { "ApexClassMember" } else { "ApexTriggerMember" }
         let body = "{\"MetadataContainerId\":\"$container_id\",\"ContentEntityId\":\"${edit.content_id}\",\"Body\":${std.json.encode(edit.body)}}"
         let member = tooling_create(kind, body)
         if member.exit != 0 { return ToolingResult { container_id, ..member } }
+    } else {
+        let members = tooling_create_members_composite(container_id, input.edits)
+        if members.exit != 0 { return members }
     }
     let body = "{\"MetadataContainerId\":\"$container_id\",\"IsCheckOnly\":${input.check_only}}"
     let job = tooling_create("ContainerAsyncRequest", body)
     if job.exit != 0 { return ToolingResult { container_id, ..job } }
-    ToolingResult { container_id, state: "Queued", ..job }
+    ToolingResult { container_id, state: "Queued", check_only: .Some(input.check_only), ..job }
 }
 
 // One read per call; the caller owns backoff and the overall poll deadline.
@@ -191,7 +318,12 @@ pub fn code_status(job_id: str) -> ToolingResult needs { sfdc_core.Transport } {
     if !tooling_ok(reply) { return tooling_failure(reply) }
     let value = std.json.Value.parse(reply.body) ?? .Null
     let state = tooling_text(value, "State")
-    let result = ToolingResult { job_id: job_id.clone(), state: tooling_short(state, 32) }
+    let raw_container = tooling_text(value, "MetadataContainerId")
+    let container_id = if tooling_id(raw_container) && raw_container.starts_with("1dc") { raw_container } else { "" }
+    let check_only = (value.get("IsCheckOnly") ?? .Null).as_bool()
+    let result = ToolingResult {
+        job_id: job_id.clone(), container_id, check_only, state: tooling_short(state, 32)
+    }
     if state == "Completed" || state == "Queued" || state == "Pending" || state == "InProgress" {
         return result
     }

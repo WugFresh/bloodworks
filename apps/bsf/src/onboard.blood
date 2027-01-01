@@ -1,0 +1,380 @@
+namespace bsf
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct LiveProbe {
+    connected: bool
+    org_id: str
+    tier: str
+    @std.Json(omit_empty)
+    edition: str = ""
+    api_version: str
+    daily_api_remaining: u64
+    daily_api_max: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+struct Health {
+    blood: str = "0.0.30"
+    security: str = "zero-telemetry; production writes guarded by E_PROD_WRITE_BLOCKED"
+    transport: str
+    proxy: str
+    @std.Json(omit_empty)
+    curl_path: str = ""
+    @std.Json(omit_empty)
+    sf_path: str = ""
+    @std.Json(omit_empty)
+    target_org: str = ""
+    target_source: str = "none"
+    credentials: str
+    keyring: bool
+    cache: str
+    @std.Json(omit_empty)
+    state_dir: str = ""
+    lens: str
+    presets: u64
+    @std.Json(omit_empty)
+    probe: Option<LiveProbe> = .None
+}
+
+priv fn win_cmd_safe_token(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 34 || b == 37 || b == 33 || b == 38
+            || b == 124 || b == 60 || b == 62 || b == 94 {
+            return false
+        }
+    }
+    true
+}
+
+// Build a subprocess Command for Salesforce CLI (`sf`), handling Windows
+// `.cmd`/`.bat` wrappers cleanly via `System32\cmd.exe` (`Command.win_shell`).
+fn sf_host_command(sf_bin: str, sf_args: [str], timeout_ns: u64) -> Option<std.sys.Command>
+    needs { std.sys.Env }
+{
+    let lower = std.text.ascii_lower_str(sf_bin)
+    if std.os.windows() && (lower.ends_with(".cmd") || lower.ends_with(".bat")) {
+        if !win_cmd_safe_token(sf_bin) { return .None }
+        let root = std.sys.Env.var_non_empty("SystemRoot")
+            ?? (std.sys.Env.var_non_empty("WINDIR") ?? "C:\\Windows")
+        if root.is_empty() || root.contains("\0") || !std.path.is_fully_qualified_win(root) { return .None }
+        let comspec = std.path.join_in(.Windows, std.path.join_in(.Windows, root, "System32"), "cmd.exe")
+        let line = "\"$sf_bin\""
+        for arg in sf_args {
+            if !win_cmd_safe_token(arg) || arg.contains(" ") || arg.contains("\t") { return .None }
+            line.push(" ")
+            line.push(arg)
+        }
+        let cmd = std.sys.Command.win_shell(comspec, line)
+        cmd.stderr = .Null
+        std.sys.timeout(mut cmd, timeout_ns)
+        return .Some(cmd)
+    }
+    let cmd = std.sys.command(sf_bin)
+    for arg in sf_args { std.sys.arg(mut cmd, arg) }
+    cmd.stderr = .Null
+    std.sys.timeout(mut cmd, timeout_ns)
+    .Some(cmd)
+}
+
+// Offline `< 5 ms` doctor: zero file creation, zero subprocess spawns.
+fn build_offline_health(lens: sfdc_project.Lens, target: ResolvedTarget) -> Result<Health, Reply>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    if std.sys.Env.var("BSF_HOME").is_some() && sfdc_project.schema_cache_path().is_none() {
+        return .Err(issue(2, "E_STATE_PATH"))
+    }
+    if wug_vault.session_cache_mode() == "invalid" {
+        return .Err(issue(2, "E_SESSION_CACHE"))
+    }
+    let backend = std.sys.Env.var("BSF_TRANSPORT") ?? "native"
+    if backend != "native" && backend != "curl" { return .Err(issue(2, "E_TRANSPORT")) }
+    let proxy = std.sys.Env.var("HTTPS_PROXY").is_some() || std.sys.Env.var("https_proxy").is_some()
+    let cache = sfdc_project.cache_journal_mode() ?? {
+        if sfdc_project.schema_cache_path().is_none() { "unavailable" } else { return .Err(issue(2, "E_SCHEMA_CACHE")) }
+    }
+    let curl_path = sfdc_core.resolve_host_binary("curl", "BSF_CURL_BIN") ?? ""
+    let sf_path = wug_vault.resolve_sf_bin() ?? ""
+    .Ok(Health {
+        transport: if backend == "curl" { "curl TLS 1.2+" } else { "native TLS 1.3" },
+        proxy: if proxy && backend != "curl" { "PROXY_UNSUPPORTED: opt in with BSF_TRANSPORT=curl" }
+            else if proxy { "configured" } else { "unset" },
+        curl_path,
+        sf_path,
+        target_org: target.alias.clone(),
+        target_source: target.source.clone(),
+        credentials: if std.sys.Env.var("BSF_ACCESS_TOKEN_FILE").is_some() { "token file configured (not read)" }
+            else { "stdin or sf bridge (not probed)" },
+        keyring: wug_vault.keyring_enabled(),
+        cache,
+        state_dir: state_dir(),
+        lens: if lens.has_source { "loaded" } else { "default" },
+        presets: preset_count(lens),
+    })
+}
+
+fn doctor(lens: sfdc_project.Lens, root: str = "", call: Option<wug_cli.Invocation> = .None) -> Reply
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let target = if call is .Some(inv) { resolve_target_org(inv, root) } else { ResolvedTarget {} }
+    match build_offline_health(lens, target) {
+        .Ok(status) => success_none(std.json.Value.parse(std.json.encode(status)) ?? .Null, .{}),
+        .Err(err) => err,
+    }
+}
+
+fn doctor_probe(ctx: Context, target: ResolvedTarget) -> Reply
+    needs { sfdc_core.Transport, std.sys.Env, std.sys.Fs }
+{
+    let health = match build_offline_health(ctx.lens, target) {
+        .Ok(h) => h,
+        .Err(err) => return err,
+    }
+    let reply = sfdc_api.limits()
+    if reply.exit != 0 { return failed(ctx, reply) }
+    let limits = std.json.Cursor.new(reply.body)
+    let daily = limits.field("DailyApiRequests") ?? return problem(ctx, 7, "E_LIMITS")
+    let remaining = (daily.field("Remaining") ?? return problem(ctx, 7, "E_LIMITS")).as_u64() ?? return problem(ctx, 7, "E_LIMITS")
+    let maximum = (daily.field("Max") ?? return problem(ctx, 7, "E_LIMITS")).as_u64() ?? return problem(ctx, 7, "E_LIMITS")
+    health.probe = .Some(LiveProbe {
+        connected: true,
+        org_id: ctx.org.id.clone(),
+        tier: ctx.org.tier.clone(),
+        edition: ctx.edition.clone(),
+        api_version: ctx.scope.api_version.clone(),
+        daily_api_remaining: remaining,
+        daily_api_max: maximum,
+    })
+    ok(ctx, std.json.Value.parse(std.json.encode(health)) ?? .Null, .{})
+}
+
+priv const STARTER_LENS: str = r#"# Bloodforce project lens. Keep personal overrides in .bloodforce.local.toml.
+schema_version = 1
+
+[limits]
+default_query_limit = 50
+max_rows = 200
+max_output_bytes = 65536
+
+[context]
+domain_notes = "Standard CRM objects; add org-specific field notes here."
+
+[objects.Account]
+default_fields = ["Id", "Name", "Type", "Industry", "BillingCountry"]
+
+[objects.Opportunity]
+default_fields = ["Id", "Name", "StageName", "Amount", "CloseDate"]
+
+[objects.Opportunity.presets]
+open_pipeline = "IsClosed = false"
+"#
+
+priv fn mcp_server_json(target_org: str) -> str {
+    if !target_org.is_empty() && valid_target_name(target_org) {
+        "{\n  \"mcpServers\": {\n    \"bloodforce\": {\n      \"command\": \"bsf\",\n      \"args\": [\"mcp\", \"--target-org\", ${std.json.encode(target_org)}]\n    }\n  }\n}\n"
+    } else {
+        "{\n  \"mcpServers\": {\n    \"bloodforce\": {\n      \"command\": \"bsf\",\n      \"args\": [\"mcp\"]\n    }\n  }\n}\n"
+    }
+}
+
+fn init_command(root: str, call: wug_cli.Invocation) -> Reply
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let dry_run = call.switches.contains("--dry-run")
+    let force = call.switches.contains("--force")
+    let mcp_target = call.options.lookup("--mcp") ?? ""
+    let resolved = resolve_target_org(call, root)
+    let explicit_org = call.options.lookup("--target-org") ?? ""
+    if !explicit_org.is_empty() && !valid_target_name(explicit_org) {
+        return issue(2, "E_AUTH_ARGS")
+    }
+    if !mcp_target.is_empty() && mcp_target != "cursor" && mcp_target != "claude" {
+        return issue(2, "INVALID_MCP_TARGET")
+    }
+    let flavor = std.path.host_flavor()
+    let created = std.buf.new<std.json.Value>()
+    let existing = std.buf.new<std.json.Value>()
+    let lens_path = std.path.join_in(flavor, root, "bloodforce.toml")
+    let lens_exists = std.sys.Fs.exists(lens_path) ?? false
+    if !lens_exists || force {
+        if !dry_run {
+            if (try std.sys.Fs.write_durable(lens_path, std.bytes.of_str(STARTER_LENS), .Stable)).is_err() {
+                return issue(2, "E_INIT_WRITE")
+            }
+        }
+        created.push(.Str("bloodforce.toml"))
+    } else {
+        existing.push(.Str("bloodforce.toml"))
+    }
+    let gitignore_path = std.path.join_in(flavor, root, ".gitignore")
+    if std.sys.Fs.exists(gitignore_path) ?? false {
+        if (try std.sys.Fs.read_regular_bounded_nofollow(gitignore_path, 65536)) is .Ok(raw) {
+            if (try raw.to_str()) is .Ok(text) && !text.contains(".bloodforce.local.toml") {
+                if !dry_run {
+                    let suffix = if text.is_empty() || text.ends_with("\n") { ".bloodforce.local.toml\n" } else { "\n.bloodforce.local.toml\n" }
+                    let updated = "$text$suffix"
+                    if (try std.sys.Fs.write_durable(gitignore_path, std.bytes.of_str(updated), .Stable)).is_err() {
+                        return issue(2, "E_INIT_WRITE")
+                    }
+                }
+                created.push(.Str(".gitignore"))
+            }
+        }
+    }
+    if !mcp_target.is_empty() {
+        let rel = if mcp_target == "cursor" { ".cursor/mcp.json" } else { ".mcp.json" }
+        let full = if mcp_target == "cursor" {
+            std.path.join_in(flavor, std.path.join_in(flavor, root, ".cursor"), "mcp.json")
+        } else {
+            std.path.join_in(flavor, root, ".mcp.json")
+        }
+        if !(std.sys.Fs.exists(full) ?? false) || force {
+            if !dry_run {
+                if mcp_target == "cursor" {
+                    if (try std.sys.Fs.make_dir_all(std.path.join_in(flavor, root, ".cursor"))).is_err() {
+                        return issue(2, "E_INIT_WRITE")
+                    }
+                }
+                if (try std.sys.Fs.write_durable(full, std.bytes.of_str(mcp_server_json(explicit_org)), .Stable)).is_err() {
+                    return issue(2, "E_INIT_WRITE")
+                }
+            }
+            created.push(.Str(rel))
+        } else {
+            existing.push(.Str(rel))
+        }
+    }
+    let out = std.json.object()
+    out.push("dryRun", .Bool(dry_run))
+    out.push("created", .List(created))
+    out.push("existing", .List(existing))
+    let next_steps = std.buf.new<std.json.Value>()
+    if resolved.alias.is_empty() {
+        next_steps.push(.Str("bsf auth login --alias dev"))
+        next_steps.push(.Str("sf org list"))
+    } else if valid_target_name(resolved.alias) {
+        next_steps.push(.Str("bsf doctor --probe -o ${resolved.alias}"))
+        next_steps.push(.Str("bsf ctx -o ${resolved.alias}"))
+    } else {
+        next_steps.push(.Str("bsf doctor --probe"))
+        next_steps.push(.Str("bsf ctx"))
+    }
+    out.push("next", .List(next_steps))
+    success_none(out.finish(), .{})
+}
+
+fn intents_command(state: str, call: wug_cli.Invocation) -> Reply needs { std.sys.Fs } {
+    let action = if call.operands.is_empty() { "list" } else { call.operands[0].clone() }
+    let journal_dir = if state.is_empty() { "" } else { std.path.join_in(std.path.host_flavor(), state, "intents") }
+    if action == "list" {
+        let records = sfdc_core.list_intents(journal_dir)
+        let data = std.json.Value.parse(std.json.encode(records)) ?? .Null
+        return success_none(move data, .{ rows: records.len() })
+    }
+    if action == "clear" {
+        let cleared = sfdc_core.clear_all_intents(journal_dir)
+        let out = std.json.object()
+        out.push("cleared", std.json.Value.from_u64(cleared))
+        return success_none(out.finish(), .{ rows: cleared })
+    }
+    issue(2, "USAGE")
+}
+
+fn auth_login_command(call: wug_cli.Invocation) -> Reply
+    needs { wug_vault.Keyring, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let alias = call.options.lookup("--alias") ?? ""
+    let instance_url = call.options.lookup("--instance-url") ?? ""
+    let device = call.switches.contains("--device")
+    if !alias.is_empty() && !valid_target_name(alias) { return issue(2, "E_AUTH_ARGS") }
+    if !instance_url.is_empty() && !sfdc_core.allowed_origin(instance_url) { return issue(3, "E_LOGIN_ORIGIN") }
+    let flow = if device { "device" } else { "web" }
+    let hint = "sf org login $flow"
+    if !alias.is_empty() { hint.push(" --alias $alias") }
+    if !instance_url.is_empty() { hint.push(" --instance-url $instance_url") }
+    let .Some(sf_bin) = wug_vault.resolve_sf_bin() else {
+        return custom_failure(.Handoff, .None, .None, "HANDOFF_TO_SF", "Install Salesforce CLI (sf) to run interactive browser or device login.", .None, .None, [], [hint])
+    }
+    let sf_args = Vec.new<str>()
+    sf_args.push("org")
+    sf_args.push("login")
+    sf_args.push(flow)
+    if !alias.is_empty() {
+        sf_args.push("--alias")
+        sf_args.push(alias.clone())
+    }
+    if !instance_url.is_empty() {
+        sf_args.push("--instance-url")
+        sf_args.push(instance_url)
+    }
+    sf_args.push("--json")
+    let .Some(cmd) = sf_host_command(sf_bin, sf_args, 300_000_000_000) else {
+        return issue(3, "E_SF_BRIDGE")
+    }
+    let output = std.sys.Process.run_status(cmd) ?? return issue(3, "E_SF_BRIDGE")
+    let ok_status = !output.timed_out && output.status is .Code { code: 0 }
+    let org_id = ""
+    if ok_status {
+        let docs = std.json.Cursor.new(output.stdout)
+        if (try docs.next_doc()) is .Ok(.Some(root)) {
+            if (try root.field("result")) is .Ok(res) {
+                let candidate = res.str_or("orgId", "") ?? ""
+                if sfdc_core.valid_org_id(candidate) { org_id = candidate }
+            }
+        }
+    }
+    output.stdout.zeroize()
+    output.stderr.zeroize()
+    if !ok_status { return issue(3, "E_AUTH_LOGIN") }
+    if !alias.is_empty() {
+        if wug_vault.session_cache_key(alias) is .Some(key) {
+            wug_vault.Keyring.remove(key)
+        }
+    }
+    let data = std.json.object()
+    data.push("authenticated", .Bool(true))
+    if !alias.is_empty() { data.push("alias", .Str(alias)) }
+    if !org_id.is_empty() { data.push("orgId", .Str(org_id)) }
+    success_none(data.finish(), .{})
+}
+
+priv fn try_sf_logout(sf_bin: str, alias: str) -> bool
+    needs { std.sys.Env, std.sys.Process }
+{
+    let args: Vec<str> = ["org", "logout", "--target-org", alias.clone(), "--no-prompt", "--json"]
+    let .Some(cmd) = sf_host_command(sf_bin, args, wug_vault.sf_timeout_ns()) else { return false }
+    let out = std.sys.Process.run_status(cmd) ?? return false
+    let ok_logout = !out.timed_out && out.status is .Code { code: 0 }
+    out.stdout.zeroize()
+    out.stderr.zeroize()
+    ok_logout
+}
+
+fn auth_logout_command(state: str, root: str, call: wug_cli.Invocation) -> Reply
+    needs { wug_vault.Keyring, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let resolved = resolve_target_org(call, root)
+    let alias = resolved.alias
+    if !alias.is_empty() && !valid_target_name(alias) { return issue(2, "E_AUTH_ARGS") }
+    if !alias.is_empty() {
+        if wug_vault.session_cache_key(alias) is .Some(key) {
+            wug_vault.Keyring.remove(key)
+        }
+    }
+    wug_vault.Keyring.remove("default")
+    let evicted = clear_all_verified(state)
+    let sf_logged_out = false
+    if !alias.is_empty() {
+        if wug_vault.resolve_sf_bin() is .Some(sf_bin) {
+            sf_logged_out = try_sf_logout(sf_bin, alias)
+        }
+    }
+    let data = std.json.object()
+    data.push("loggedOut", .Bool(true))
+    if !alias.is_empty() { data.push("targetOrg", .Str(alias)) }
+    data.push("sfLogout", .Bool(sf_logged_out))
+    data.push("verifiedCleared", std.json.Value.from_u64(evicted))
+    success_none(data.finish(), .{})
+}

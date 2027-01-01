@@ -272,6 +272,34 @@ def test_manifest_version_drift(repo):
         registry(repo)
 
 
+def test_source_and_mcp_version_drift(repo):
+    write(
+        repo,
+        "apps/bsf/src/main.blood",
+        'namespace bsf\npub fn main() { let _ = "bsf 0.9.9\\n" }',
+    )
+    with pytest.raises(AssertionError, match="0.9.9"):
+        registry(repo)
+    write(
+        repo,
+        "apps/bsf/src/main.blood",
+        'namespace bsf\npub fn main() { let _ = "bsf 0.1.0\\n" }',
+    )
+    write(
+        repo,
+        "apps/bsf/src/mcp.blood",
+        'namespace bsf\nfn s() { mcp.Session.Config.new("bsf", "0.9.9") }',
+    )
+    with pytest.raises(AssertionError, match="mcp.blood"):
+        registry(repo)
+    write(
+        repo,
+        "apps/bsf/src/mcp.blood",
+        'namespace bsf\nfn s() { mcp.Session.Config.new("bsf", "0.1.0") }',
+    )
+    registry(repo)
+
+
 @pytest.mark.parametrize("path", ["apps/bsf/VERSION", "apps/unlisted/main.blood"])
 def test_registry_drift(repo, path):
     write(repo, path, "0.2.0")

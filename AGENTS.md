@@ -18,8 +18,9 @@ rules for every task and the last one when working with Blood.
 - Design for agents first: stable compact output, clean stdout, diagnostics
   with actionable spans, bounded results, CLI/MCP parity, explicit approval
   before production mutations. Never emit a credential.
-- Require `crypto.awslc` + `tls.awslc` for secure network paths. Blood 0.0.30
-  bindings are unaudited; don't ship production authentication on that basis.
+- Require `crypto.awslc` + `tls.awslc` for secure network paths. Guard
+  production mutations by default (`E_PROD_WRITE_BLOCKED`) unless explicitly
+  approved per 18-character Org ID via `BSF_PROD_WRITES=allow:<org-id>`.
 - Use the suite's commit subject format `<area> - <subarea> - <imperative>`.
   Review staged changes and run the checks below before committing.
 - Keep this index one-to-one with the rule files. Keep `CLAUDE.md` a one-line

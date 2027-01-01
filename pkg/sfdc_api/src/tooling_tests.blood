@@ -48,6 +48,7 @@ test "Tooling JSON escapes class bodies and never retries an ambiguous member" {
         sfdc_core.Response { exit: 77, code: "OUTCOME_UNKNOWN", intent_id: "intent-2" }
     ]) } {
         let input = tooling_submission()
+        input.edits = [input.edits[0].clone()]
         let result = code_submit(input)
         assert result.exit == 77
         assert result.intent_id == "intent-2"
@@ -62,16 +63,19 @@ test "Tooling JSON escapes class bodies and never retries an ambiguous member" {
     }
 }
 
-test "Tooling rejected trigger does not enqueue a compile" {
+test "Tooling batches multi-file lookups and Composite member creation without enqueuing failed members" {
     provide { sfdc_core.StubTransport([
+        sfdc_core.Response { body: r#"{"done":true,"records":[{"Id":"01p000000000001AAA","Name":"First"},{"Id":"01p000000000002AAA","Name":"Second"}]}"# }
         tooling_created("1dc000000000001")
-        tooling_created("1dm000000000002")
-        sfdc_core.Response { body: r#"{"success":false}"# }
+        sfdc_core.Response { body: r#"[{"id":"1dm000000000002","success":true},{"success":false}]"# }
     ]) } {
+        let batch = code_lookup_batch("ApexClass", ["First", "Second"])
+        assert batch.exit == 0 && (batch.ids.get("second") ?? "") == "01p000000000002AAA"
+        assert sfdc_core.Recorder.last().path.contains("WHERE%20Name%20IN%20") && sfdc_core.Recorder.last().path.contains("First") && sfdc_core.Recorder.last().path.contains("Second")
         let result = code_submit(tooling_submission())
         assert result.exit == 8
         assert sfdc_core.Recorder.calls() == 3
-        assert sfdc_core.Recorder.last().path == "tooling/sobjects/ApexTriggerMember"
+        assert sfdc_core.Recorder.last().path == "tooling/composite/sobjects"
     }
 }
 
@@ -79,8 +83,7 @@ test "Tooling defaults to check-only and requires explicit push" {
     for check_only in [true, false] {
         provide { sfdc_core.StubTransport([
             tooling_created("1dc000000000001")
-            tooling_created("1dm000000000002")
-            tooling_created("1dm000000000003")
+            sfdc_core.Response { body: r#"[{"id":"1dm000000000002","success":true},{"id":"1dm000000000003","success":true}]"# }
             tooling_created("1dr000000000004")
         ]) } {
             let input = tooling_submission()
@@ -88,8 +91,9 @@ test "Tooling defaults to check-only and requires explicit push" {
             let result = code_submit(input)
             assert result.exit == 0
             assert result.state == "Queued"
+            assert result.check_only == .Some(check_only)
             assert result.job_id == "1dr000000000004"
-            assert sfdc_core.Recorder.calls() == 4
+            assert sfdc_core.Recorder.calls() == 3
             let req = sfdc_core.Recorder.last()
             assert req.method == .Post
             assert req.path == "tooling/sobjects/ContainerAsyncRequest"

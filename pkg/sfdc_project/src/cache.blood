@@ -8,7 +8,24 @@ pub struct CacheScope {
     pub api_version: str,
 }
 
+fn valid_cache_root(os: std.os.Os, base: str) -> bool {
+    // Never resolve missing/relative roots against the project directory.
+    // Reject UNC, verbatim/device names, and traversal components.
+    if base.is_empty() || base.contains("\0") || base.replace("\\", "/").split("/").contains("..") { return false }
+    if os is .Windows {
+        return base.len() >= 3 && std.text.is_ascii_alpha(base.byte(0)) && base.byte(1) == 58
+            && (base.byte(2) == 47 || base.byte(2) == 92)
+    }
+    base.starts_with("/") && !base.starts_with("//")
+}
+
 fn cache_location(os: std.os.Os) -> Option<str> needs { std.sys.Env } {
+    if os is .Wasm { return .None }
+    if std.sys.Env.var("BSF_HOME") is .Some(home) {
+        if !valid_cache_root(os, home) { return .None }
+        let flavor = if os is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+        return .Some(std.path.join_in(flavor, home, "cache.db"))
+    }
     let base = match os {
         .Windows => std.sys.Env.var("LOCALAPPDATA")?,
         .MacOs => std.sys.Env.var("HOME")?,
@@ -21,22 +38,92 @@ fn cache_location(os: std.os.Os) -> Option<str> needs { std.sys.Env } {
         },
         .Wasm => return .None,
     }
-    // Never resolve missing/relative roots against the project directory.
-    // Reject UNC, verbatim/device names, and traversal components.
-    if base.is_empty() || base.contains("\0") || base.replace("\\", "/").split("/").contains("..") { return .None }
+    if !valid_cache_root(os, base) { return .None }
     if os is .Windows {
-        if base.len() < 3 || !std.text.is_ascii_alpha(base.byte(0)) || base.byte(1) != 58
-            || (base.byte(2) != 47 && base.byte(2) != 92) { return .None }
         return .Some(std.path.join_in(.Windows, base, "Bloodforce\\cache.db"))
     }
-    if !base.starts_with("/") || base.starts_with("//") { return .None }
     let suffix = if os is .MacOs { "Library/Caches/Bloodforce/cache.db" } else { "bloodforce/cache.db" }
     .Some(std.path.join_in(.Posix, base, suffix))
+}
+
+/// Create a private leaf directory (`0700` on POSIX), tolerating `umask 0002`
+/// on outer parent directories such as `~/.cache`.
+pub fn ensure_private_dir(dir: str) -> bool needs { std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, dir) { return false }
+    if !(std.sys.Fs.exists(dir) ?? return false) {
+        if (try std.path.parent_in(flavor, dir)) is .Ok(outer) {
+            if !outer.is_empty() && outer != dir {
+                std.sys.Fs.make_dir_all(outer) ?? return false
+            }
+        }
+        if (try std.sys.Fs.create_dir_mode(dir, 0o700)).is_err() {
+            if !(std.sys.Fs.exists(dir) ?? false) { return false }
+        }
+    }
+    let st = std.sys.Fs.lstat(dir) ?? return false
+    if !(st.kind is .Dir) { return false }
+    if !(std.os.target() is .Windows) && st.mode != 0 && (st.mode & 0o002) != 0 {
+        return false
+    }
+    true
+}
+
+/// Ensure a regular file exists with `0600` permissions on POSIX and no links.
+pub fn ensure_private_file(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return false
+    if !(st.kind is .File) { return false }
+    if !(std.os.target() is .Windows) {
+        if st.nlink > 1 { return false }
+        if st.mode != 0 && (st.mode & 0o077) != 0 { return false }
+    }
+    true
+}
+
+fn tighten_sqlite_sidecars(path: str) needs { std.sys.Fs } {
+    if std.os.target() is .Windows { return }
+    for ext in ["-wal", "-shm", "-journal"] {
+        let side = "$path$ext"
+        if !(std.sys.Fs.exists(side) ?? false) { continue }
+        let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(side), .ReadWriteNoFollow, 0o600) else { continue }
+        std.sys.set_file_mode(fd, 0o600) ?? ()
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Write bytes durably via a `0600` sibling staging file (`AtomicFile`).
+pub fn write_private_durable(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let staged = std.sys.AtomicFile.create(path, 0o600) ?? return false
+    let failed = (try staged.write_all(bytes)).is_err()
+    if failed {
+        staged.abort()
+        return false
+    }
+    (try staged.commit_durable(.Stable)).is_ok()
 }
 
 /// Resolving the cache path never opens or creates a file.
 pub fn schema_cache_path() -> Option<str> needs { std.sys.Env } {
     cache_location(std.os.target())
+}
+
+/// Inspect the SQLite header read-only without materializing WAL/SHM sidecars.
+pub fn cache_journal_mode() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = schema_cache_path()?
+    if !(std.sys.Fs.exists(path) ?? return .None) { return .Some("cold") }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(st.kind is .File) || st.len < 20 { return .None }
+    let header = std.sys.Fs.read_exact_at(fd, 0, 20) ?? return .None
+    if !std.bytes.starts_with(header, std.bytes.of_str("SQLite format 3\0")) { return .None }
+    match header[18] {
+        2 => .Some("wal"),
+        1 => .Some("delete"),
+        _ => .None,
+    }
 }
 
 fn cache_id(id: str, prefix: str) -> bool {
@@ -103,11 +190,12 @@ pub fn cache_put(scope: CacheScope, desc: Describe, now_s: i64)
     params.push(.Text(std.json.encode(desc)))
     let .Some(path) = schema_cache_path() else { fail .Usage }
     let parent = std.path.parent_in(std.path.host_flavor(), path) catch { std.NotFound {} => fail .Usage }
-    std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => fail .Connection }
+    if !ensure_private_dir(parent) || !ensure_private_file(path) { fail .Connection }
     provide { sql.sqlite.Open(path, busy_ms: 5000) } {
         init_schema_cache()?
         let _ = sql.exec("INSERT OR REPLACE INTO schema_v1 (instance_url, org_id, user_id, api_version, sobject, fetched_at, projection) VALUES (?,?,?,?,?,?,?)", params)?
     }
+    tighten_sqlite_sidecars(path)
 }
 
 /// Expiry is exclusive. A clock rollback, disabled TTL, or corrupt row is a
@@ -122,12 +210,13 @@ pub fn cache_get(scope: CacheScope, object: str, now_s: i64, ttl_s: i64) -> Opti
     params.push(.Int(now_s))
     let .Some(path) = schema_cache_path() else { return .None }
     if !std.sys.Fs.exists(path)? { return .None }
-    provide { sql.sqlite.Open(path, busy_ms: 5000) } {
+    let body_opt = provide { sql.sqlite.Open(path, busy_ms: 5000) } {
         init_schema_cache()?
-        let row = sql.scalar_opt<str>("SELECT projection FROM schema_v1 WHERE $SCOPE_MATCH AND sobject=? AND fetched_at > ? AND fetched_at <= ?", params)?
-        let .Some(body) = row else { return .None }
-        parse_describe(object, body)
+        sql.scalar_opt<str>("SELECT projection FROM schema_v1 WHERE $SCOPE_MATCH AND sobject=? AND fetched_at > ? AND fetched_at <= ?", params)?
     }
+    tighten_sqlite_sidecars(path)
+    let .Some(body) = body_opt else { return .None }
+    parse_describe(object, body)
 }
 
 @derive(sql.Row)
@@ -152,6 +241,7 @@ pub fn cache_edges(scope: CacheScope, now_s: i64, ttl_s: i64, hidden_by_object: 
         init_schema_cache()?
         sql.query_as<CachedObject>("SELECT sobject, projection FROM schema_v1 WHERE $SCOPE_MATCH AND fetched_at > ? AND fetched_at <= ? ORDER BY sobject", params)?
     }
+    tighten_sqlite_sidecars(path)
     let edges: Vec<Relationship> = []
     for row in rows {
         let .Some(desc) = parse_describe(row.sobject, row.projection) else { continue }
@@ -174,6 +264,7 @@ pub fn cache_invalidate(scope: CacheScope, object: str)
         init_schema_cache()?
         let _ = sql.exec("DELETE FROM schema_v1 WHERE $SCOPE_MATCH AND sobject=?", params)?
     }
+    tighten_sqlite_sidecars(path)
 }
 
 pub fn cache_on_error(scope: CacheScope, object: str, sf_code: str)

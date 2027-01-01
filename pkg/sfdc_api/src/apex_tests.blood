@@ -136,24 +136,31 @@ test "Apex rejects malformed successes and keeps core errors out of diagnostic d
     }
 }
 
-test "Apex preserves distinct auth, not-found, rate-limit and test failure exits" {
+test "Apex preserves distinct auth, not-found, rate-limit and Failed/Aborted test details" {
     provide { sfdc_core.StubTransport([
         sfdc_core.Response { exit: 3, code: "SESSION_UNAVAILABLE" }
         sfdc_core.Response { body: r#"{"records":[]}"# }
         sfdc_core.Response { exit: 7, code: "RATE_LIMITED" }
-        sfdc_core.Response { body: r#"{"records":[{"Status":"Failed"}]}"# }
+        sfdc_core.Response { body: r#"{"records":[{"Status":"Failed","MethodsFailed":1}]}"# }
+        sfdc_core.Response { body: r#"{"records":[{"ApexClass":{"Name":"BrokenTest"},"MethodName":"compile","Message":"Method does not exist"}]}"# }
     ]) } {
         assert apex_run("x();", false).exit == 3
         assert apex_test_status("707000000000001").exit == 5
         assert apex_logs(5).exit == 7
-        assert apex_test_status("707000000000001").exit == 8
+        let failed = apex_test_status("707000000000001")
+        assert failed.exit == 8 && failed.failures.len() == 1 && failed.failures[0].path == "BrokenTest.cls"
     }
+    assert tooling_short("Org 00D000000000001AAA failed validation!", 128) == "Org 00D000000000001AAA failed validation!"
+    assert tooling_short("Token 00D000000000001AAA!AQ8AQsecret", 128) == "[REDACTED]"
 }
 
-test "ApexLog fetch uses bounded rows and strips trace noise from the body" {
+test "ApexLog fetch uses bounded rows, scans LIMIT 5 logs, and compacts USER_DEBUG lines" {
     provide { sfdc_core.StubTransport([
         sfdc_core.Response { body: r#"{"records":[{"Id":"07L000000000001","StartTime":"synthetic","LogLength":100},{"Id":"07L000000000002"}]}"# }
-        sfdc_core.Response { body: "t|METHOD_ENTRY|noise\nt|USER_DEBUG|[2]|DEBUG|useful\nt|DML_BEGIN|[3]\nt|SOQL_EXECUTE_BEGIN|[4]\nt|EXCEPTION_THROWN|[5]|problem\n  Number of DML rows: 2 out of 10000" }
+        sfdc_core.Response { body: "t|METHOD_ENTRY|noise\nt|USER_DEBUG|[14]|DEBUG|useful\nt|DML_BEGIN|[3]\nt|SOQL_EXECUTE_BEGIN|[4]\nt|EXCEPTION_THROWN|[5]|problem\n  Number of DML rows: 2 out of 10000" }
+        sfdc_core.Response { body: r#"{"records":[{"Id":"07L000000000009"},{"Id":"07L000000000008"}]}"# }
+        sfdc_core.Response { body: "t|USER_DEBUG|[1]|DEBUG|other_caller\n" }
+        sfdc_core.Response { body: "t|USER_DEBUG|[1]|ERROR|bsf_marker1\nt|USER_DEBUG|[7]|DEBUG|matched_second_log\n" }
     ]) } {
         let listed = apex_logs(1)
         assert listed.logs.len() == 1
@@ -163,44 +170,47 @@ test "ApexLog fetch uses bounded rows and strips trace noise from the body" {
         assert sfdc_core.Recorder.last().path == "tooling/sobjects/ApexLog/07L000000000001/Body"
         assert !result.truncated
         assert !result.slice.contains("noise")
-        assert result.slice.contains("USER_DEBUG|[2]|DEBUG|useful")
+        assert result.slice.contains("[L14] useful")
         assert result.slice.contains("EXCEPTION_THROWN|[5]|problem")
         assert result.slice.contains("Number of DML rows: 2")
         assert result.slice.contains("DML=1 SOQL=1")
+        let matched = apex_run_log("005000000000001AAA", "bsf_marker1", .{ match_text: "matched" })
+        assert matched.exit == 0 && matched.slice.contains("[L7] matched_second_log")
     }
 }
 
-test "ApexLog UTF-8 budget reserves exception space and masks sensitive debug lines" {
-    let log = "t|USER_DEBUG|sessionId: withheld\nt|USER_DEBUG|"
+test "ApexLog 960B UTF-8 budget reserves exception space, masks secrets and keeps latest debug lines" {
+    let log = "t|USER_DEBUG|sessionId: withheld\nt|USER_DEBUG|[1]|DEBUG|early_dropped\nt|USER_DEBUG|[2]|DEBUG|"
     for _ in 0..500 { log.push("🍎") }
-    log.push("\nt|FATAL_ERROR|late failure")
+    log.push("\nt|USER_DEBUG|[99]|DEBUG|tail_kept\nt|FATAL_ERROR|late failure")
+    let secret_check = apex_log_slice("t|USER_DEBUG|sessionId: withheld\n")
+    assert !secret_check.slice.contains("withheld") && secret_check.slice.contains("[REDACTED]")
     let result = apex_log_slice(log)
     assert result.truncated
-    assert !result.slice.contains("withheld")
-    assert result.slice.contains("[REDACTED]")
+    assert result.slice.contains("[L99] tail_kept")
     assert result.slice.contains("late failure")
-    assert result.slice.len() < 300
+    assert result.slice.len() <= 960
 }
 
 test "ApexLog keeps final cumulative limit block with independent event budgets" {
     let log = "t|LIMIT_USAGE_FOR_NS|(default)|\nNumber of query rows: 3 out of 50000\n"
     for event in ["EXCEPTION_THROWN", "USER_DEBUG", "FATAL_ERROR"] {
-        log.push("t|$event|${"a".repeat(500)}\n")
+        log.push("t|$event|${"a".repeat(600)}\n")
     }
     log.push("t|LIMIT_USAGE_FOR_NS|(default)|\nNumber of query rows: 7 out of 50000\n")
     let result = apex_log_slice(log)
-    assert result.truncated && result.slice.len() < 300
-    for event in ["EXCEPTION_THROWN", "USER_DEBUG", "FATAL_ERROR", "LIMIT_USAGE_FOR_NS", "rows: 7"] {
+    assert result.truncated && result.slice.len() <= 960
+    for event in ["EXCEPTION_THROWN", "DBG", "FATAL_ERROR", "LIMIT_USAGE_FOR_NS", "rows: 7"] {
         assert result.slice.contains(event)
     }
     assert !result.slice.contains("rows: 3")
 }
 
-test "arbitrary UTF-8 debug output cannot exhaust the fatal event budget" {
+test "arbitrary UTF-8 debug output cannot exhaust the fatal event budget or 960B cap" {
     verify.property(seed: 391, trials: 256) { mut tape =>
         let payload = tape.utf8(256).replace("\n", " ")
         let log = "t|USER_DEBUG|$payload\nt|EXCEPTION_THROWN|$payload\nt|FATAL_ERROR|late\nt|LIMIT_USAGE_FOR_NS|$payload"
         let result = apex_log_slice(log)
-        result.slice.len() < 300 && result.slice.contains("FATAL_ERROR|late")
+        result.slice.len() <= 960 && result.slice.contains("FATAL_ERROR|late")
     }
 }

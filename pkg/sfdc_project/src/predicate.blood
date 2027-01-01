@@ -50,9 +50,58 @@ priv fn PredicateCursor.digits(mut c: PredicateCursor) -> bool {
     start != c.pos
 }
 
+priv fn PredicateCursor.fixed_digits(mut c: PredicateCursor, count: u64) -> Option<u64> {
+    if c.pos + count > c.text.len() { return .None }
+    let value = 0u64
+    for i in 0..count {
+        let b = c.text.byte(c.pos + i)
+        if !std.text.is_ascii_digit(b) { return .None }
+        value = value * 10 + (b - 48).to_u64()
+    }
+    c.pos += count
+    .Some(value)
+}
+
+// Accept SOQL ISO dates (YYYY-MM-DD) and UTC/offset datetimes (YYYY-MM-DDThh:mm:ss[.sss](Z|+hh:mm|-hh:mm)).
+priv fn PredicateCursor.iso_temporal(mut c: PredicateCursor) -> bool {
+    let year = c.fixed_digits(4) ?? return false
+    if year < 1700 || !c.take('-') { return false }
+    let month = c.fixed_digits(2) ?? return false
+    if month < 1 || month > 12 || !c.take('-') { return false }
+    let day = c.fixed_digits(2) ?? return false
+    let max_day = match month {
+        2 => if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 { 29u64 } else { 28u64 },
+        4 | 6 | 9 | 11 => 30u64,
+        _ => 31u64,
+    }
+    if day < 1 || day > max_day { return false }
+    if c.take('T') || c.take('t') {
+        let hour = c.fixed_digits(2) ?? return false
+        if hour > 23 || !c.take(':') { return false }
+        let minute = c.fixed_digits(2) ?? return false
+        if minute > 59 || !c.take(':') { return false }
+        let second = c.fixed_digits(2) ?? return false
+        if second > 59 { return false }
+        if c.take('.') && !c.digits() { return false }
+        if !(c.take('Z') || c.take('z')) {
+            if !(c.take('+') || c.take('-')) { return false }
+            let tz_h = c.fixed_digits(2) ?? return false
+            if tz_h > 23 || !c.take(':') { return false }
+            let tz_m = c.fixed_digits(2) ?? return false
+            if tz_m > 59 { return false }
+        }
+    }
+    let next = c.peek()
+    next == 0 || next == ' ' || next == ')' || next == ','
+}
+
 priv fn PredicateCursor.literal(mut c: PredicateCursor) -> bool {
     c.spaces()
     if c.take('\'') { return c.quoted() }
+    if std.text.is_ascii_digit(c.peek()) && c.pos + 10 <= c.text.len()
+        && c.text.byte(c.pos + 4) == '-' && c.text.byte(c.pos + 7) == '-' {
+        return c.iso_temporal()
+    }
     if c.take('-') || std.text.is_ascii_digit(c.peek()) {
         if !c.digits() { return false }
         return !c.take('.') || c.digits()

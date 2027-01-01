@@ -1,8 +1,17 @@
 namespace bsf
 
-// This runs before session discovery. Hand off the entire batch, never a
-// subset, and never convert a check into an sf deployment.
-fn code_handoff(call: wug_cli.Invocation) -> Option<wug_cli.Response> {
+priv fn safe_handoff_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 512 { return false }
+    for part in path.split("/") {
+        if !wug_cli.is_api_name(part) || part.ends_with(".") { return false }
+    }
+    true
+}
+
+// Resolve effective target BEFORE session discovery. Hand off the entire batch,
+// never a subset, never convert a check into a deploy, and NEVER emit an
+// untargeted `sf project deploy start` when target is unknown!
+fn code_handoff(call: wug_cli.Invocation, resolved_target: str = "") -> Option<Reply> {
     let check = call.spec.name == "code check"
     if !check && call.spec.name != "code push" { return .None }
     let paths = Vec.new<str>()
@@ -13,12 +22,78 @@ fn code_handoff(call: wug_cli.Invocation) -> Option<wug_cli.Response> {
         paths.push(path)
     }
     if !unsupported { return .None }
-    let target: Option<str> = try call.options.get("--target-org")
-    .Some(wug_cli.failure(.Handoff, .None, .{
-        code: "HANDOFF_TO_SF"
-        message: "Tooling supports existing Apex classes and triggers only. Use sf for this batch."
-        next: [.DeploySources { paths, check_only: check, target }]
-    }, .{}))
+    let target = if !resolved_target.is_empty() {
+        resolved_target.clone()
+    } else {
+        call.options.lookup("--target-org") ?? ""
+    }
+    let next = Vec.new<str>()
+    if !paths.is_empty() && paths.len() <= 50 && !target.is_empty() && valid_target_name(target) {
+        let valid_all = true
+        for p in paths {
+            if !safe_handoff_path(p) { valid_all = false }
+        }
+        if valid_all {
+            let cmd = "sf project deploy start"
+            if check { cmd.push(" --dry-run") }
+            for p in paths { cmd.push(" --source-dir $p") }
+            cmd.push(" --target-org $target")
+            next.push(move cmd)
+        }
+    }
+    .Some(custom_failure(
+        .Handoff, .None, .None, "HANDOFF_TO_SF",
+        "Tooling supports existing Apex classes and triggers only. Use sf for this batch.",
+        .None, .None, [], next,
+    ))
+}
+
+@derive(std.Json)
+priv struct PendingCodeJob {
+    job_id: str
+    container_id: str
+    intent_id: str
+    check_only: bool
+    org_id: str
+}
+
+priv fn valid_job_id(id: str) -> bool {
+    if id.len() != 15 && id.len() != 18 { return false }
+    for i in 0..id.len() {
+        if !std.text.is_ascii_alnum(id.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn save_pending_job(ctx: Context, job: PendingCodeJob) needs { std.sys.Fs } {
+    if ctx.state.is_empty() || !valid_job_id(job.job_id) { return }
+    let dir = std.path.join_in(std.path.host_flavor(), ctx.state, "jobs")
+    if !sfdc_project.ensure_private_dir(ctx.state) || !sfdc_project.ensure_private_dir(dir) { return }
+    let path = std.path.join_in(std.path.host_flavor(), dir, "${job.job_id}.json")
+    let _ = sfdc_project.write_private_durable(path, std.bytes.of_str(std.json.encode(job)))
+}
+
+priv fn load_pending_job(ctx: Context, job_id: str) -> Option<PendingCodeJob> needs { std.sys.Fs } {
+    if ctx.state.is_empty() || !valid_job_id(job_id) { return .None }
+    let path = std.path.join_in(std.path.host_flavor(), ctx.state, "jobs/$job_id.json")
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 4096) ?? return .None
+    let text = bytes.to_str() ?? return .None
+    let job = std.json.decode<PendingCodeJob>(text) ?? return .None
+    if job.org_id != ctx.org.id || job.job_id != job_id { return .None }
+    .Some(job)
+}
+
+priv fn remove_pending_job(ctx: Context, job_id: str) needs { std.sys.Fs } {
+    if ctx.state.is_empty() || !valid_job_id(job_id) { return }
+    let path = std.path.join_in(std.path.host_flavor(), ctx.state, "jobs/$job_id.json")
+    std.sys.Fs.remove(path) ?? ()
+}
+
+fn parse_wait_seconds(call: wug_cli.Invocation) -> Option<u64> {
+    let .Some(raw) = call.options.lookup("--wait") else { return .Some(15) }
+    let secs = slice_number(raw)?
+    if secs > 300 { return .None }
+    .Some(secs)
 }
 
 priv struct CodeFile {
@@ -60,14 +135,77 @@ priv fn code_read(root: str, file: CodeFile, remaining: u64) -> Option<str> need
     .Some(body.clone())
 }
 
-fn code_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+priv fn finalize_code_job(
+    ctx: Context,
+    mut result: sfdc_api.ToolingResult,
+    check_only: bool,
+) -> ToolingExtra needs { sfdc_core.Transport, std.sys.Fs } {
+    let extra = ToolingExtra {}
+    if !result.container_id.is_empty() && (result.exit == 0 || result.exit == 8
+        || (result.job_id.is_empty() && result.exit >= 2 && result.exit <= 5)) {
+        let cleanup = sfdc_api.code_cleanup(result.container_id)
+        if cleanup.exit != 0 {
+            extra.cleanup_error = .Some(cleanup.code)
+            extra.cleanup_intent = .Some(cleanup.intent_id)
+        } else if check_only && !ctx.state.is_empty() && !result.intent_id.is_empty() {
+            let _ = sfdc_core.clear_intent(std.path.join_in(std.path.host_flavor(), ctx.state, "intents"), result.intent_id)
+        }
+    } else if check_only && result.container_id.is_empty() && (result.exit == 0 || result.exit == 8)
+        && !ctx.state.is_empty() && !result.intent_id.is_empty() {
+        let _ = sfdc_core.clear_intent(std.path.join_in(std.path.host_flavor(), ctx.state, "intents"), result.intent_id)
+    }
+    if result.code == "JOB_PENDING" && !result.job_id.is_empty() {
+        save_pending_job(ctx, .{
+            job_id: result.job_id.clone(),
+            container_id: result.container_id.clone(),
+            intent_id: result.intent_id.clone(),
+            check_only,
+            org_id: ctx.org.id.clone(),
+        })
+    } else if (result.exit == 0 || result.exit == 8) && !result.job_id.is_empty() {
+        remove_pending_job(ctx, result.job_id)
+    }
+    extra
+}
+
+priv fn code_status_command(ctx: Context, call: wug_cli.Invocation) -> Reply
+    needs { sfdc_core.Transport, std.sys.Fs, std.sys.Clock }
+{
+    if call.operands.len() != 1 || !valid_job_id(call.operands[0]) {
+        return problem(ctx, 2, "INVALID_JOB_ID")
+    }
+    let wait_secs = parse_wait_seconds(call) ?? return problem(ctx, 2, "INVALID_WAIT")
+    let job_id = call.operands[0].clone()
+    let saved = load_pending_job(ctx, job_id)
+    let seed = sfdc_api.ToolingResult {
+        job_id: job_id.clone(),
+        container_id: if saved is .Some(p) { p.container_id.clone() } else { "" },
+        intent_id: if saved is .Some(p) { p.intent_id.clone() } else { "" },
+        state: "Queued",
+    }
+    let result = tooling_poll(seed, false, wait_secs)
+    let check_only = if result.check_only is .Some(flag) {
+        flag
+    } else if saved is .Some(p) {
+        p.check_only
+    } else {
+        false
+    }
+    let extra = finalize_code_job(ctx, mut result, check_only)
+    apex_locations(ctx.root, mut result)
+    tooling_response(ctx, result, extra, false)
+}
+
+fn code_command(ctx: Context, call: wug_cli.Invocation, resolved_target: str = "") -> Reply
     needs { sfdc_core.Transport, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
-    if code_handoff(call) is .Some(response) { return response }
+    if call.spec.name == "code status" { return code_status_command(ctx, call) }
+    if code_handoff(call, resolved_target) is .Some(response) { return response }
     if (call.spec.name != "code check" && call.spec.name != "code push")
         || call.operands.is_empty() || call.operands.len() > 50 {
         return problem(ctx, 2, "INVALID_CODE_SUBMISSION")
     }
+    let wait_secs = parse_wait_seconds(call) ?? return problem(ctx, 2, "INVALID_WAIT")
     let edits = Vec.new<sfdc_api.CodeEdit>()
     let files = Vec.new<CodeFile>()
     let seen = Set.new<str>()
@@ -82,27 +220,33 @@ fn code_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
         files.push(file)
     }
 
-    // No writes until every local source and every remote binding is valid.
-    for i in 0..files.len() {
-        let lookup = sfdc_api.code_lookup(files[i].kind, files[i].name)
-        if lookup.exit != 0 { return problem(ctx, lookup.exit, lookup.code) }
-        edits[i].content_id = lookup.content_id
+    // Batch remote lookup by metadata kind (`WHERE Name IN (...)`) before creating any container.
+    let class_names = Vec.new<str>()
+    let trigger_names = Vec.new<str>()
+    for file in files {
+        if file.kind == "ApexClass" { class_names.push(file.name.clone()) } else { trigger_names.push(file.name.clone()) }
     }
+    let class_lookup = sfdc_api.code_lookup_batch("ApexClass", class_names)
+    if class_lookup.exit != 0 { return problem(ctx, class_lookup.exit, class_lookup.code) }
+    let trigger_lookup = sfdc_api.code_lookup_batch("ApexTrigger", trigger_names)
+    if trigger_lookup.exit != 0 { return problem(ctx, trigger_lookup.exit, trigger_lookup.code) }
+    for i in 0..files.len() {
+        let lower = std.text.ascii_lower_str(files[i].name)
+        let id = if files[i].kind == "ApexClass" {
+            class_lookup.ids.lookup(lower) ?? ""
+        } else {
+            trigger_lookup.ids.lookup(lower) ?? ""
+        }
+        if id.is_empty() { return problem(ctx, 5, "CODE_NOT_FOUND") }
+        edits[i].content_id = id
+    }
+    let check_only = call.spec.name == "code check"
     let nonce = std.sys.Random.bytes(12) ?? return problem(ctx, 4, "RANDOM_UNAVAILABLE")
     let submission = sfdc_api.code_submit(.{
-        container: "bsf_${std.enc.hex_str(nonce)}", edits, check_only: call.spec.name == "code check"
+        container: "bsf_${std.enc.hex_str(nonce)}", edits, check_only
     })
-    let result = tooling_poll(submission, false)
-    let extra = ToolingExtra {}
-    // Never delete a container still in flight or after an ambiguous POST.
-    if !result.container_id.is_empty() && (result.exit == 0 || result.exit == 8
-        || (result.job_id.is_empty() && result.exit >= 2 && result.exit <= 5)) {
-        let cleanup = sfdc_api.code_cleanup(result.container_id)
-        if cleanup.exit != 0 {
-            extra.cleanup_error = .Some(cleanup.code)
-            extra.cleanup_intent = .Some(cleanup.intent_id)
-        }
-    }
+    let result = tooling_poll(submission, false, wait_secs)
+    let extra = finalize_code_job(ctx, mut result, check_only)
     for failure in mut result.failures {
         let leaf = std.path.file_name(failure.path) ?? ""
         for file in files {
@@ -112,5 +256,5 @@ fn code_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
             }
         }
     }
-    tooling_response(ctx, result, extra)
+    tooling_response(ctx, result, extra, false)
 }

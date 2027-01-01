@@ -1,6 +1,7 @@
 namespace sfdc_core
 
 priv const MAX_RESPONSE: u64 = 67_108_864
+priv const CALL_CLIENT: str = "client=bloodforce/0.2.0"
 
 priv fn verb(method: Method) -> http.Method {
     match method {
@@ -11,6 +12,72 @@ priv fn verb(method: Method) -> http.Method {
     }
 }
 
+priv fn executable_regular(path: str, os: std.os.Os) -> bool needs { std.sys.Fs } {
+    let flavor = if os is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    if path.is_empty() || path.contains("\0") || !std.path.is_abs_in(flavor, path) { return false }
+    if path.replace("\\", "/").split("/").contains("..") { return false }
+    let st = std.sys.Fs.stat(path) ?? return false
+    if !(st.kind is .File) { return false }
+    if !(os is .Windows) && st.mode != 0 && (st.mode & 0o111) == 0 { return false }
+    true
+}
+
+priv fn same_directory(entry: str, cwd_real: str, os: std.os.Os) -> bool needs { std.sys.Fs } {
+    if cwd_real.is_empty() { return false }
+    let resolved = std.sys.Fs.resolve(entry) ?? entry.clone()
+    if os is .Windows {
+        return std.text.eq_ignore_ascii_case(resolved, cwd_real)
+    }
+    resolved == cwd_real
+}
+
+priv fn candidate_names(name: str, os: std.os.Os) -> Vec<str> {
+    if !(os is .Windows) || name.contains(".") { return [name.clone()] }
+    if name == "curl" { return ["curl.exe"] }
+    ["$name.cmd", "$name.exe", "$name.bat", name.clone()]
+}
+
+/// Resolve an external tool (`curl` or `sf`) to a verified absolute binary path
+/// while skipping empty, relative, `.`, `..`, and CWD entries on `PATH`.
+pub fn resolve_host_binary(name: str, env_override: str) -> Option<str>
+    needs { std.sys.Env, std.sys.Fs }
+{
+    let os = std.os.target()
+    if os is .Wasm { return .None }
+    let flavor = if os is .Windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let cwd_real = std.sys.Fs.resolve(".") ?? ""
+    if !env_override.is_empty() {
+        if std.sys.Env.var(env_override) is .Some(explicit) {
+            if !executable_regular(explicit, os) { return .None }
+            if (try std.path.parent_in(flavor, explicit)) is .Ok(parent) {
+                if same_directory(parent, cwd_real, os) { return .None }
+            }
+            return .Some(explicit)
+        }
+    }
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    let sep = if os is .Windows { ";" } else { ":" }
+    let names = candidate_names(name, os)
+    for raw_dir in path_var.split(sep) {
+        if raw_dir.is_empty() || raw_dir == "." || raw_dir == ".." { continue }
+        if !std.path.is_abs_in(flavor, raw_dir) { continue }
+        if raw_dir.replace("\\", "/").split("/").contains("..") { continue }
+        if same_directory(raw_dir, cwd_real, os) { continue }
+        for candidate_name in names {
+            let candidate = std.path.join_in(flavor, raw_dir, candidate_name)
+            if executable_regular(candidate, os) { return .Some(candidate) }
+        }
+    }
+    if os is .Windows && name == "curl" {
+        let sys_root = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        let sys32_curl = std.path.join_in(.Windows, sys_root, "System32\\curl.exe")
+        if executable_regular(sys32_curl, os) && !same_directory(std.path.join_in(.Windows, sys_root, "System32"), cwd_real, os) {
+            return .Some(sys32_curl)
+        }
+    }
+    .None
+}
+
 priv fn native_send(req: Request, url: str, move header: std.Redacted<str>) -> Response
     needs { http.Client, std.tasks.Tasks }
 {
@@ -18,6 +85,18 @@ priv fn native_send(req: Request, url: str, move header: std.Redacted<str>) -> R
     message.max_response_bytes = MAX_RESPONSE
     message.timeout = http.ClientTimeout { total_ms: 30_000 }
     let login = header.expose().is_empty()
+    if !login {
+        message.headers.set("Sforce-Call-Options", CALL_CLIENT) ?? {
+            wug_vault.wipe_header(move header)
+            return fault(6, "E_BEFORE_SEND")
+        }
+        if req.batch_size >= 200 && req.batch_size <= 2000 {
+            message.headers.set("Sforce-Query-Options", "batchSize=${req.batch_size}") ?? {
+                wug_vault.wipe_header(move header)
+                return fault(6, "E_BEFORE_SEND")
+            }
+        }
+    }
     let attached = if login {
         try message.headers.set("Content-Type", "application/x-www-form-urlencoded")
     } else {
@@ -45,7 +124,8 @@ priv fn native_send(req: Request, url: str, move header: std.Redacted<str>) -> R
             }
         }
         .Err(.Request { kind, .. }) => match kind {
-            .Dns { .. } | .Connect { .. } => fault(6, "E_CONNECT")
+            .Dns { .. } => fault(6, "E_DNS")
+            .Connect { .. } => fault(6, "E_CONNECT")
             .Tls { .. } => fault(6, "E_TLS")
             .Transport { .. } | .BodyRead { .. } => fault(6, "E_CONNECTION")
             _ => fault(6, "E_NETWORK")
@@ -61,19 +141,26 @@ priv fn curl_quoted(value: str) -> str {
 }
 
 priv fn curl_config(req: Request, url: str, header: std.Redacted<str>) -> std.bytes.Bytes {
-    let config = std.bytes.Bytes.with_capacity(url.len() + req.body.len() * 2 + header.expose().len() + 512)
+    let config = std.bytes.Bytes.with_capacity(url.len() + req.body.len() * 2 + header.expose().len() + 640)
     config.push_str("url = \"${curl_quoted(url)}\"\n")
     config.push_str("request = \"${http.method_name(verb(req.method))}\"\n")
+    let login = header.expose().is_empty()
+    if !login {
+        config.push_str("header = \"Sforce-Call-Options: $CALL_CLIENT\"\n")
+        if req.batch_size >= 200 && req.batch_size <= 2000 {
+            config.push_str("header = \"Sforce-Query-Options: batchSize=${req.batch_size}\"\n")
+        }
+    }
     if !req.modified_since.is_empty() {
         config.push_str("header = \"If-Modified-Since: ${curl_quoted(req.modified_since)}\"\n")
     }
     if !req.body.is_empty() {
-        let mime = if header.expose().is_empty() { "application/x-www-form-urlencoded" } else { "application/json" }
+        let mime = if login { "application/x-www-form-urlencoded" } else { "application/json" }
         config.push_str("header = \"Content-Type: $mime\"\n")
         config.push_str("data-raw = \"${curl_quoted(req.body)}\"\n")
     }
-    // Header value is validated as printable ASCII without quotes/backslashes.
-    if !header.expose().is_empty() {
+    // Emit Authorization last so line-oriented curl config parsers see Bearer on API calls.
+    if !login {
         config.push_str("header = \"Authorization: ")
         config.push_str(header.expose())
         config.push_str("\"\n")
@@ -82,7 +169,14 @@ priv fn curl_config(req: Request, url: str, header: std.Redacted<str>) -> std.by
 }
 
 priv fn curl_response(move output: std.sys.Output) -> Response {
-    if output.timed_out || !(output.status is .Code { code: 0 }) { return fault(6, "E_CONNECTION") }
+    if output.timed_out { return fault(6, "E_TIMEOUT") }
+    match output.status {
+        .Code { code: 0 } => (),
+        .Code { code: 5 } | .Code { code: 6 } => return fault(6, "E_DNS"),
+        .Code { code: 7 } => return fault(6, "E_CONNECT"),
+        .Code { code: 35 } | .Code { code: 51 } | .Code { code: 58 } | .Code { code: 60 } => return fault(6, "E_TLS"),
+        _ => return fault(6, "E_CONNECTION"),
+    }
     let n = output.stdout.len()
     if n < 4 || n > MAX_RESPONSE + 4 || output.stdout.byte(n - 4) != 10 {
         return fault(6, "E_RESPONSE")
@@ -93,13 +187,17 @@ priv fn curl_response(move output: std.sys.Output) -> Response {
 }
 
 priv fn curl_send(req: Request, url: str, move header: std.Redacted<str>) -> Response
-    needs { std.sys.Process }
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs }
 {
     if header.expose().contains("\"") || header.expose().contains("\\") || req.body.contains("\0") {
         wug_vault.wipe_header(move header)
         return fault(6, "E_BEFORE_SEND")
     }
-    let cmd = std.sys.command("curl")
+    let .Some(curl_bin) = resolve_host_binary("curl", "BSF_CURL_BIN") else {
+        wug_vault.wipe_header(move header)
+        return fault(6, "E_BEFORE_SEND")
+    }
+    let cmd = std.sys.command(curl_bin)
     // -q first: do not read ~/.curlrc (which could enable tracing or redirects).
     for arg in ["-q", "--silent", "--globoff", "--proto", "=https", "--tlsv1.2",
         "--max-time", "30", "--max-filesize", "$MAX_RESPONSE", "--write-out", "\\n%{http_code}",
@@ -142,6 +240,17 @@ priv fn bound(session: wug_vault.Session, policy: Policy, req: Request) -> bool 
     true
 }
 
+priv fn session_write_tag(session: wug_vault.Session, org_id: str) -> str needs { crypto.Crypto } {
+    if !allowed_origin(session.instance_url) || !valid_org_id(org_id) { return "" }
+    let header = session.clone().bearer_header()
+    let input = "bsf/1 write-ticket\n${session.instance_url}\n$org_id"
+    let bearer = header.into_inner()
+    let tag = try crypto.hmac.sha256(bearer, input)
+    bearer.zeroize()
+    let .Ok(bytes) = tag else { return "" }
+    std.enc.hex_str(bytes)
+}
+
 // Blood restricts providing native services to a main/test root.
 pub layer AwsLc = { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live }
 pub layer Native = { AwsLc, http.DnsLookup, std.tasks.PoolTasks, http.Client.Live }
@@ -155,6 +264,9 @@ pub layer Live(session: wug_vault.Session, target: Target): Transport
         if !bound(session, policy, req) { return fault(3, "E_ORIGIN_OR_ORG") }
         let backend = std.sys.Env.var("BSF_TRANSPORT") ?? "native"
         if backend != "native" && backend != "curl" { return fault(2, "E_TRANSPORT") }
+        if policy.session_bind.is_empty() && valid_org_id(policy.org_id) {
+            policy.session_bind = session_write_tag(session, policy.org_id)
+        }
         guarded(policy, req) { outgoing =>
             let url = if outgoing.path == "userinfo" {
                 "${session.instance_url}/services/oauth2/userinfo"
@@ -229,22 +341,55 @@ pub layer SalesCloud: Gateway
     }
 }
 
-// Observe auth failures here, before optional userinfo, cleanup and log
-// handlers can turn a rejected request into a successful command.
+priv struct BoundState {
+    ticket: Option<WriteTicket> = .None
+    verified_org: Option<Organization> = .None
+    last_intent_id: str = ""
+}
+
+priv fn bound_state_new(target: Target) -> std.sync.Mutex<BoundState> {
+    std.sync.Mutex.new(BoundState { ticket: target.ticket.clone() })
+}
+priv fn bound_state_close(move state: std.sync.Mutex<BoundState>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+// Observe auth failures and scope a 10s monotonic WriteTicket + single intent
+// to this single command invocation.
 pub service SessionHealth {
     fn rejected() -> bool
+    fn verified_org() -> Option<Organization>
+    fn last_intent_id() -> str
 }
 
 pub layer Bound(session: wug_vault.Session, target: Target): Transport, SessionHealth needs { Gateway } {
     let denied: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let state: std.sync.Mutex<BoundState> = bound_state_new(target)
+    defer bound_state_close(move state)
 
     fn request(req: Request) -> Response {
-        let reply = Gateway.send(session, target, req)
+        let session_bind = Gateway.identity_tag(session, "write:${target.org_id}") ?? ""
+        let scoped = target.clone()
+        scoped.session_bind = session_bind
+        scoped.ticket = state.with { s => s.ticket.clone() }
+        let reply = Gateway.send(session, scoped, req)
         if reply.status == 401 || reply.status == 403 || reply.code == "E_PROD_WRITE_BLOCKED" {
             denied.store(true, .Relaxed)
+            state.with { s =>
+                s.ticket = .None
+                if reply.verified_org.is_some() { s.verified_org = reply.verified_org.clone() }
+            }
+        } else {
+            state.with { s =>
+                if reply.verified_org.is_some() { s.verified_org = reply.verified_org.clone() }
+                if !reply.intent_id.is_empty() { s.last_intent_id = reply.intent_id.clone() }
+                if reply.ticket.is_some() { s.ticket = reply.ticket.clone() }
+            }
         }
         reply
     }
 
     fn rejected() -> bool { denied.load(.Relaxed) }
+    fn verified_org() -> Option<Organization> { state.with { s => s.verified_org.clone() } }
+    fn last_intent_id() -> str { state.with { s => s.last_intent_id.clone() } }
 }

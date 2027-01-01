@@ -2,7 +2,7 @@ namespace bsf
 
 // Stack frames contain Salesforce component names, not local paths. Only
 // ask the project mapper about validated class/trigger identifiers.
-priv fn apex_locations(root: str, mut result: sfdc_api.ToolingResult) needs { std.sys.Fs } {
+fn apex_locations(root: str, mut result: sfdc_api.ToolingResult) needs { std.sys.Fs } {
     if result.failures.is_empty() { return }
     let project = sfdc_project.load_project(root) ?? return
     for failure in mut result.failures {
@@ -16,11 +16,26 @@ priv fn apex_locations(root: str, mut result: sfdc_api.ToolingResult) needs { st
     }
 }
 
-priv fn apex_execute(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+priv fn parse_log_slice_opts(call: wug_cli.Invocation) -> Option<sfdc_api.LogSliceOptions> {
+    let opts = sfdc_api.LogSliceOptions {}
+    if call.options.lookup("--log-bytes") is .Some(raw) {
+        let n = slice_number(raw)?
+        if n < 160 || n > 16384 { return .None }
+        opts.max_bytes = n
+    }
+    if call.options.lookup("--log-match") is .Some(needle) {
+        if needle.is_empty() || needle.len() > 128 || needle.contains("\0") { return .None }
+        opts.match_text = needle.clone()
+    }
+    .Some(opts)
+}
+
+priv fn apex_execute(ctx: Context, call: wug_cli.Invocation) -> Reply
     needs { sfdc_core.Transport, std.sys.Fs, std.sys.Random, std.sys.Stdio }
 {
     let filter = call.options.lookup("--log-filter") ?? "smart"
     if filter != "smart" && filter != "none" { return problem(ctx, 2, "INVALID_LOG_FILTER") }
+    let slice_opts = parse_log_slice_opts(call) ?? return problem(ctx, 2, "INVALID_LOG_OPTIONS")
     let source = input_text(call) ?? return problem(ctx, 2, "INVALID_APEX_INPUT")
     if source.trim().is_empty() || source.contains("\0") { return problem(ctx, 2, "INVALID_APEX_INPUT") }
     let marker = ""
@@ -45,7 +60,7 @@ priv fn apex_execute(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
     // of an execution. In particular they must never prompt a replay.
     if filter == "smart" && (result.exit == 0 || result.code == "APEX_EXCEPTION"
         || (result.exit == 8 && result.code == "ROLLBACK_CALLOUT_CONFLICT")) {
-        let log = sfdc_api.apex_run_log(ctx.scope.user_id, marker)
+        let log = sfdc_api.apex_run_log(ctx.scope.user_id, marker, slice_opts)
         if log.exit == 0 {
             extra.log = .Some(log.slice)
             result.truncated = log.truncated
@@ -54,12 +69,23 @@ priv fn apex_execute(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
         }
     }
     apex_locations(ctx.root, mut result)
-    tooling_response(ctx, result, extra)
+    tooling_response(ctx, result, extra, false)
 }
 
-priv fn apex_tests_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+priv fn apex_tests_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     needs { sfdc_core.Transport, std.sys.Clock, std.sys.Fs }
 {
+    let wait_secs = parse_wait_seconds(call) ?? return problem(ctx, 2, "INVALID_WAIT")
+    if call.options.lookup("--job") is .Some(job_id) {
+        if job_id.len() != 15 && job_id.len() != 18 { return problem(ctx, 2, "INVALID_JOB_ID") }
+        for i in 0..job_id.len() {
+            if !std.text.is_ascii_alnum(job_id.byte(i)) { return problem(ctx, 2, "INVALID_JOB_ID") }
+        }
+        let seed = sfdc_api.ToolingResult { job_id: job_id.clone(), state: "Queued" }
+        let result = tooling_poll(seed, true, wait_secs)
+        apex_locations(ctx.root, mut result)
+        return tooling_response(ctx, result, .{}, true)
+    }
     let threshold = call.options.lookup("--max-failed-tests") ?? "1"
     let maximum = std.num.parse_u64(threshold) ?? return problem(ctx, 2, "INVALID_MAX_FAILED_TESTS")
     if maximum > 2_147_483_647 { return problem(ctx, 2, "INVALID_MAX_FAILED_TESTS") }
@@ -75,22 +101,23 @@ priv fn apex_tests_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Re
     let submission = sfdc_api.apex_test(.{
         classes, asynchronous, all_local, max_failed_tests: maximum
     })
-    let result = tooling_poll(submission, true)
+    let result = tooling_poll(submission, true, wait_secs)
     apex_locations(ctx.root, mut result)
-    tooling_response(ctx, result, .{})
+    tooling_response(ctx, result, .{}, true)
 }
 
-priv fn apex_log_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+priv fn apex_log_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     needs { sfdc_core.Transport }
 {
     let list = call.spec.name == "apex logs"
+    let slice_opts = parse_log_slice_opts(call) ?? return problem(ctx, 2, "INVALID_LOG_OPTIONS")
     let result = if list {
         sfdc_api.apex_logs(std.num.min(10, ctx.lens.limits.max_rows))
     } else {
         if call.operands.len() != 1 || !call.operands[0].starts_with("07L") {
             return problem(ctx, 2, "INVALID_LOG_ID")
         }
-        sfdc_api.apex_log(call.operands[0])
+        sfdc_api.apex_log(call.operands[0], slice_opts)
     }
     if result.exit != 0 { return problem(ctx, result.exit, result.code) }
     let data = if list {
@@ -101,7 +128,7 @@ priv fn apex_log_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Resp
     ok(ctx, move data, .{ rows: if list { result.logs.len() } else { 1 }, truncated: result.truncated })
 }
 
-fn apex_command(ctx: Context, call: wug_cli.Invocation) -> wug_cli.Response
+fn apex_command(ctx: Context, call: wug_cli.Invocation) -> Reply
     needs { sfdc_core.Transport, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     if call.input.is_some() && call.spec.name != "apex run" { return problem(ctx, 2, "INVALID_APEX_INPUT") }

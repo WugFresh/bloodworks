@@ -17,7 +17,7 @@ test "data get applies visible default fields and preserves exact JSON values" {
     ctx.lens.objects.push(.{ name: "Account", default_fields: ["Name", "Legacy__c", "Owner.Name", "Amount__c"], hidden_fields: ["Legacy*"] })
     let body = r#"{"attributes":{"type":"Account"},"Name":"Demo","Legacy__c":false,"Amount__c":9007199254740993.12300}"#
     provide { DataHarness, sfdc_core.StubTransport([.{ body }]) } {
-        let .Some(call) = wug_cli.parse(["data", "get", "Account", "001000000000001"]) else { assert false; return }
+        let .Some(call) = parse_cli(["data", "get", "Account", "001000000000001"]) else { assert false; return }
         let result = data_command(ctx, call)
         assert result.exit_code() == 0
         assert sfdc_core.Recorder.last().path == "sobjects/Account/001000000000001?fields=Name,Amount__c"
@@ -36,23 +36,23 @@ test "data single mutations share CLI stdin, file and MCP input handling" {
     ]
     provide { DataHarness, sfdc_core.StubTransport(move replies) } {
         std.sys.Stdio.Capture.feed_text(fields)
-        let .Some(add) = wug_cli.parse(["data", "create", "Account", "--stdin"]) else { assert false; return }
+        let .Some(add) = parse_cli(["data", "create", "Account", "--stdin"]) else { assert false; return }
         let create = data_command(ctx, add)
         assert create.exit_code() == 0 && create.compact().contains(id)
         let post = sfdc_core.Recorder.last()
         assert post.method == .Post && post.path == "sobjects/Account" && post.body == fields
         std.sys.write_text("record", fields)?
-        let .Some(edit) = wug_cli.parse(["data", "update", "Account", id.clone(), "--file", "record"]) else { assert false; return }
+        let .Some(edit) = parse_cli(["data", "update", "Account", id.clone(), "--file", "record"]) else { assert false; return }
         let update = data_command(ctx, edit)
         assert update.exit_code() == 0 && update.compact().contains(id)
         let patch = sfdc_core.Recorder.last()
         assert patch.method == .Patch && patch.path == "sobjects/Account/$id" && patch.body == fields
-        let .Some(upsert) = wug_cli.parse_tool("bsf_data", "data upsert", ["Account", "Key__c", "one + two"]) else { assert false; return }
+        let .Some(upsert) = parse_mcp_tool("bsf_data", "data upsert", ["Account", "Key__c", "one + two"]) else { assert false; return }
         upsert.input = .Some(fields.clone())
         assert data_command(ctx, upsert).exit_code() == 0
         let req = sfdc_core.Recorder.last()
         assert req.path == "sobjects/Account/Key__c/one%20%2B%20two" && req.body == fields
-        let .Some(remove) = wug_cli.parse(["data", "delete", "Account", id.clone()]) else { assert false; return }
+        let .Some(remove) = parse_cli(["data", "delete", "Account", id.clone()]) else { assert false; return }
         let delete = data_command(ctx, remove)
         assert delete.exit_code() == 0
         assert sfdc_core.Recorder.last().method == .Delete && sfdc_core.Recorder.last().body.is_empty()
@@ -60,10 +60,46 @@ test "data single mutations share CLI stdin, file and MCP input handling" {
     }
 }
 
+test "single-row HTTP 400 DML validation maps to exit 8 and honors redact_dml_messages" {
+    let err_body = r#"[{"errorCode":"REQUIRED_FIELD_MISSING","message":"Required fields are missing: [Name]","fields":["Name"]}]"#
+    provide { DataHarness, sfdc_core.StubTransport([
+        .{ status: 400, exit: 8, code: "VALIDATION_FAILED", sf_code: "REQUIRED_FIELD_MISSING", body: err_body.clone() }
+        .{ status: 400, exit: 8, code: "VALIDATION_FAILED", sf_code: "REQUIRED_FIELD_MISSING", body: err_body.clone() }
+        .{ status: 400, exit: 8, code: "VALIDATION_FAILED", sf_code: "REQUIRED_FIELD_MISSING", body: err_body }
+    ]) } {
+        let .Some(call) = parse_mcp_tool("bsf_data", "data create", ["Account"]) else { assert false; return }
+        call.input = .Some(r#"{"Phone":"555"}"#)
+
+        // Sandbox exposes redacted-short DML message + sfCode + fields by default.
+        let sbx = data_command(data_context(), call)
+        assert sbx.exit_code() == 8
+        let sbx_err = std.json.Value.parse(sbx.compact())?.get("error")?
+        assert sbx_err.get("code")? == .Str("VALIDATION_FAILED")
+        assert sbx_err.get("sfCode")? == .Str("REQUIRED_FIELD_MISSING")
+        assert sbx_err.get("message")? == .Str("Required fields are missing: [Name]")
+        assert sbx_err.get("details")?.get("fields")?.at(0)? == .Str("Name")
+
+        // Real production redacts server DML prose by default while keeping sfCode + fields.
+        let prod_ctx = data_context()
+        prod_ctx.org.tier = "production"
+        let prod = data_command(prod_ctx, call)
+        assert prod.exit_code() == 8
+        let prod_err = std.json.Value.parse(prod.compact())?.get("error")?
+        assert prod_err.get("sfCode")? == .Str("REQUIRED_FIELD_MISSING")
+        assert !prod.compact().contains("Required fields are missing")
+
+        // Developer Edition exposes DML message by default even when IsSandbox=false.
+        let de_ctx = prod_ctx.clone()
+        de_ctx.edition = "Developer Edition"
+        let de = data_command(de_ctx, call)
+        assert de.compact().contains("Required fields are missing") && de.compact().contains("Developer Edition")
+    }
+}
+
 test "data partial HTTP 200 returns ordered record diagnostics without server prose" {
     let body = r#"[{"success":true,"id":"001000000000001"},{"success":false,"errors":[{"message":"private value","statusCode":"BAD_FIELD","fields":["Name"]}]}]"#
     provide { DataHarness, sfdc_core.StubTransport([.{ body }]) } {
-        let .Some(call) = wug_cli.parse_tool("bsf_data", "data create", ["Account"]) else { assert false; return }
+        let .Some(call) = parse_mcp_tool("bsf_data", "data create", ["Account"]) else { assert false; return }
         call.input = .Some("{\"Name\":\"A\"}\r\n{\"Amount__c\":9007199254740993.1000}\r\n")
         let result = data_command(data_context(), call)
         let req = sfdc_core.Recorder.last()
@@ -82,15 +118,15 @@ test "data array update, upsert and delete honor explicit partial mode" {
     let replies = Vec.filled<sfdc_core.Response>(4, .{ body: r#"[{"success":true}]"# })
     replies[2].body = r#"{"name":"Account","keyPrefix":"001"}"#
     provide { DataHarness, sfdc_core.StubTransport(move replies) } {
-        let .Some(update) = wug_cli.parse_tool("bsf_data", "data update", ["Account", "--allow-partial"]) else { assert false; return }
+        let .Some(update) = parse_mcp_tool("bsf_data", "data update", ["Account", "--allow-partial"]) else { assert false; return }
         update.input = .Some(r#"[{"Id":"001000000000001","Name":"New","attributes":{"type":"Account"}}]"#)
         assert data_command(ctx, update).exit_code() == 0
         assert sfdc_core.Recorder.last().body == r#"{"allOrNone":false,"records":[{"attributes":{"type":"Account"},"Id":"001000000000001","Name":"New"}]}"#
-        let .Some(upsert) = wug_cli.parse_tool("bsf_data", "data upsert", ["Account", "Key__c"]) else { assert false; return }
+        let .Some(upsert) = parse_mcp_tool("bsf_data", "data upsert", ["Account", "Key__c"]) else { assert false; return }
         upsert.input = .Some(r#"[{"Key__c":1234567890123456789}]"#)
         assert data_command(ctx, upsert).exit_code() == 0
         assert sfdc_core.Recorder.last().path == "composite/sobjects/Account/Key__c"
-        let .Some(delete) = wug_cli.parse_tool("bsf_data", "data delete", ["Account", "--allow-partial"]) else { assert false; return }
+        let .Some(delete) = parse_mcp_tool("bsf_data", "data delete", ["Account", "--allow-partial"]) else { assert false; return }
         delete.input = .Some(r#"[{"Id":"001000000000001"}]"#)
         assert data_command(ctx, delete).exit_code() == 0
         assert sfdc_core.Recorder.last().path == "composite/sobjects?ids=001000000000001&allOrNone=false"
@@ -100,7 +136,7 @@ test "data array update, upsert and delete honor explicit partial mode" {
 test "data batch delete verifies every object prefix even when partial writes are allowed" {
     let description = r#"{"name":"Account","keyPrefix":"001"}"#
     provide { DataHarness, sfdc_core.StubTransport([.{ body: description }, .{ body: "{}" }]) } {
-        let .Some(call) = wug_cli.parse_tool("bsf_data", "data delete", ["Account", "--allow-partial"]) else { assert false; return }
+        let .Some(call) = parse_mcp_tool("bsf_data", "data delete", ["Account", "--allow-partial"]) else { assert false; return }
         call.input = .Some(r#"["001000000000001","003000000000002"]"#)
         assert data_command(data_context(), call).exit_code() == 2
         assert sfdc_core.Recorder.last().path == "sobjects/Account/describe"
@@ -129,7 +165,7 @@ test "data rejects malformed or ambiguous batches before any mutation" {
     ]
     provide { DataHarness, sfdc_core.StubTransport([]) } {
         for example in cases {
-            let .Some(call) = wug_cli.parse_tool("bsf_data", example.0, example.1) else { assert false; return }
+            let .Some(call) = parse_mcp_tool("bsf_data", example.0, example.1) else { assert false; return }
             call.input = .Some(example.2.clone())
             assert data_command(data_context(), call).exit_code() == 2
         }
@@ -146,18 +182,21 @@ test "data enforces 200 records without chunking and fails closed on ambiguous o
         .{ exit: 4, code: "E_PROD_WRITE_BLOCKED" },
     ]
     provide { DataHarness, sfdc_core.StubTransport(move replies) } {
-        let .Some(call) = wug_cli.parse_tool("bsf_data", "data create", ["Account", "--allow-partial"]) else { assert false; return }
+        let .Some(call) = parse_mcp_tool("bsf_data", "data create", ["Account", "--allow-partial"]) else { assert false; return }
         call.input = .Some("{}\n".repeat(201))
         assert data_command(data_context(), call).exit_code() == 2
         assert sfdc_core.Recorder.calls() == 0
         call.input = .Some("{}\n".repeat(200))
         let result = data_command(data_context(), call)
         assert result.exit_code() == 0 && std.json.Value.parse(result.compact())?.get("data")?.len() == 200
+        assert result.compact_len() < 12288
         call.input = .Some("[{}]")
         let unknown = data_command(data_context(), call)
         assert unknown.exit_code() == 77 && unknown.compact().contains("example")
         assert data_command(data_context(), call).exit_code() == 77
-        assert data_command(data_context(), call).exit_code() == 4
+        let prod_blocked = data_command(data_context(), call)
+        assert prod_blocked.exit_code() == 4
+        assert prod_blocked.compact().contains("BSF_PROD_WRITES=allow:00D000000000001AAA")
         assert sfdc_core.Recorder.calls() == 4
     }
 }

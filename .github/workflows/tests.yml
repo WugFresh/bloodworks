@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   tests:
-    name: tests (unit + property + sim)
+    name: tests (check + lint + unit + invariants)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -20,54 +20,66 @@ jobs:
           path: ~/.bloodlang/cache
           key: blood-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ops/toolchain/toolchain.lock.json') }}
       - run: bash ops/toolchain/install-blood.sh
-      - run: blood test --all-reaching
+      - run: |
+          blood check --all-errors
+          blood lint
+          blood lint --dead
+          blood test --all-reaching
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: |
+          python -m pip install pytest==9.2.0
+          python -m pytest tests/invariants
 
-  sqlite-state-init:
-    name: sqlite-state-init (fresh + idempotent)
-    runs-on: ubuntu-24.04
+  e2e:
+    name: e2e (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: bash ops/toolchain/install-blood.sh
-      - run: blood build bsf.main -o ./bsf
-      - name: Exercise CLI, stdio MCP, keyring concurrency and token budgets
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install native Linux dependencies
+        if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y dbus-daemon gnome-keyring libsecret-tools
-          python -m pip install pytest==9.2.0 tiktoken==0.14.0
-          BSF_BIN="$PWD/bsf" python -m pytest tests/test_bsf_e2e.py tests/invariants/test_bsf_budget.py
-      - name: Check offline benchmark fixtures, isolation and session accounting
-        run: python -m pytest ops/bench
-      - name: Check doctor initialization twice under an isolated BSF_HOME
+          sudo apt-get update -q
+          sudo apt-get install -y clang lld dbus-daemon gnome-keyring libsecret-tools
+      - if: runner.os != 'Windows'
+        run: bash ops/toolchain/install-blood.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./ops/toolchain/install-blood.ps1
+          "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
+      - name: Build bsf binary
+        if: runner.os != 'Windows'
+        run: blood build bsf.main --release --lto=thin -o ./bsf
+      - name: Build bsf.exe binary on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: blood build bsf.main --release --lto=thin -o ./bsf.exe
+      - name: Exercise CLI, stdio MCP, permissions, and token budgets
         shell: python
         run: |
-          import json, os, sqlite3, subprocess, tempfile
-          from contextlib import closing
+          import json, os, subprocess, sys, tempfile
           from pathlib import Path
 
-          home = Path(tempfile.mkdtemp()) / "bsf"
-          db = home / "state.db"
-
-          def doctor():
-              output = subprocess.check_output(["./bsf", "doctor", "--json"],
-                                               env={**os.environ, "BSF_HOME": str(home)})
-              assert isinstance(json.loads(output), dict)
-
-          def schema():
-              with closing(sqlite3.connect(f"file:{db}?mode=rw", uri=True)) as conn:
-                  assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
-                  assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-                  objects = conn.execute("SELECT type,name,sql FROM sqlite_schema ORDER BY type,name").fetchall()
-                  assert any(kind == "table" and name == "bsf_meta" for kind, name, _ in objects)
-                  return objects, conn.execute("PRAGMA schema_version").fetchone()
-
-          doctor()
-          before = schema()
-          with closing(sqlite3.connect(db)) as conn:
-              conn.execute("INSERT INTO bsf_meta(key,value) VALUES ('ci_fixture','preserved')")
-              conn.commit()
-          doctor()
-          assert schema() == before, "Second initialization changed the schema"
-          with closing(sqlite3.connect(db)) as conn:
-              assert conn.execute("SELECT value FROM bsf_meta WHERE key='ci_fixture'").fetchone() == ("preserved",)
+          exe = Path("bsf.exe" if os.name == "nt" else "bsf").resolve()
+          subprocess.run([sys.executable, "-m", "pip", "install", "pytest==9.2.0", "tiktoken==0.14.0"], check=True)
+          env = {**os.environ, "BSF_BIN": str(exe)}
+          subprocess.run([sys.executable, "-m", "pytest", "tests/test_bsf_e2e.py", "tests/invariants/test_bsf_budget.py"], env=env, check=True)
+          if os.name != "nt":
+              subprocess.run([sys.executable, "-m", "pytest", "ops/bench"], env=env, check=True)
+          with tempfile.TemporaryDirectory() as tmp:
+              home = Path(tmp) / "bsf_home"
+              out = subprocess.check_output([str(exe), "doctor", "--json"], env={**os.environ, "BSF_HOME": str(home)}, text=True)
+              doc = json.loads(out)
+              assert doc["ok"] is True and doc["data"]["cache"] == "cold"
+              assert not home.exists(), "Offline doctor must never create BSF_HOME or state.db"

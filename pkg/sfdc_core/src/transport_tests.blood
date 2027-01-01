@@ -35,8 +35,8 @@ test "stub HTTP receives a single authorized request; no redirect middleware" {
     session.wipe()
 }
 
-test "curl config is one URL and no user-controlled directives" {
-    let request = Request { method: .Post, path: "sobjects/Account", body: "\"\nurl = \\\"other\\\"\r" }
+test "curl config attaches call/query options before Authorization and skips CWD binaries" {
+    let request = Request { method: .Post, path: "sobjects/Account", body: "\"\nurl = \\\"other\\\"\r", batch_size: 200 }
     let header = sample("https://unit.force.com")?.bearer_header()
     let config = curl_config(request, "https://unit.force.com", header)
     wug_vault.wipe_header(move header)
@@ -44,7 +44,22 @@ test "curl config is one URL and no user-controlled directives" {
     config.zeroize()
     assert text.contains("\\\"\\nurl = ")
     assert !text.contains("\nurl = ")
+    assert text.contains("Sforce-Call-Options: client=bloodforce/0.2.0")
+    assert text.contains("Sforce-Query-Options: batchSize=200")
+    assert text.trim().ends_with("Authorization: Bearer synthetic\"")
     text.zeroize()
     let out = std.sys.Output { status: .Code { code: 0 }, stdout: "{}\n200", stderr: "" }
     assert curl_response(move out).body == "{}"
+    let dns = std.sys.Output { status: .Code { code: 6 }, stdout: "", stderr: "" }
+    assert curl_response(move dns).code == "E_DNS"
+    provide { PolicyTest } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/trusted/bin")?
+        std.sys.write_text("/work/curl", "trojan")?
+        std.sys.write_text("/trusted/bin/curl", "real")?
+        std.sys.Env.Test.set("PATH", ":.:relative/bin:/trusted/bin")
+        assert (resolve_host_binary("curl", "BSF_CURL_BIN") ?? "") == "/trusted/bin/curl"
+        std.sys.Env.Test.set("BSF_CURL_BIN", "relative/curl")
+        assert resolve_host_binary("curl", "BSF_CURL_BIN").is_none()
+    }
 }

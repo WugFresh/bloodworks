@@ -9,9 +9,11 @@ alwaysApply: true
   Never use `std.crypto` as the production provider. Do not add unused FFI
   to offline programs. Fail closed if the required backend is unavailable.
 - [Upstream 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30)
-  calls even the Blood bindings unaudited and warns against production use.
-  AWS-LC does not confer an audit on the shims. Block production credentials
-  and deployment pending review. Do not claim FIPS compliance.
+  notes that its crypto/TLS shims have not undergone a separate third-party
+  audit. Read-only production inspection is supported out of the box; block
+  production mutations by default (`E_PROD_WRITE_BLOCKED`) unless explicitly
+  unlocked per 18-character Org ID (`BSF_PROD_WRITES=allow:<org-id>`). Do not
+  claim FIPS compliance.
 - Minimize `caps`, `Grant`, `allow_ffi` and callback lists. Review native
   dependencies and pinned archives before accepting changes. FFI has process
   privileges. Never pipe a network response to a shell.

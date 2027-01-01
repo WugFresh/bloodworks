@@ -256,7 +256,8 @@ pub fn query(soql: str, options: QueryOptions = QueryOptions {}) -> QueryPage ne
             path = if options.include_deleted { "queryAll?q=" } else { "query?q=" }
             std.url.encode_component(mut path, soql)
         }
-        let reply = rest_send(.{ path })
+        let batch_size: u16 = if options.max_rows <= 200 { 200 } else { 0 }
+        let reply = rest_send(.{ path, batch_size })
         if reply.exit != 0 { return QueryPage { response: reply } }
         if !(rest_collect(reply.body, cursor, options, mut page, mut out) ?? false) {
             return QueryPage { response: sfdc_core.Response { status: reply.status, exit: 7, code: "INVALID_QUERY_RESPONSE" } }

@@ -141,8 +141,9 @@ class Bench:
     def invoke(self, task, arm, cold=False):
         if cold and arm == "cli" and task == "ctx":
             # Charge one cold identity check in every modeled CLI session.
-            for path in (self.root / "cache/bloodforce/verified").glob("state.db*"):
-                path.unlink()
+            for path in (self.root / "cache/bloodforce/verified").glob("*"):
+                if path.is_file():
+                    path.unlink()
         if cold and task == "schema":
             cache = self.root / "cache/bloodforce"
             for path in cache.glob("cache.db*"):
