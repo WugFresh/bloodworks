@@ -1,4 +1,4 @@
-# Native suite agent guide
+# bloodworks agent guide
 
 This is the authoritative rule index for all assistants. Read the first five
 rules for every task and the last one when working with Blood.

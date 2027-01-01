@@ -99,7 +99,7 @@ def test_private_reference_in_tracked_content(repo, monkeypatch):
     subprocess.run(["git", "add", path], cwd=repo, check=True)
     with pytest.raises(AssertionError, match="tracked content"):
         check_public_references(repo)
-    write(repo, path, "# WugFresh/WF_BloodApps by Wug Fresh: wug_cli, wug_vault")
+    write(repo, path, "# WugFresh/bloodworks by Wug Fresh: wug_cli, wug_vault")
     with pytest.raises(AssertionError, match="tracked content"):
         check_public_references(repo)  # Still staged.
     subprocess.run(["git", "add", path], cwd=repo, check=True)
@@ -110,7 +110,7 @@ def test_private_reference_in_tracked_content(repo, monkeypatch):
 def test_private_reference_in_metadata(field):
     metadata = dict.fromkeys(
         ("title", "body", "messages"),
-        "WugFresh/WF_BloodApps by Wug Fresh: wug_cli, wug_vault",
+        "WugFresh/bloodworks by Wug Fresh: wug_cli, wug_vault",
     )
     check_public_metadata(**metadata)
     metadata[field] = "WUGFRESH" + "OS"
