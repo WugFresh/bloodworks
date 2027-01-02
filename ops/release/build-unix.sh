@@ -24,13 +24,17 @@ export BSF_HOME="$build/home" BLOOD_OBJ_CACHE=0
 exe="$build/$app"
 # Build on the target host: Blood's FFI checks reject cross-sysroot headers.
 case "$(uname -sm):$target" in
-    "Linux x86_64:linux-x64"|"Linux x86_64:linux-x64-baseline") export BLOOD_CPU=x86-64 ;;
+    "Linux x86_64:linux-x64") export BLOOD_CPU=x86-64-v3 ;;
+    "Linux x86_64:linux-x64-baseline") export BLOOD_CPU=x86-64 ;;
     "Linux aarch64:linux-arm64"|"Linux arm64:linux-arm64") export BLOOD_CPU=generic ;;
     "Darwin arm64:macos-arm64") export BLOOD_CPU=generic ;;
     *) echo "Unsupported host/target pair: $(uname -sm):$target" >&2; exit 2 ;;
 esac
 
-blood build --release --lto=thin "$app.main" -o "$exe"
+blood build --release --opt s --lto=thin "$app.main" -o "$exe"
+if [[ $target == macos-* ]]; then
+    strip -x "$exe" && codesign -s - --force "$exe"
+fi
 "$exe" --version | grep -F -- "$version"
 "$exe" --help > "$build/help"
 test -s "$build/help"
