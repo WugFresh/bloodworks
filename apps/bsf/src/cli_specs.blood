@@ -144,8 +144,8 @@ fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
         },
         .{
             name: "update", effect: .Read,
-            switches: ["--check", "--force", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
-            options: ["--version"],
+            switches: ["--check", "--force", "--require-sig", "--derive-pubkey", "--secret-stdin", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
+            options: ["--version", "--pubkey", "--sign-manifest", "--verify-manifest", "--sig", "--out"],
         },
     ]
     for extra in move extras {

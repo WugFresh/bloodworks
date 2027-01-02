@@ -1,0 +1,155 @@
+namespace bsf_engine
+
+priv fn concat_chunks(parts: [str]) -> str {
+    let out = ""
+    for p in parts {
+        out.push(p)
+    }
+    out
+}
+
+priv fn awslc_mldsa65_pk_b64() -> str {
+    concat_chunks([
+        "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",
+    ])
+}
+
+priv fn awslc_mldsa65_sig_b64() -> str {
+    concat_chunks([
+        "pTdHt2Pgt4Sbtrz+rPOEI9D7zhvugzQA0/w3BsIRcr/NNXvYJsUHJDjn2WrPYQyvtOcNbbfxZh07M0I/QwcVMPhOfAfZ0rgwYcNaGnHoPOAl4cZqZsRzZX0A",
+        "YTRV5RJPedvj1uRp3Xvo1i4A5cnCcbKfaxM3BwyjtsPhfHRDyKk0P2kvLc3vCpi95xz9bpltqDiLwU48UwdmMbSwk4jKzvbl12vcsz0/3/1DwzOrP2TB3+Tk",
+        "jG/CBQDDf3minT+wPWRhyp3g7+1m/U9MpmeB9dsDGThZxN+ymuzeMhCl9+4txE/vsCByo1J5E1xS1tCFxCkgYYtRaXaiWmQ8J/WGrdqL3muu7SJzRZVIMAwz",
+        "1C5AYKo1iZs4u3dy35Hu3Pd+/2il0tPSFppgTXXmVf7z5+rJu4xdUARMzLrpUqAC33AOF75M37CuIMvcMp7qIUYQt7UwKW1QSzj8H3ZY0jxpxDUpJZxoNZSU",
+        "Y+wbDbiR0WDZz7ThFCGkXqpQ0MECt80j+zGozE2Ar78esb13FWEdZm2cxlU/C7LRgHJiQdjtqteyFz5gthbcwSzB/gZs5qxo+jyr01EefdgjkGxQmjWNYmP8",
+        "mG4fQQGpJswbyMn0SNn+lJkepcAv2Razw6ydT42VnCuaCe4MzBlmH+vMpyymlJXkTUJdGCjjlZHtNp8CDzOLAfqdJy1DHqZr9U2AM9L79HuWOcU1FbdvdilB",
+        "QKIBpuHcvUkkxGiIRymW5YUI/tAhO1jKZ0PXOKfJcKx5wKYZL5L/NmB/002MgNen61tKMV7/ShQhgfIPD9ZQO0QqLeZV5qjF/6ry3/2cf4eZGnCNpQxSftHz",
+        "DrQ5pgIXkgpO/WibptC5WfgAwcGm59Va2ZD8kp/LQAQ1dKo633LazpwDegpQYjC37IN0yocrkm7ECLztK8uWSWsJV88SCisa0dRyHqUWOk5UW9iQQzd5mdnv",
+        "NEO8XXJ5cpihCowQ4pOKTAMJROG5UBd4jPjG5kX8ltfD24IlpahQHc5q0dSxCN7hI+uvvKmzgY2IWml8E3o7eTRpuYU/qlJy6Pr8VlSdAjjGmgnIQEBD87hm",
+        "MKKMxXTsLVnqd3daoFO6o4mMBpCgwevLlCCdOQy/75gaZ8CjwcC0Z5/kUnMYLxseGRAwKZEiH3V5IgmFDsV0BDai/ljsE+ysnsZSVRCaLO3JZcL5R0IMyCsw",
+        "gsi4M6hiVJb1q8ZfR6JyJkB+n7nRofl2fccKctU7WZfj73sQ/hQmbLjTdK6VPqwfUI76eEII29NLDQl+dUi/oBTvdsXFVatxL1uEES8zklplkZlvZxcGC5+k",
+        "en9SnyKsUmoYV4Wv3jEqt/9G9LWrk07HCrSJmQ1HCSyhF1UQQOCcM+FU3TdvWiU5zuhuPEyLWYuWs7N6YrPazwU5sMg6zOTtFozA+/zNGVFmQteGTTsWHx33",
+        "SyQry26UKS4ATi/u9hxhuZFSlOSG3AodXy5PStiUF7qsuHLhEzUdiKGdIJ+56iGVXyUTgGoZn0wl87G8hkzJrervyDOO4Q454LHx6cmCENuSh7XhuJR8MC5Q",
+        "xSh6kswRmE5Hx3E6VD5lAm8GMmwb9iaEyHYPJYgG+sgHHstjRGbGlUIcBUDBegFGLKqJYa71ekvwAE6j8/WTiQrAm9PKPwa6wjdna6MG6t6KtSKdMqdCEj7j",
+        "vBCCshsCNDBAFKFbtZe7Lc+Z9DQGxahSOqYOQ6aoRSmw6sEToE4z3Cvnd5emG/5UmCxqgHX+KOEoyXSRaIHKSdgqRgoJUVnHB+yXDk2MNayzvzVKg3pXK7xc",
+        "gNboEm7EBg2P0QPW9j6VZnC2c3xI8c8matVjVee8/EP8F25wFxw2CPlVKl3UNgg+5K+6fNstV9Xgg6mqyI0YF9lDyD1QRSlhPiWj0XBMfrCZJ56p43kAZJVy",
+        "oN6ORH9eJ8HbFzbWWRqKNVlIJa2EhUA7ujdsdCXaFD+rVztRVBrpo68YvB/q1ggSO/5xLeY+DszVowz6Jl9DK6E/pejpBrt8BH2ceW55itE7hIrhxW/uLGmV",
+        "ZVDLOSLMAb+fEBrBzd7p3XRgnYIbvN+fr1cQXav8+wBsI7WXSM9iwA1v0OCKzUrGWraX2mbcSx8jn1eQXc71QYFzwRFhiwPuJGcqouZjywyPtDKWE3ru09u7",
+        "ZqjAbrcvERBc1LdSg/uTBuLTmEIrqWCGOxWpKSACu4SdBwzGrcbEVPbKi1HQ68bXFrvQ50UEyEC2+gmhLbaH25rqe2bUNlP5jIthnDVdujLX7iiaQO6k1pfo",
+        "Ezi+Fptm1vah7YOR0x/aE/sbU0/Earxpxf6rYC8VM7i/wqGopDdwaiMSoJC1Sg/AWwV1ACClv5vN844A/NDwEnd4OgHI8HWoe034RxrpFuMuTRel/QxMNMjM",
+        "6yZRsDiZ327+B/S9OKqcHYC2ZngnH0NpdqzQLps275uQmiBY5ndyG9tnSVwlb6W9Tfkk538gSRL9VLVF9+oiBD2RwE2C6iiH9dJ2JvZTTjBEsw3ZGORRLxYa",
+        "+bK7e10IvoAv25w4CEIe1j3s7CHghOylJUynaTy5AFIfO+In6jpGXLx3okW788swjrm3wzmsA/B0pR6snzDv0r9yYzR4ceU15P27x07vRlFhF0sdZ55h39dA",
+        "isuzNU3HA2UlrU0cwsJE+JyyTHNVwatiQSfk5dY66lSpDTvRCZWPJt+1P71OCNLkJ05bixhTq7cXuKe6BJWV4RaD56gUUaZEX5j97Kr9kJzkOBeKSASbcUIR",
+        "Mco+7NJfR8MlcRS1rhruDnPj0Kzmxw89EMryRpfrn8GOAlJwT/0IQaOjDr7ktqzKDrFnfNpQR1Orv9uKe9yGe+0J7ndlI/Fpehn/glwbFXa0lRSnDvfiFRON",
+        "2MrxnnxaUDHwSEK6nga8goiF9GbxvCVoYnIs2aysx1CFe0tIzJy3C1cMpkZ8FrrAZLIkYcptowMjcR0B6f4lOBoJ2pxm1GdbWuJk3qLAeuURqFqPFP0FUdTh",
+        "Xyc9cNgfM3K00fz+rE3mDLKTquPd11lUz9GxFEjzJsGudXOHhtd2Uw7xdOHEUCwkF0Cv65rklZ5A37rjt+4b4F+3jPKMNLyzeTzvQaC8D80N3zwYF2e92eV0",
+        "QCGRist/wCPyi1vuj7UvlsqUumc1KIYrApMSnEyS/alIIBySaO7QUBy6c8Ay93wGvb0QIUiTP30tY2K2S08Be3iqVKXXYoMitopQncCkRN5jFPCiwuITTQsL",
+        "yxtTEZ1t4Md45mBDu3fdVzTNTtKneHgTbDxxocdzlunioZ2Sp7xXpQ02zrH4lCarZs1hv8Gc6H3Fcg2gd5/3SckCbcOx5NYpjX+R0MOTbEnU160GdoplNZMw",
+        "LT0YJC9HYnYvhnQXo4ND+21T5NJ8oWQpts7fq3zWXGp6BD4O/KXGD2nXFeFCbjrngRuOEOJsG3JIkwylGBX5AIjXqVD2qXULnWndk7Jj8sHT02tlvfMqDkAe",
+        "Is4pxhgza3yuoD4FwfM4Mjd4IoQ5mdX+IqZFNfIOCaaAAZWCt3a4QnqrRRifX5jH6qpx9XdwZ6fCiJCx65IPBDDwH+wQPSq35dSVkU7hQb9oyPJ37dX2n9RT",
+        "94OWN4EmKQZytRCS3eULMcohxvOrrsgJSO0YuMxWZU0M+S2vLF19IjGc8SfF+iy99NOF+OhzIpJkEo3MeGEy2Oh/3mQmAzmwSy7KiDWk4OqFLybavGJp4cew",
+        "I825/HWHKOsHH9C2dtxxUSqbcSY067wxMzz7A7wm4dxt4NGRoJsVoDPgQEsyQSuAAYaB32IKiKL3Esbw/em54751BFVgbasteOUU0cLJ+TTOi4uVt+qYDwPX",
+        "F974p3rRuIOiBfRuE/DXP/Iq+O8GeZY9O0fSWPkKwvDCDlhfiu1uJ24eXRPTnqgJirEMLO0F2RuyDqSnh8PPGDFsVv4OuCMqGwOO7BFPmrpjSkFfpYfu5YTb",
+        "JAcKo3fMDGz+VwjpA8Dlr9wi8BERXTCVHO5U9VdkXF+0XO78ryRUhx3oWyPX6iNa4FQ2PZPsm7bjlaBSUUvjJBKLV/rt1Lz2kYMTECvRn22UVCbmkEjF+BKu",
+        "GDsP7dhrlVYQKkVNDyVD0DU1KyXIRRFKS91DG4RihQ5Xn+XMD1VC1JG/yDeaV9f+1YYtL7RNiFNGfhR5i7esuccfuQ9+BUFhx+wFdDUyBhPX3ty2i7P43JB4",
+        "2LG3MrO+1xfr+p5nnXrOErE0N5MCCH3YR0y3vK2XpMHCMoQgDE0r1sOrhMFVhvs663hs2uGWKx/9TQ3t/NMIpCulTh5/DNrtaRjdJtysG+g6mvA4YLKFzYsR",
+        "/7+j3Pyv/rYGExQsRFJndpbC8v8vcYWkFy48T2Skq7fX/g6G0YOlsr0qNF5ovvUAAAAAAAAAAAAAAAAAAAAADBAaHSEn",
+    ])
+}
+
+test "FIPS 202 SHAKE128 and SHAKE256 match NIST empty, abc, multi-block, and streaming XOF vectors" {
+    assert std.enc.hex_str(shake128(std.bytes.of_str(""), 32))
+        == "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26"
+    assert std.enc.hex_str(shake128(std.bytes.of_str("abc"), 32))
+        == "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc8"
+
+    let two_blk = concat_chunks([
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu",
+        "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmno",
+    ])
+    let two_blk_bytes = std.bytes.of_str(two_blk)
+    assert std.enc.hex_str(shake128(two_blk_bytes, 48))
+        == "00a5e9a6c91b9a18e8a228d3c1f4721a6c44e847656443db9b03c6250272905c63ebc382df15b9b3fac714076b3f2ec2"
+
+    assert std.enc.hex_str(shake256(std.bytes.of_str(""), 64))
+        == "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be"
+    assert std.enc.hex_str(shake256(std.bytes.of_str("abc"), 64))
+        == "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e4"
+    assert std.enc.hex_str(shake256(two_blk_bytes, 64))
+        == "392c59eba4106fd91e8742ef57819a45b845c236ac9809293c9ce268e89b0c32b4e5d66380be49bf4bc603fe5a6318794b17d7d65633bd02c1325c2d9ccbfa9d"
+
+    // Streaming 1-byte absorb + multi-rate squeeze matches one-shot SHAKE256
+    let xof = ShakeXof.shake256()
+    for i in 0u64..two_blk_bytes.len() {
+        let single = [two_blk_bytes[i]]
+        xof.absorb(single)
+    }
+    let streamed = Vec.with_capacity<u8>(200)
+    for _ in 0u64..200u64 {
+        streamed.push(xof.squeeze_byte())
+    }
+    assert streamed == shake256(two_blk_bytes, 200)
+}
+
+test "pure-Blood FIPS 204 ML-DSA-65 matches external ACVP keygen/signature vector and rejects malleability" {
+    let xi = Vec.with_capacity<u8>(32)
+    for i in 1u8..=32u8 {
+        xi.push(i)
+    }
+    let awslc_pk = std.enc.base64_decode_vec(std.bytes.of_str(awslc_mldsa65_pk_b64()), .Standard)?
+    let awslc_sig = std.enc.base64_decode_vec(std.bytes.of_str(awslc_mldsa65_sig_b64()), .Standard)?
+    assert awslc_pk.len() == MLDSA65_PK_BYTES
+    assert awslc_sig.len() == MLDSA65_SIG_BYTES
+
+    // Exact FIPS 204 Algorithm 6 seed -> pk match against external aws-lc implementation
+    let derived_pk = mldsa65_public_key(xi) ?? []
+    assert derived_pk == awslc_pk
+
+    let msg = std.bytes.of_str("NIST FIPS 204 ML-DSA-65 ACVP external vector")
+    assert mldsa65_verify(awslc_pk, msg, awslc_sig)
+
+    // Wrong message and non-matching context string fail closed
+    assert !mldsa65_verify(awslc_pk, std.bytes.of_str("NIST FIPS 204 ML-DSA-65 ACVP external vectoR"), awslc_sig)
+    assert !mldsa65_verify(awslc_pk, msg, awslc_sig, std.bytes.of_str("ctx"))
+
+    // Bit-flip in c_tilde (sig[0..48]), z (sig[48..3248]), and hint tail (sig[3248..3309]) all fail
+    let bad_c = awslc_sig.clone()
+    bad_c[7] = bad_c[7] ^ 0x01u8
+    assert !mldsa65_verify(awslc_pk, msg, bad_c)
+
+    let bad_z = awslc_sig.clone()
+    bad_z[512] = bad_z[512] ^ 0x08u8
+    assert !mldsa65_verify(awslc_pk, msg, bad_z)
+
+    // Non-zero byte in unused hint padding slot (index 39..55 is unused since total hints == 0x27 == 39)
+    let noncanonical_hint = awslc_sig.clone()
+    noncanonical_hint[3248 + 45] = 1u8
+    assert !mldsa65_verify(awslc_pk, msg, noncanonical_hint)
+
+    // Deterministic pure-Blood FIPS 204 sign + context separation round-trip
+    let ctx = std.bytes.of_str("bsf-test-context")
+    let det_sig = mldsa65_sign(xi, msg, ctx) ?? []
+    assert det_sig.len() == MLDSA65_SIG_BYTES
+    assert mldsa65_verify(derived_pk, msg, det_sig, ctx)
+    assert !mldsa65_verify(derived_pk, msg, det_sig, [])
+}

@@ -62,10 +62,10 @@ priv fn secret_argument(arg: str) -> bool {
     for flag in ["--token", "--access-token", "--refresh-token", "--auth-url",
         "--sfdx-url", "--sfdx-auth-url", "--client-secret", "--password", "--authorization",
         "--access_token", "--refresh_token", "--session-id", "--accesstoken", "--refreshtoken",
-        "--private-key", "--jwt-key"] {
+        "--private-key", "--jwt-key", "--signing-secret", "--release-secret", "--secret-seed"] {
         if arg == flag || arg.starts_with("$flag=") { return true }
     }
-    arg.starts_with("--token-stdin=")
+    arg.starts_with("--token-stdin=") || arg.starts_with("--secret-stdin=")
 }
 
 // Allow one LF or CRLF terminator. Reserve space for an overflow probe so

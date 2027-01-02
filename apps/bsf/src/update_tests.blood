@@ -238,3 +238,121 @@ test "update rejects tampered archive checksum and blocks untrusted redirect ori
         assert std.sys.Fs.read("/install/bsf.exe")? == original_pe
     }
 }
+
+test "update enforces hybrid Ed25519 + ML-DSA-65 SHA256SUMS.txt.sig and offline manifest signing" {
+    provide { Harness, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/install")?
+        std.sys.Fs.make_dir_all("/offline")?
+        let old_pe = make_fake_pe(0x10)
+        let new_pe = make_fake_pe(0x55)
+        std.sys.Fs.write("/install/bsf.exe", old_pe)?
+
+        let zip_bytes = build_test_zip(new_pe)?
+        let zip_sha = std.enc.hex_32(std.crypto.sha256(zip_bytes))
+        let sums_body = "$zip_sha  bsf-99.4.0-windows-x64.zip\n"
+        let sums_bytes = std.bytes.of_str(sums_body)
+
+        let ed_seed = bsf_engine.decode_hex_bytes("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60") ?? []
+        let pq_seed = bsf_engine.decode_hex_bytes("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20") ?? []
+        let pk_bytes = bsf_engine.hybrid_public_key(ed_seed, pq_seed) ?? []
+        let pk_b64 = std.enc.base64_str(pk_bytes, .Standard)
+        let sig_bytes = bsf_engine.sign_manifest_hybrid(sums_bytes, ed_seed, pq_seed) ?? []
+        let sig_b64 = "${std.enc.base64_str(sig_bytes, .Standard)}\n"
+
+        // 1. Offline manifest verify helper round-trip + tamper rejection
+        std.sys.Fs.write("/offline/SHA256SUMS.txt", sums_bytes)?
+        std.sys.Fs.write("/offline/SHA256SUMS.txt.sig", std.bytes.of_str(sig_b64))?
+        let .Some(verify_ok_call) = parse_cli(["update", "--verify-manifest", "/offline/SHA256SUMS.txt", "--pubkey", pk_b64.clone()]) else { assert false; return }
+        let verify_ok_res = update_offline_command(verify_ok_call)
+        assert verify_ok_res.exit_code() == 0
+        assert verify_ok_res.compact().contains("\"status\":\"verified\"")
+
+        std.sys.Fs.write("/offline/SHA256SUMS_bad.txt", std.bytes.of_str("${sums_body}#tamper\n"))?
+        let .Some(verify_bad_call) = parse_cli(["update", "--verify-manifest", "/offline/SHA256SUMS_bad.txt", "--sig", "/offline/SHA256SUMS.txt.sig", "--pubkey", pk_b64.clone()]) else { assert false; return }
+        let verify_bad_res = update_offline_command(verify_bad_call)
+        assert verify_bad_res.exit_code() == 4
+        assert verify_bad_res.compact().contains("E_SIGNATURE_INVALID")
+
+        // 2. --require-sig without configured key fails closed upfront
+        let .Some(missing_pk_call) = parse_cli(["update", "--version", "99.4.0", "--require-sig"]) else { assert false; return }
+        let missing_pk_res = update_command(missing_pk_call, "windows-x64", "/install/bsf.exe")
+        assert missing_pk_res.exit_code() == 4
+        assert missing_pk_res.compact().contains("E_SIGNATURE_PUBKEY_MISSING")
+
+        // 3. Unsigned release (404 on SHA256SUMS.txt.sig) fails closed when --pubkey is set
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.4.0/SHA256SUMS.txt" },
+            200,
+            sums_body,
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.4.0/SHA256SUMS.txt.sig" },
+            404,
+            "Not Found",
+        )
+        let .Some(pinned_call) = parse_cli(["update", "--version", "99.4.0", "--pubkey", pk_b64.clone()]) else { assert false; return }
+        let missing_sig_res = update_command(pinned_call, "windows-x64", "/install/bsf.exe")
+        assert missing_sig_res.exit_code() == 4
+        assert missing_sig_res.compact().contains("E_SIGNATURE_MISSING")
+        assert std.sys.Fs.read("/install/bsf.exe")? == old_pe
+
+        // 4. 1-bit flip in ML-DSA-65 signature half fails closed before downloading archive
+        let bad_pq_sig = sig_bytes.clone()
+        bad_pq_sig[64 + 250] = bad_pq_sig[64 + 250] ^ 0x01u8
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.5.0/SHA256SUMS.txt" },
+            200,
+            "$zip_sha  bsf-99.5.0-windows-x64.zip\n",
+        )
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.5.0/SHA256SUMS.txt.sig" },
+            200,
+            std.enc.base64_str(bad_pq_sig, .Standard),
+        )
+        let .Some(bad_pq_call) = parse_cli(["update", "--version", "99.5.0", "--pubkey", pk_b64.clone()]) else { assert false; return }
+        let bad_pq_res = update_command(bad_pq_call, "windows-x64", "/install/bsf.exe")
+        assert bad_pq_res.exit_code() == 4
+        assert bad_pq_res.compact().contains("E_SIGNATURE_INVALID")
+        assert std.sys.Fs.read("/install/bsf.exe")? == old_pe
+
+        // 5. Valid hybrid signature over single-hop CDN redirect verifies and completes swap
+        let sums_996 = "$zip_sha  bsf-99.6.0-windows-x64.zip\n"
+        let sig_996 = bsf_engine.sign_manifest_hybrid(std.bytes.of_str(sums_996), ed_seed, pq_seed) ?? []
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.6.0/SHA256SUMS.txt" },
+            200,
+            sums_996,
+        )
+        let sig_hdrs = http.ClientHeaders.new()
+        sig_hdrs.set("Location", "https://release-assets.githubusercontent.com/sums-99-6-0-sig")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.6.0/SHA256SUMS.txt.sig" },
+            302,
+            move sig_hdrs,
+            [],
+        ))
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://release-assets.githubusercontent.com/sums-99-6-0-sig" },
+            200,
+            "${std.enc.base64_str(sig_996, .Standard)}\n",
+        )
+        http.ClientStubCtrl.on_bytes(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.6.0/bsf-99.6.0-windows-x64.zip" },
+            200,
+            zip_bytes,
+        )
+        let .Some(valid_sig_call) = parse_cli(["update", "--version", "99.6.0", "--pubkey", pk_b64, "--require-sig"]) else { assert false; return }
+        let valid_sig_res = update_command(valid_sig_call, "windows-x64", "/install/bsf.exe")
+        assert valid_sig_res.exit_code() == 0
+        assert valid_sig_res.compact().contains("\"signatureVerified\":true")
+        assert std.sys.Fs.read("/install/bsf.exe")? == new_pe
+    }
+}

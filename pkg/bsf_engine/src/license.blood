@@ -1,6 +1,11 @@
 namespace bsf_engine
 
 pub const BSF1_PREFIX: str = "BSF1"
+pub const BSF2_PREFIX: str = "BSF2"
+pub const BSF2_PUBKEY_BYTES: u64 = 1984
+pub const BSF2_SIG_BYTES: u64 = 3373
+pub const BSF2_DOMAIN_CTX: str = "bsf-license-v2"
+pub const MANIFEST_DOMAIN_CTX: str = "bsf-release-manifest-v1"
 
 @derive(std.Json, Eq, Show)
 @std.Json(rename_all: "camelCase")
@@ -44,6 +49,21 @@ pub struct LicenseVerifyInput {
     pub expected_org_id: str = "",
 }
 
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ManifestVerifyInput {
+    pub manifest: str,
+    pub signature: str,
+    pub public_key: str,
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct ManifestVerdict {
+    pub valid: bool,
+    pub code: str,
+}
+
 priv fn decode_hex_nibble(b: u8) -> Option<u8> {
     if b >= '0' && b <= '9' { return .Some(b - '0') }
     if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
@@ -64,17 +84,19 @@ pub fn decode_hex_bytes(hex: str) -> Option<Vec<u8>> {
     .Some(out)
 }
 
-priv fn decode_pubkey32(encoded: str) -> Option<Vec<u8>> {
+pub fn decode_exact_bytes(encoded: str, expected_len: u64) -> Option<Vec<u8>> {
     let trimmed = encoded.trim()
-    if trimmed.len() == 64 {
-        let bytes = decode_hex_bytes(trimmed)?
-        if bytes.len() == 32 { return .Some(bytes) }
+    if trimmed.is_empty() { return .None }
+    if trimmed.len() == expected_len * 2 {
+        if decode_hex_bytes(trimmed) is .Some(bytes) {
+            if bytes.len() == expected_len { return .Some(bytes) }
+        }
     }
     if (try std.enc.base64_decode_vec(std.bytes.of_str(trimmed), .UrlNoPad)) is .Ok(b64u) {
-        if b64u.len() == 32 { return .Some(b64u) }
+        if b64u.len() == expected_len { return .Some(b64u) }
     }
     if (try std.enc.base64_decode_vec(std.bytes.of_str(trimmed), .Standard)) is .Ok(b64) {
-        if b64.len() == 32 { return .Some(b64) }
+        if b64.len() == expected_len { return .Some(b64) }
     }
     .None
 }
@@ -83,39 +105,13 @@ priv fn valid_tier(tier: str) -> bool {
     tier == "pro" || tier == "team" || tier == "enterprise"
 }
 
-/// Offline Ed25519 `BSF1.<payload_b64url>.<sig_b64url>` license verifier.
-/// Verifies signature authenticity BEFORE parsing claims, enforces `exp > now_unix_s`,
-/// `seats >= 1`, known paid `tier`, optional `expected_org_id`, and `required_feature`.
-pub fn verify_bsf1_license(
-    license_str: str,
-    public_key: str,
+priv fn evaluate_verified_claims(
+    payload_b64: str,
     now_unix_s: i64,
-    required_feature: str = "",
-    expected_org_id: str = "",
+    required_feature: str,
+    expected_org_id: str,
 ) -> LicenseVerdict {
-    let .Some(pk_bytes) = decode_pubkey32(public_key) else {
-        return LicenseVerdict { valid: false, code: "E_LICENSE_PUBKEY" }
-    }
-    let trimmed = license_str.trim()
-    let parts = trimmed.split(".")
-    if parts.len() != 3 || parts[0] != BSF1_PREFIX || parts[1].is_empty() || parts[2].is_empty() {
-        return LicenseVerdict { valid: false, code: "E_LICENSE_FORMAT" }
-    }
-    if parts[1].contains("=") || parts[2].contains("=") || parts[1].len() > 8192 {
-        return LicenseVerdict { valid: false, code: "E_LICENSE_FORMAT" }
-    }
-    let .Ok(sig_bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad) else {
-        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
-    }
-    if sig_bytes.len() != 64 {
-        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
-    }
-    let signing_input = "${parts[0]}.${parts[1]}"
-    if !ed25519_verify(pk_bytes, std.bytes.of_str(signing_input), sig_bytes) {
-        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
-    }
-
-    let .Ok(payload_bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) else {
+    let .Ok(payload_bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(payload_b64), .UrlNoPad) else {
         return LicenseVerdict { valid: false, code: "E_LICENSE_PAYLOAD" }
     }
     let .Ok(payload_json) = try payload_bytes.to_str() else {
@@ -167,6 +163,111 @@ pub fn verify_bsf1_license(
     }
 }
 
+/// Offline Ed25519 `BSF1.<payload_b64url>.<sig_b64url>` license verifier.
+/// Verifies signature authenticity BEFORE parsing claims, enforces `exp > now_unix_s`,
+/// `seats >= 1`, known paid `tier`, optional `expected_org_id`, and `required_feature`.
+pub fn verify_bsf1_license(
+    license_str: str,
+    public_key: str,
+    now_unix_s: i64,
+    required_feature: str = "",
+    expected_org_id: str = "",
+) -> LicenseVerdict {
+    let .Some(pk_bytes) = decode_exact_bytes(public_key, 32) else {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_PUBKEY" }
+    }
+    let trimmed = license_str.trim()
+    let parts = trimmed.split(".")
+    if parts.len() != 3 || parts[0] != BSF1_PREFIX || parts[1].is_empty() || parts[2].is_empty() {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_FORMAT" }
+    }
+    if parts[1].contains("=") || parts[2].contains("=") || parts[1].len() > 8192 {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_FORMAT" }
+    }
+    let .Ok(sig_bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad) else {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
+    }
+    if sig_bytes.len() != 64 {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
+    }
+    let signing_input = "${parts[0]}.${parts[1]}"
+    if !ed25519_verify(pk_bytes, std.bytes.of_str(signing_input), sig_bytes) {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
+    }
+    evaluate_verified_claims(parts[1], now_unix_s, required_feature, expected_org_id)
+}
+
+/// Offline hybrid `Ed25519 + ML-DSA-65` (`BSF2.<payload_b64url>.<sig_b64url>`) license verifier.
+/// Requires BOTH the 64-byte Ed25519 half AND the 3,309-byte FIPS 204 ML-DSA-65 half (`3,373 B`
+/// total) to verify against the `1,984 B` (`32 B || 1,952 B`) hybrid public key before decoding claims.
+pub fn verify_bsf2_license(
+    license_str: str,
+    public_key: str,
+    now_unix_s: i64,
+    required_feature: str = "",
+    expected_org_id: str = "",
+) -> LicenseVerdict {
+    let .Some(pk_bytes) = decode_exact_bytes(public_key, BSF2_PUBKEY_BYTES) else {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_PUBKEY" }
+    }
+    let trimmed = license_str.trim()
+    let parts = trimmed.split(".")
+    if parts.len() != 3 || parts[0] != BSF2_PREFIX || parts[1].is_empty() || parts[2].is_empty() {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_FORMAT" }
+    }
+    if parts[1].contains("=") || parts[2].contains("=") || parts[1].len() > 8192 {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_FORMAT" }
+    }
+    let .Ok(sig_bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad) else {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
+    }
+    if sig_bytes.len() != BSF2_SIG_BYTES {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
+    }
+    let signing_input = "${parts[0]}.${parts[1]}"
+    let msg_bytes = std.bytes.of_str(signing_input)
+    let ed_ok = ed25519_verify(pk_bytes[0..32], msg_bytes, sig_bytes[0..64])
+    let pq_ok = mldsa65_verify(
+        pk_bytes[32..BSF2_PUBKEY_BYTES],
+        msg_bytes,
+        sig_bytes[64..BSF2_SIG_BYTES],
+        std.bytes.of_str(BSF2_DOMAIN_CTX),
+    )
+    if !ed_ok || !pq_ok {
+        return LicenseVerdict { valid: false, code: "E_LICENSE_SIGNATURE" }
+    }
+    evaluate_verified_claims(parts[1], now_unix_s, required_feature, expected_org_id)
+}
+
+/// Prefix-routing offline license verifier accepting both `BSF2.` (hybrid `Ed25519 + ML-DSA-65`)
+/// and `BSF1.` (`Ed25519`), while forbidding key-size downgrade (`BSF1` cannot pass under a `1,984 B` `BSF2` key).
+pub fn verify_license(
+    license_str: str,
+    public_key: str,
+    now_unix_s: i64,
+    required_feature: str = "",
+    expected_org_id: str = "",
+) -> LicenseVerdict {
+    let trimmed = license_str.trim()
+    if trimmed.starts_with("BSF2.") {
+        return verify_bsf2_license(trimmed, public_key, now_unix_s, required_feature, expected_org_id)
+    }
+    if trimmed.starts_with("BSF1.") {
+        return verify_bsf1_license(trimmed, public_key, now_unix_s, required_feature, expected_org_id)
+    }
+    LicenseVerdict { valid: false, code: "E_LICENSE_FORMAT" }
+}
+
+/// Derive a `1,984`-byte (`32 B` Ed25519 || `1,952 B` ML-DSA-65) hybrid public key.
+pub fn hybrid_public_key(ed_seed32: [u8], pq_seed32: [u8]) -> Option<Vec<u8>> {
+    let ed_pk = ed25519_public_key(ed_seed32)?
+    let pq_pk = mldsa65_public_key(pq_seed32)?
+    let out = Vec.with_capacity<u8>(BSF2_PUBKEY_BYTES)
+    out.push_bytes(ed_pk)
+    out.push_bytes(pq_pk)
+    .Some(out)
+}
+
 /// Deterministic offline helper for minting `BSF1.<payload_b64url>.<sig_b64url>` test vectors.
 pub fn sign_bsf1_license(claims: LicenseClaims, seed32: [u8]) -> Option<str> {
     let payload_json = std.json.encode(claims)
@@ -175,4 +276,74 @@ pub fn sign_bsf1_license(claims: LicenseClaims, seed32: [u8]) -> Option<str> {
     let sig = ed25519_sign(seed32, std.bytes.of_str(signing_input))?
     let sig_b64 = std.enc.base64_str(sig, .UrlNoPad)
     .Some("$signing_input.$sig_b64")
+}
+
+/// Deterministic offline helper for minting hybrid `BSF2.<payload_b64url>.<sig_b64url>` Pro keys.
+pub fn sign_bsf2_license(claims: LicenseClaims, ed_seed32: [u8], pq_seed32: [u8]) -> Option<str> {
+    let payload_json = std.json.encode(claims)
+    let payload_b64 = std.enc.base64_str(std.bytes.of_str(payload_json), .UrlNoPad)
+    let signing_input = "$BSF2_PREFIX.$payload_b64"
+    let msg_bytes = std.bytes.of_str(signing_input)
+    let ed_sig = ed25519_sign(ed_seed32, msg_bytes)?
+    let pq_sig = mldsa65_sign(pq_seed32, msg_bytes, std.bytes.of_str(BSF2_DOMAIN_CTX))?
+    let combined = Vec.with_capacity<u8>(BSF2_SIG_BYTES)
+    combined.push_bytes(ed_sig)
+    combined.push_bytes(pq_sig)
+    let sig_b64 = std.enc.base64_str(combined, .UrlNoPad)
+    .Some("$signing_input.$sig_b64")
+}
+
+priv fn manifest_ed25519_message(manifest: [u8]) -> Vec<u8> {
+    let domain = std.bytes.of_str(MANIFEST_DOMAIN_CTX)
+    let buf = Vec.with_capacity<u8>(domain.len() + 1 + manifest.len())
+    buf.push_bytes(domain)
+    buf.push(0u8)
+    buf.push_bytes(manifest)
+    buf
+}
+
+/// Deterministic detached hybrid `Ed25519 + ML-DSA-65` (`3,373 B`) signer for release manifests (`SHA256SUMS.txt`).
+pub fn sign_manifest_hybrid(manifest: [u8], ed_seed32: [u8], pq_seed32: [u8]) -> Option<Vec<u8>> {
+    let ed_msg = manifest_ed25519_message(manifest)
+    let ed_sig = ed25519_sign(ed_seed32, ed_msg)?
+    let pq_sig = mldsa65_sign(pq_seed32, manifest, std.bytes.of_str(MANIFEST_DOMAIN_CTX))?
+    let out = Vec.with_capacity<u8>(BSF2_SIG_BYTES)
+    out.push_bytes(ed_sig)
+    out.push_bytes(pq_sig)
+    .Some(out)
+}
+
+/// Verify a detached `3,373`-byte hybrid `Ed25519 + ML-DSA-65` signature (`SHA256SUMS.txt.sig`)
+/// against a `1,984`-byte hybrid public key. Both halves must pass under `"bsf-release-manifest-v1"`.
+pub fn verify_manifest_hybrid(manifest: [u8], hybrid_sig: [u8], hybrid_pubkey: [u8]) -> bool {
+    if hybrid_sig.len() != BSF2_SIG_BYTES || hybrid_pubkey.len() != BSF2_PUBKEY_BYTES {
+        return false
+    }
+    let ed_msg = manifest_ed25519_message(manifest)
+    let ed_ok = ed25519_verify(hybrid_pubkey[0..32], ed_msg, hybrid_sig[0..64])
+    let pq_ok = mldsa65_verify(
+        hybrid_pubkey[32..BSF2_PUBKEY_BYTES],
+        manifest,
+        hybrid_sig[64..BSF2_SIG_BYTES],
+        std.bytes.of_str(MANIFEST_DOMAIN_CTX),
+    )
+    ed_ok && pq_ok
+}
+
+/// Convenience wrapper decoding hex, `base64url`, or standard `base64` `.sig` and public-key strings.
+pub fn verify_manifest_hybrid_encoded(
+    manifest: [u8],
+    sig_encoded: str,
+    pubkey_encoded: str,
+) -> ManifestVerdict {
+    let .Some(pk_bytes) = decode_exact_bytes(pubkey_encoded, BSF2_PUBKEY_BYTES) else {
+        return ManifestVerdict { valid: false, code: "E_MANIFEST_PUBKEY" }
+    }
+    let .Some(sig_bytes) = decode_exact_bytes(sig_encoded, BSF2_SIG_BYTES) else {
+        return ManifestVerdict { valid: false, code: "E_MANIFEST_SIGNATURE" }
+    }
+    if !verify_manifest_hybrid(manifest, sig_bytes, pk_bytes) {
+        return ManifestVerdict { valid: false, code: "E_MANIFEST_SIGNATURE" }
+    }
+    ManifestVerdict { valid: true, code: "OK" }
 }
