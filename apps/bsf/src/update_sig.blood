@@ -1,0 +1,374 @@
+namespace bsf
+
+// Compiled-in hybrid `Ed25519 + ML-DSA-65` (`1,984 B`) release public key.
+// Empty during the `bsf-v0.3.0` unsigned transition; once `BSF_RELEASE_SIGNING_SECRET`
+// is minted offline, set this constant (or pass `--pubkey` / `BSF_RELEASE_PUBKEY`) to
+// enforce detached `SHA256SUMS.txt.sig` across every subsequent release by default.
+priv const PINNED_RELEASE_HYBRID_PUBKEY: str = ""
+
+const MAX_SIG_BYTES: u64 = 16_384
+priv const HYBRID_SEED_BYTES: u64 = 64
+priv const SECRET_STDIN_CAP: u64 = 512
+
+struct ReleaseSigPolicy {
+    pubkey: str,
+    require_sig: bool,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct DerivedPubkeyOut {
+    status: str,
+    algorithm: str,
+    public_key_bytes: u64,
+    public_key: str,
+    public_key_url_safe: str,
+    fingerprint: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct SignedManifestOut {
+    status: str,
+    algorithm: str,
+    manifest: str,
+    signature_file: str,
+    signature_bytes: u64,
+    fingerprint: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct VerifiedManifestOut {
+    status: str,
+    algorithm: str,
+    manifest: str,
+    signature_file: str,
+    fingerprint: str,
+}
+
+fn is_offline_update_mode(call: wug_cli.Invocation) -> bool {
+    call.switches.contains("--derive-pubkey")
+        || call.options.contains("--sign-manifest")
+        || call.options.contains("--verify-manifest")
+}
+
+priv fn env_flag_truthy(name: str) -> bool needs { std.sys.Env } {
+    let v = std.text.ascii_lower_str((std.sys.Env.var(name) ?? "").trim())
+    v == "1" || v == "true" || v == "yes"
+}
+
+fn resolve_release_sig_policy(call: wug_cli.Invocation) -> Result<ReleaseSigPolicy, Reply>
+    needs { std.sys.Env }
+{
+    if call.switches.contains("--secret-stdin") || call.options.contains("--sig") || call.options.contains("--out") {
+        return .Err(custom_failure(.Usage, .None, .None, "E_UPDATE_USAGE",
+            "--secret-stdin, --sig, and --out are valid only with --derive-pubkey, --sign-manifest, or --verify-manifest"))
+    }
+    let cli_pk = (call.options.lookup("--pubkey") ?? "").trim().clone()
+    let env_pk = (std.sys.Env.var("BSF_RELEASE_PUBKEY") ?? "").trim().clone()
+    let pubkey = if !cli_pk.is_empty() {
+        cli_pk
+    } else if !env_pk.is_empty() {
+        env_pk
+    } else {
+        PINNED_RELEASE_HYBRID_PUBKEY.trim().clone()
+    }
+    let require_sig = call.switches.contains("--require-sig")
+        || env_flag_truthy("BSF_REQUIRE_RELEASE_SIG")
+        || !pubkey.is_empty()
+    if require_sig && pubkey.is_empty() {
+        return .Err(custom_failure(.Safety, .None, .None, "E_SIGNATURE_PUBKEY_MISSING",
+            "release signature verification requested, but no hybrid public key is configured (pass --pubkey or set BSF_RELEASE_PUBKEY)"))
+    }
+    if !pubkey.is_empty() {
+        if bsf_engine.decode_exact_bytes(pubkey, bsf_engine.BSF2_PUBKEY_BYTES).is_none() {
+            return .Err(custom_failure(.Safety, .None, .None, "E_SIGNATURE_PUBKEY",
+                "invalid hybrid public key: expected 1,984 bytes (32B Ed25519 || 1,952B ML-DSA-65) in base64, base64url, or hex"))
+        }
+    }
+    .Ok(ReleaseSigPolicy { pubkey, require_sig })
+}
+
+fn verify_release_sums_signature(
+    sums_bytes: [u8],
+    sig_opt: Option<Vec<u8>>,
+    policy: ReleaseSigPolicy,
+    target_ver: str,
+) -> Result<bool, Reply> {
+    if !policy.pubkey.is_empty() {
+        let .Some(sig_bytes) = sig_opt else {
+            return .Err(custom_failure(.Safety, .None, .None, "E_SIGNATURE_MISSING",
+                "detached hybrid signature SHA256SUMS.txt.sig missing for bsf-v$target_ver"))
+        }
+        let .Ok(sig_text) = try std.text.from_utf8(sig_bytes) else {
+            return .Err(custom_failure(.Safety, .None, .None, "E_SIGNATURE_INVALID",
+                "SHA256SUMS.txt.sig contained invalid UTF-8"))
+        }
+        let verdict = bsf_engine.verify_manifest_hybrid_encoded(sums_bytes, sig_text, policy.pubkey)
+        if !verdict.valid {
+            return .Err(custom_failure(.Safety, .None, .None, "E_SIGNATURE_INVALID",
+                "hybrid Ed25519 + ML-DSA-65 verification failed for SHA256SUMS.txt"))
+        }
+        return .Ok(true)
+    }
+    if policy.require_sig {
+        return .Err(custom_failure(.Safety, .None, .None, "E_SIGNATURE_PUBKEY_MISSING",
+            "release signature verification required, but no hybrid public key is configured"))
+    }
+    if sig_opt is .Some(sig_bytes) {
+        let .Ok(sig_text) = try std.text.from_utf8(sig_bytes) else {
+            return .Err(custom_failure(.Safety, .None, .None, "E_SIGNATURE_INVALID",
+                "SHA256SUMS.txt.sig contained invalid UTF-8"))
+        }
+        if bsf_engine.decode_exact_bytes(sig_text, bsf_engine.BSF2_SIG_BYTES).is_none() {
+            return .Err(custom_failure(.Safety, .None, .None, "E_SIGNATURE_INVALID",
+                "SHA256SUMS.txt.sig is not a valid 3,373-byte hybrid signature"))
+        }
+    }
+    .Ok(false)
+}
+
+fn parse_semver_triple(ver: str) -> Option<(u64, u64, u64)> {
+    let parts = ver.split(".")
+    if parts.len() != 3 { return .None }
+    for part in parts {
+        if part.is_empty() || part.len() > 9 { return .None }
+        for i in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return .None }
+        }
+    }
+    let major_opt: Option<u64> = try std.num.parse_u64(parts[0])
+    let minor_opt: Option<u64> = try std.num.parse_u64(parts[1])
+    let patch_opt: Option<u64> = try std.num.parse_u64(parts[2])
+    .Some((major_opt?, minor_opt?, patch_opt?))
+}
+
+fn semver_cmp(a: (u64, u64, u64), b: (u64, u64, u64)) -> i32 {
+    if a.0 != b.0 { return if a.0 > b.0 { 1 } else { -1 } }
+    if a.1 != b.1 { return if a.1 > b.1 { 1 } else { -1 } }
+    if a.2 != b.2 { return if a.2 > b.2 { 1 } else { -1 } }
+    0
+}
+
+fn normalize_requested_version(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    let stripped = if trimmed.starts_with("bsf-v") {
+        trimmed[5..trimmed.len()].clone()
+    } else if trimmed.starts_with("v") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    let (maj, min, pat) = parse_semver_triple(stripped)?
+    .Some("$maj.$min.$pat")
+}
+
+fn lookup_sha256_entry(sums_text: str, asset_name: str) -> Option<str> {
+    for raw_line in sums_text.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line.len() < 66 { continue }
+        let hash_part = line[0..64]
+        let valid_hex = for i in 0..64 {
+            if std.enc.hex_nibble(hash_part.byte(i)).is_none() {
+                break false
+            }
+        } else {
+            true
+        }
+        if !valid_hex { continue }
+        let sep_char = line.byte(64)
+        if sep_char != ' ' && sep_char != '\t' { continue }
+        let rest = line[65..line.len()].trim()
+        let cleaned = if rest.starts_with("*") { rest[1..rest.len()].trim().clone() } else { rest.clone() }
+        let name = if cleaned.starts_with("./") { cleaned[2..cleaned.len()].clone() } else { cleaned }
+        if name == asset_name {
+            let owned_hash = hash_part.clone()
+            return .Some(std.text.ascii_lower_str(owned_hash))
+        }
+    }
+    .None
+}
+
+priv fn read_signing_seed64(from_stdin: bool) -> Result<Vec<u8>, Reply>
+    needs { std.sys.Env, std.sys.Stdio }
+{
+    let raw_secret = if from_stdin {
+        let buf = std.bytes.Bytes.with_capacity(SECRET_STDIN_CAP)
+        loop {
+            let rem = SECRET_STDIN_CAP - buf.len()
+            if rem == 0 { break }
+            let n = std.sys.Stdio.read_in_max(mut buf, rem) catch {
+                _ => {
+                    buf.zeroize()
+                    return .Err(custom_failure(.Auth, .None, .None, "E_SIGNING_SECRET_READ",
+                        "failed reading hybrid signing seed from stdin"))
+                }
+            }
+            if n == 0 { break }
+        }
+        let s = buf.to_str_range(0, buf.len()) ?? ""
+        buf.zeroize()
+        move s
+    } else {
+        std.sys.Env.var("BSF_RELEASE_SIGNING_SECRET") ?? ""
+    }
+    let trimmed = raw_secret.trim().clone()
+    raw_secret.zeroize()
+    if trimmed.is_empty() {
+        trimmed.zeroize()
+        return .Err(custom_failure(.Auth, .None, .None, "E_SIGNING_SECRET_MISSING",
+            "hybrid release signing seed missing: pass --secret-stdin or set BSF_RELEASE_SIGNING_SECRET"))
+    }
+    let decoded = bsf_engine.decode_exact_bytes(trimmed, HYBRID_SEED_BYTES)
+    trimmed.zeroize()
+    let .Some(seed64) = decoded else {
+        return .Err(custom_failure(.Usage, .None, .None, "E_SIGNING_SECRET_FORMAT",
+            "invalid hybrid signing seed: expected 64 bytes (32B Ed25519 || 32B ML-DSA-65) in hex or base64"))
+    }
+    .Ok(seed64)
+}
+
+priv fn pubkey_fingerprint(pk_bytes: [u8]) -> str {
+    "sha256:${std.enc.hex_32(std.crypto.sha256(pk_bytes))}"
+}
+
+fn update_offline_command(call: wug_cli.Invocation) -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let derive_pk = call.switches.contains("--derive-pubkey")
+    let sign_opt = call.options.lookup("--sign-manifest")
+    let verify_opt = call.options.lookup("--verify-manifest")
+    let mode_count = (if derive_pk { 1u64 } else { 0u64 })
+        + (if sign_opt.is_some() { 1u64 } else { 0u64 })
+        + (if verify_opt.is_some() { 1u64 } else { 0u64 })
+    if mode_count != 1 {
+        return custom_failure(.Usage, .None, .None, "E_UPDATE_USAGE",
+            "choose exactly one offline mode: --derive-pubkey, --sign-manifest <path>, or --verify-manifest <path>")
+    }
+
+    if derive_pk {
+        let seed64 = match read_signing_seed64(call.switches.contains("--secret-stdin")) {
+            .Ok(s) => move s,
+            .Err(err) => return err,
+        }
+        defer seed64.zeroize()
+        let .Some(pk_bytes) = bsf_engine.hybrid_public_key(seed64[0..32], seed64[32..64]) else {
+            return custom_failure(.Unknown, .None, .None, "E_KEY_DERIVE_FAILED",
+                "failed deriving hybrid Ed25519 + ML-DSA-65 public key")
+        }
+        let out = DerivedPubkeyOut {
+            status: "derived",
+            algorithm: "Ed25519+ML-DSA-65",
+            public_key_bytes: pk_bytes.len(),
+            public_key: std.enc.base64_str(pk_bytes, .Standard),
+            public_key_url_safe: std.enc.base64_str(pk_bytes, .UrlNoPad),
+            fingerprint: pubkey_fingerprint(pk_bytes),
+        }
+        return success_none(std.json.Value.parse(std.json.encode(out)) ?? .Null, .{ rows: 1 })
+    }
+
+    if sign_opt is .Some(manifest_path) {
+        if manifest_path.trim().is_empty() {
+            return custom_failure(.Usage, .None, .None, "E_UPDATE_USAGE", "manifest path cannot be empty")
+        }
+        let seed64 = match read_signing_seed64(call.switches.contains("--secret-stdin")) {
+            .Ok(s) => move s,
+            .Err(err) => return err,
+        }
+        defer seed64.zeroize()
+        let .Ok(st) = try std.sys.Fs.stat(manifest_path) else {
+            return custom_failure(.NotFound, .None, .None, "E_MANIFEST_NOT_FOUND",
+                "manifest file '$manifest_path' not found", .Some(manifest_path.clone()))
+        }
+        if st.len == 0 || st.len > 65_536 {
+            return custom_failure(.Validation, .None, .None, "E_MANIFEST_SIZE",
+                "manifest file '$manifest_path' must be between 1 and 65,536 bytes", .Some(manifest_path.clone()))
+        }
+        let .Some(manifest_bytes) = (try std.sys.Fs.read(manifest_path)).ok() else {
+            return custom_failure(.NotFound, .None, .None, "E_MANIFEST_READ",
+                "failed reading manifest '$manifest_path'", .Some(manifest_path.clone()))
+        }
+        let .Some(pk_bytes) = bsf_engine.hybrid_public_key(seed64[0..32], seed64[32..64]) else {
+            return custom_failure(.Unknown, .None, .None, "E_KEY_DERIVE_FAILED",
+                "failed deriving hybrid public key")
+        }
+        let .Some(sig_bytes) = bsf_engine.sign_manifest_hybrid(manifest_bytes, seed64[0..32], seed64[32..64]) else {
+            return custom_failure(.Unknown, .None, .None, "E_SIGN_FAILED",
+                "failed signing manifest with hybrid Ed25519 + ML-DSA-65")
+        }
+        if !bsf_engine.verify_manifest_hybrid(manifest_bytes, sig_bytes, pk_bytes) {
+            return custom_failure(.Safety, .None, .None, "E_SIGN_SELF_CHECK",
+                "in-memory hybrid signature self-verification failed")
+        }
+        let sig_path = match call.options.lookup("--out") {
+            .Some(p) => if p.trim().is_empty() { "${manifest_path}.sig" } else { p.clone() },
+            .None => "${manifest_path}.sig",
+        }
+        let encoded_line = "${std.enc.base64_str(sig_bytes, .Standard)}\n"
+        if (try std.sys.Fs.write_durable(sig_path, std.bytes.of_str(encoded_line), .Stable)).is_err() {
+            return custom_failure(.Unknown, .None, .None, "E_SIGNATURE_WRITE",
+                "failed writing detached signature '$sig_path'", .Some(sig_path))
+        }
+        let out = SignedManifestOut {
+            status: "signed",
+            algorithm: "Ed25519+ML-DSA-65",
+            manifest: manifest_path.clone(),
+            signature_file: sig_path,
+            signature_bytes: sig_bytes.len(),
+            fingerprint: pubkey_fingerprint(pk_bytes),
+        }
+        return success_none(std.json.Value.parse(std.json.encode(out)) ?? .Null, .{ rows: 1 })
+    }
+
+    let manifest_path = verify_opt ?? ""
+    if manifest_path.trim().is_empty() {
+        return custom_failure(.Usage, .None, .None, "E_UPDATE_USAGE", "manifest path cannot be empty")
+    }
+    let sig_path = match call.options.lookup("--sig") {
+        .Some(p) => if p.trim().is_empty() { "${manifest_path}.sig" } else { p.clone() },
+        .None => "${manifest_path}.sig",
+    }
+    let cli_pk = (call.options.lookup("--pubkey") ?? "").trim().clone()
+    let env_pk = (std.sys.Env.var("BSF_RELEASE_PUBKEY") ?? "").trim().clone()
+    let pubkey = if !cli_pk.is_empty() {
+        cli_pk
+    } else if !env_pk.is_empty() {
+        env_pk
+    } else {
+        PINNED_RELEASE_HYBRID_PUBKEY.trim().clone()
+    }
+    if pubkey.is_empty() {
+        return custom_failure(.Safety, .None, .None, "E_SIGNATURE_PUBKEY_MISSING",
+            "no hybrid public key configured (pass --pubkey or set BSF_RELEASE_PUBKEY)")
+    }
+    let .Some(pk_bytes) = bsf_engine.decode_exact_bytes(pubkey, bsf_engine.BSF2_PUBKEY_BYTES) else {
+        return custom_failure(.Safety, .None, .None, "E_SIGNATURE_PUBKEY",
+            "invalid hybrid public key: expected 1,984 bytes in base64, base64url, or hex")
+    }
+    let .Ok(manifest_bytes) = try std.sys.Fs.read(manifest_path) else {
+        return custom_failure(.NotFound, .None, .None, "E_MANIFEST_NOT_FOUND",
+            "manifest file '$manifest_path' not found", .Some(manifest_path))
+    }
+    let .Ok(sig_bytes) = try std.sys.Fs.read(sig_path) else {
+        return custom_failure(.NotFound, .None, .None, "E_SIGNATURE_MISSING",
+            "signature file '$sig_path' not found", .Some(sig_path))
+    }
+    let .Ok(sig_text) = try std.text.from_utf8(sig_bytes) else {
+        return custom_failure(.Safety, .None, .None, "E_SIGNATURE_INVALID",
+            "signature file '$sig_path' contained invalid UTF-8", .Some(sig_path))
+    }
+    let verdict = bsf_engine.verify_manifest_hybrid_encoded(manifest_bytes, sig_text, pubkey)
+    if !verdict.valid {
+        return custom_failure(.Safety, .None, .None, "E_SIGNATURE_INVALID",
+            "hybrid Ed25519 + ML-DSA-65 verification failed for '$manifest_path'", .Some(sig_path))
+    }
+    let out = VerifiedManifestOut {
+        status: "verified",
+        algorithm: "Ed25519+ML-DSA-65",
+        manifest: manifest_path,
+        signature_file: sig_path,
+        fingerprint: pubkey_fingerprint(pk_bytes),
+    }
+    success_none(std.json.Value.parse(std.json.encode(out)) ?? .Null, .{ rows: 1 })
+}

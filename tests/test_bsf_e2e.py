@@ -1044,6 +1044,172 @@ def test_bsf_update_and_self_update_e2e(host, tmp_path):
     assert ver_after.stdout.strip() == "bsf 0.3.0"
 
 
+def test_bsf_update_hybrid_mldsa65_signature_loopback_e2e(host, tmp_path):
+    import base64
+    import hashlib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import shutil
+    import threading
+
+    root, env = host
+    exe_name = "bsf.exe" if os.name == "nt" else "bsf"
+    bsf_src = Path(BSF)
+    standalone_dir = tmp_path / "standalone_pqc"
+    standalone_dir.mkdir()
+    standalone_bin = standalone_dir / exe_name
+    shutil.copy2(bsf_src, standalone_bin)
+
+    # Guardrail: signing seeds in argv are rejected before parsing
+    argv_leak = subprocess.run(
+        [str(standalone_bin), "update", "--signing-secret", "00"],
+        cwd=root, env=env, text=True, capture_output=True, timeout=30,
+    )
+    assert argv_leak.returncode == 2
+    assert json.loads(argv_leak.stdout)["error"]["code"] == "E_SECRET_IN_ARGV"
+
+    # Derive 1,984 B hybrid (Ed25519 + ML-DSA-65) public key from synthetic 64 B seed over stdin
+    seed_hex = bytes(range(1, 65)).hex()
+    derive_run = subprocess.run(
+        [str(standalone_bin), "update", "--derive-pubkey", "--secret-stdin"],
+        cwd=root, env=env, input=seed_hex + "\n", text=True, capture_output=True, timeout=30, check=True,
+    )
+    assert derive_run.stderr == "" and seed_hex not in derive_run.stdout
+    derived = json.loads(derive_run.stdout)["data"]
+    assert derived["algorithm"] == "Ed25519+ML-DSA-65"
+    assert derived["publicKeyBytes"] == 1984
+    pubkey_b64 = derived["publicKey"]
+
+    check_run = subprocess.run(
+        [str(standalone_bin), "update", "--check"],
+        cwd=root, env=env, text=True, capture_output=True, timeout=30, check=True,
+    )
+    platform_target = json.loads(check_run.stdout)["data"]["platform"]
+    ext = "zip" if platform_target == "windows-x64" else "tar.gz"
+    asset_name = f"bsf-99.2.0-{platform_target}.{ext}"
+    archive_bytes = _package_bsf_archive(bsf_src, platform_target == "windows-x64")
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+
+    sums_file = tmp_path / "SHA256SUMS.txt"
+    sig_file = tmp_path / "SHA256SUMS.txt.sig"
+    sums_valid = f"{archive_sha}  {asset_name}\n".encode("utf-8")
+    sums_file.write_bytes(sums_valid)
+
+    sign_run = subprocess.run(
+        [str(standalone_bin), "update", "--sign-manifest", str(sums_file), "--out", str(sig_file), "--secret-stdin"],
+        cwd=root, env=env, input=seed_hex + "\n", text=True, capture_output=True, timeout=30, check=True,
+    )
+    assert sign_run.stderr == "" and seed_hex not in sign_run.stdout
+    signed_meta = json.loads(sign_run.stdout)["data"]
+    assert signed_meta["signatureBytes"] == 3373
+    valid_sig_raw = base64.b64decode(sig_file.read_text(encoding="utf-8").strip())
+    assert len(valid_sig_raw) == 3373
+
+    releases_body = json.dumps([
+        {"tag_name": "bsf-v99.2.0", "draft": False, "prerelease": False},
+    ]).encode("utf-8")
+    state = {
+        "sums_bytes": sums_valid,
+        "sig_bytes": None,
+        "archive_fetches": 0,
+    }
+
+    class LoopbackReleaseHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/releases":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(releases_body)
+                return
+            if self.path == "/SHA256SUMS.txt":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(state["sums_bytes"])
+                return
+            if self.path == "/SHA256SUMS.txt.sig":
+                if state["sig_bytes"] is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(state["sig_bytes"])
+                return
+            if self.path == f"/{asset_name}":
+                state["archive_fetches"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.end_headers()
+                self.wfile.write(archive_bytes)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LoopbackReleaseHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        pqc_env = dict(
+            env,
+            BSF_TEST_LOOPBACK_URL=f"http://127.0.0.1:{port}",
+            BSF_RELEASE_PUBKEY=pubkey_b64,
+        )
+
+        # 1. Missing SHA256SUMS.txt.sig (404) fails closed when hybrid pubkey is configured
+        missing_run = subprocess.run([str(standalone_bin), "update"], cwd=root, env=pqc_env, text=True, capture_output=True, timeout=60)
+        assert missing_run.returncode == 4
+        assert json.loads(missing_run.stdout)["error"]["code"] == "E_SIGNATURE_MISSING"
+        assert state["archive_fetches"] == 0
+
+        # 2. 1-bit flip in ML-DSA-65 half (leaving Ed25519 half valid) fails closed before archive fetch
+        tampered_mldsa = bytearray(valid_sig_raw)
+        tampered_mldsa[64 + 333] ^= 0x01
+        state["sig_bytes"] = base64.b64encode(bytes(tampered_mldsa)) + b"\n"
+        bad_pq = subprocess.run([str(standalone_bin), "update"], cwd=root, env=pqc_env, text=True, capture_output=True, timeout=60)
+        assert bad_pq.returncode == 4
+        assert json.loads(bad_pq.stdout)["error"]["code"] == "E_SIGNATURE_INVALID"
+        assert state["archive_fetches"] == 0
+
+        # 3. 1-bit flip in Ed25519 half (leaving ML-DSA-65 half valid) fails closed before archive fetch
+        tampered_ed = bytearray(valid_sig_raw)
+        tampered_ed[11] ^= 0x01
+        state["sig_bytes"] = base64.b64encode(bytes(tampered_ed)) + b"\n"
+        bad_ed = subprocess.run([str(standalone_bin), "update"], cwd=root, env=pqc_env, text=True, capture_output=True, timeout=60)
+        assert bad_ed.returncode == 4
+        assert json.loads(bad_ed.stdout)["error"]["code"] == "E_SIGNATURE_INVALID"
+        assert state["archive_fetches"] == 0
+
+        # 4. Tampered SHA256SUMS.txt against genuine signature fails closed before archive fetch
+        state["sig_bytes"] = base64.b64encode(valid_sig_raw) + b"\n"
+        state["sums_bytes"] = sums_valid + f"{'a' * 64}  bsf-extra.zip\n".encode("utf-8")
+        bad_sums = subprocess.run([str(standalone_bin), "update"], cwd=root, env=pqc_env, text=True, capture_output=True, timeout=60)
+        assert bad_sums.returncode == 4
+        assert json.loads(bad_sums.stdout)["error"]["code"] == "E_SIGNATURE_INVALID"
+        assert state["archive_fetches"] == 0
+
+        # 5. Valid hybrid Ed25519 + ML-DSA-65 signature + valid SHA256SUMS.txt succeeds and swaps binary
+        state["sums_bytes"] = sums_valid
+        ok_run = subprocess.run([str(standalone_bin), "update", "--require-sig"], cwd=root, env=pqc_env, text=True, capture_output=True, timeout=60, check=True)
+        ok_data = json.loads(ok_run.stdout)["data"]
+        assert ok_data["status"] == "updated"
+        assert ok_data["updated"] is True
+        assert ok_data["signatureVerified"] is True
+        assert ok_data["sha256"] == archive_sha
+        assert state["archive_fetches"] == 1
+
+        ver_check = subprocess.run([str(standalone_bin), "--version"], capture_output=True, text=True, timeout=30, check=True)
+        assert ver_check.stdout.strip() == "bsf 0.3.0"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 def test_installers_loopback_e2e(tmp_path):
     import hashlib
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

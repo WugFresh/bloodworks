@@ -125,6 +125,11 @@ pub fn main() -> u8
         .Run(inv) => move inv,
     }
     if call.spec.name == "help" { return help().emit(call.format())? }
+    if call.spec.name == "update" && is_offline_update_mode(call) {
+        return provide { std.sys.Host } {
+            update_offline_command(call).emit(call.format())?
+        }
+    }
     if call.spec.name == "init" || call.spec.name == "intents"
         || (call.spec.name == "doctor" && !call.switches.contains("--probe")) {
         return provide { std.sys.Host } {

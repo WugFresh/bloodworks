@@ -258,12 +258,38 @@ def main():
             sys.exit(0)
 
         trace(f"github:{url.netloc}{url.path}")
+        if loopback_base := os.getenv("BSF_TEST_LOOPBACK_URL"):
+            import urllib.error
+            import urllib.request
+
+            if url.netloc == "api.github.com" and url.path == "/repos/WugFresh/bloodworks/releases":
+                with urllib.request.urlopen(f"{loopback_base}/releases", timeout=10) as resp:
+                    respond_update(resp.read(), resp.status)
+            if url.netloc == "github.com" and "/releases/download/bsf-v" in url.path:
+                leaf = url.path.rsplit("/", 1)[-1]
+                cdn_host = "release-assets.githubusercontent.com" if leaf.startswith("SHA256SUMS.txt") else "objects.githubusercontent.com"
+                respond_update(b"", 302, f"https://{cdn_host}/loopback/{leaf}")
+            if url.netloc in ("release-assets.githubusercontent.com", "objects.githubusercontent.com") and url.path.startswith("/loopback/"):
+                leaf = url.path.removeprefix("/loopback/")
+                try:
+                    with urllib.request.urlopen(f"{loopback_base}/{leaf}", timeout=10) as resp:
+                        respond_update(resp.read(), resp.status)
+                except urllib.error.HTTPError as exc:
+                    respond_update(exc.read(), exc.code)
+            respond_update(b"{}", 404)
+
         if url.netloc == "api.github.com" and url.path == "/repos/WugFresh/bloodworks/releases":
             releases = [
                 dict(tag_name="otherapp-v99.9.9", draft=False, prerelease=False),
                 dict(tag_name="bsf-v99.1.0", draft=False, prerelease=False),
             ]
             respond_update(json.dumps(releases).encode("utf-8"), 200)
+        if url.netloc == "github.com" and url.path.endswith("/SHA256SUMS.txt.sig"):
+            if Path("mock_sums.sig").is_file():
+                respond_update(b"", 302, "https://release-assets.githubusercontent.com/mock-sums-sig")
+            respond_update(b"Not Found", 404)
+        if url.netloc == "release-assets.githubusercontent.com" and url.path == "/mock-sums-sig":
+            respond_update(Path("mock_sums.sig").read_bytes(), 200)
         if url.netloc == "github.com" and url.path.endswith("/SHA256SUMS.txt"):
             if mode == "update-evil-redirect":
                 respond_update(b"", 302, "https://evil.example/SHA256SUMS.txt")
