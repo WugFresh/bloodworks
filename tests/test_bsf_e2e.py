@@ -951,3 +951,263 @@ def test_v030_native_reports_factmap_10x_compaction_and_authoring_urls(host):
     created = invoke(host, "report", "create", "--type", "Opportunities", "--name", "Stage Summary", "--columns", "Opportunity.Name,Opportunity.Amount", "--group-by", "Opportunity.StageName", "--private")["data"]
     assert created["url"] == f"{ORIGIN}/lightning/r/Report/00O000000000099AAA/view"
 
+
+def _package_bsf_archive(bsf_bin: Path, is_windows: bool) -> bytes:
+    import io
+    import tarfile
+    import zipfile
+
+    repo_root = Path(__file__).resolve().parents[1]
+    buf = io.BytesIO()
+    if is_windows:
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(bsf_bin, "bsf.exe")
+            for notice in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):
+                zf.write(repo_root / notice, notice)
+        return buf.getvalue()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        info = tarfile.TarInfo(name="bsf")
+        raw = bsf_bin.read_bytes()
+        info.size = len(raw)
+        info.mode = 0o755
+        tf.addfile(info, io.BytesIO(raw))
+        for notice in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):
+            npath = repo_root / notice
+            nraw = npath.read_bytes()
+            ninfo = tarfile.TarInfo(name=notice)
+            ninfo.size = len(nraw)
+            ninfo.mode = 0o644
+            tf.addfile(ninfo, io.BytesIO(nraw))
+    return buf.getvalue()
+
+
+def test_bsf_update_and_self_update_e2e(host, tmp_path):
+    import hashlib
+    import shutil
+
+    root, env = host
+    exe_name = "bsf.exe" if os.name == "nt" else "bsf"
+    bsf_src = Path(BSF)
+
+    # 1. Package-manager guard refuses in-place clobber before touching network
+    managed_dir = tmp_path / "scoop" / "apps" / "bsf" / "current"
+    managed_dir.mkdir(parents=True)
+    managed_bin = managed_dir / exe_name
+    shutil.copy2(bsf_src, managed_bin)
+    managed_run = subprocess.run([str(managed_bin), "update"], cwd=root, env=env, text=True, capture_output=True, timeout=60)
+    assert managed_run.returncode == 2
+    managed_err = json.loads(managed_run.stdout)["error"]
+    assert managed_err["code"] == "E_MANAGED_INSTALL"
+    assert "scoop update bsf" in managed_err["next"]
+
+    # 2. Standalone install: bsf update --check + bsf self-update + tamper rejection
+    standalone_dir = tmp_path / "standalone"
+    standalone_dir.mkdir()
+    standalone_bin = standalone_dir / exe_name
+    shutil.copy2(bsf_src, standalone_bin)
+
+    check_run = subprocess.run([str(standalone_bin), "update", "--check"], cwd=root, env=env, text=True, capture_output=True, timeout=60, check=True)
+    check_data = json.loads(check_run.stdout)["data"]
+    assert check_data["status"] == "update_available"
+    assert check_data["currentVersion"] == "0.3.0"
+    assert check_data["latestVersion"] == "99.1.0"
+    assert check_data["updated"] is False
+
+    platform_target = check_data["platform"]
+    ext = "zip" if platform_target == "windows-x64" else "tar.gz"
+    asset_name = f"bsf-99.1.0-{platform_target}.{ext}"
+    archive_bytes = _package_bsf_archive(bsf_src, platform_target == "windows-x64")
+    archive_sha = hashlib.sha256(archive_bytes).hexdigest()
+    (root / "mock_archive.bin").write_bytes(archive_bytes)
+
+    # Tampered SHA-256 rejected with E_CHECKSUM_MISMATCH (exit 4)
+    (root / "mock_sums.txt").write_text(f"{'0' * 64}  {asset_name}\n", encoding="utf-8")
+    tamper_run = subprocess.run([str(standalone_bin), "self-update"], cwd=root, env=env, text=True, capture_output=True, timeout=60)
+    assert tamper_run.returncode == 4
+    assert json.loads(tamper_run.stdout)["error"]["code"] == "E_CHECKSUM_MISMATCH"
+
+    # Untrusted redirect target rejected with E_UPDATE_REDIRECT_BLOCKED (exit 4)
+    evil_env = dict(env, FIXTURE="update-evil-redirect")
+    evil_run = subprocess.run([str(standalone_bin), "update"], cwd=root, env=evil_env, text=True, capture_output=True, timeout=60)
+    assert evil_run.returncode == 4
+    assert json.loads(evil_run.stdout)["error"]["code"] == "E_UPDATE_REDIRECT_BLOCKED"
+
+    # Valid SHA-256 completes atomic swap via bsf self-update
+    (root / "mock_sums.txt").write_text(f"{archive_sha}  {asset_name}\n", encoding="utf-8")
+    upd_run = subprocess.run([str(standalone_bin), "self-update"], cwd=root, env=env, text=True, capture_output=True, timeout=60, check=True)
+    upd_data = json.loads(upd_run.stdout)["data"]
+    assert upd_data["status"] == "updated"
+    assert upd_data["updated"] is True
+    assert upd_data["sha256"] == archive_sha
+
+    ver_after = subprocess.run([str(standalone_bin), "--version"], capture_output=True, text=True, timeout=30, check=True)
+    assert ver_after.stdout.strip() == "bsf 0.3.0"
+
+
+def test_installers_loopback_e2e(tmp_path):
+    import hashlib
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import shutil
+    import threading
+
+    repo_root = Path(__file__).resolve().parents[1]
+    bsf_src = Path(BSF)
+    win_zip = _package_bsf_archive(bsf_src, is_windows=True)
+    if os.name == "nt":
+        sh_stub = tmp_path / "bsf_unix_stub"
+        sh_stub.write_bytes(b"#!/bin/sh\nprintf 'bsf 0.3.0\\n'\n")
+        nix_tgz = _package_bsf_archive(sh_stub, is_windows=False)
+    else:
+        nix_tgz = _package_bsf_archive(bsf_src, is_windows=False)
+    win_sha = hashlib.sha256(win_zip).hexdigest()
+    nix_sha = hashlib.sha256(nix_tgz).hexdigest()
+
+    sums_good = (
+        f"{win_sha}  bsf-0.3.0-windows-x64.zip\n"
+        f"{win_sha}  bsf-windows-x64.zip\n"
+        f"{nix_sha}  bsf-0.3.0-linux-x64.tar.gz\n"
+        f"{nix_sha}  bsf-0.3.0-linux-arm64.tar.gz\n"
+        f"{nix_sha}  bsf-0.3.0-macos-arm64.tar.gz\n"
+    ).encode("utf-8")
+    releases_body = json.dumps([
+        {"tag_name": "otherapp-v9.9.9", "draft": False, "prerelease": False},
+        {"tag_name": "bsf-v9.9.9", "draft": True, "prerelease": False},
+        {"tag_name": "bsf-v0.3.0", "draft": False, "prerelease": False},
+    ]).encode("utf-8")
+
+    state = {"tamper": False}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path.startswith("/releases"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(releases_body)
+                return
+            if self.path.endswith("/SHA256SUMS.txt"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                if state["tamper"]:
+                    self.wfile.write((f"{'f' * 64}  bsf-0.3.0-windows-x64.zip\n" + f"{'f' * 64}  bsf-0.3.0-linux-x64.tar.gz\n").encode("utf-8"))
+                else:
+                    self.wfile.write(sums_good)
+                return
+            if self.path.endswith(".zip"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.end_headers()
+                self.wfile.write(win_zip)
+                return
+            if self.path.endswith(".tar.gz"):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gzip")
+                self.end_headers()
+                self.wfile.write(nix_tgz)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        if os.name == "nt":
+            pwsh = shutil.which("pwsh") or shutil.which("powershell")
+            assert pwsh is not None
+            install_dir = tmp_path / "Bloodforce" / "bin"
+            shadow_dir = tmp_path / "shadow"
+            shadow_dir.mkdir()
+            (shadow_dir / "bsf.cmd").write_text("@echo off\r\necho bsf 0.0.1\r\n", encoding="utf-8")
+
+            base_env = dict(
+                os.environ,
+                BSF_API_URL=f"http://127.0.0.1:{port}/releases",
+                BSF_RELEASE_BASE_URL=f"http://127.0.0.1:{port}/download",
+                BSF_INSTALL_DIR=str(install_dir),
+                BSF_NO_MODIFY_PATH="1",
+                PATH=f"{shadow_dir};{os.environ.get('PATH', '')}",
+            )
+
+            # Tampered checksum must fail closed before writing bsf.exe
+            state["tamper"] = True
+            bad = subprocess.run(
+                [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(repo_root / "ops/install/install.ps1")],
+                env=base_env, text=True, capture_output=True, timeout=60,
+            )
+            assert bad.returncode != 0
+            assert not (install_dir / "bsf.exe").exists()
+
+            # Valid checksum installs, prepends PATH ahead of shadow, warns about shadow, and verifies bsf --version
+            state["tamper"] = False
+            ok = subprocess.run(
+                [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(repo_root / "ops/install/install.ps1")],
+                env=base_env, text=True, capture_output=True, timeout=60,
+            )
+            assert ok.returncode == 0, f"install.ps1 failed: {ok.stdout}\n{ok.stderr}"
+            assert (install_dir / "bsf.exe").is_file()
+            combined = ok.stdout + "\n" + ok.stderr
+            assert "Installed bsf 0.3.0" in combined
+            assert "shadow" in combined.lower()
+
+            git_sh = Path("C:/Program Files/Git/bin/sh.exe")
+            if git_sh.is_file():
+                nix_install_dir = tmp_path / "posix-bin"
+                fake_home = tmp_path / "posix-home"
+                fake_home.mkdir()
+                sh_env = dict(
+                    os.environ,
+                    HOME=fake_home.as_posix(),
+                    BSF_TARGET="linux-x64",
+                    BSF_API_URL=f"http://127.0.0.1:{port}/releases",
+                    BSF_RELEASE_BASE_URL=f"http://127.0.0.1:{port}/download",
+                    BSF_INSTALL_DIR=nix_install_dir.as_posix(),
+                )
+                sh_ok = subprocess.run(
+                    [str(git_sh), (repo_root / "ops/install/install.sh").as_posix()],
+                    env=sh_env, text=True, capture_output=True, timeout=60,
+                )
+                assert sh_ok.returncode == 0, f"install.sh failed under Git sh: {sh_ok.stdout}\n{sh_ok.stderr}"
+                assert (nix_install_dir / "bsf").is_file()
+                assert "Installed bsf 0.3.0" in sh_ok.stdout
+        else:
+            sh_bin = shutil.which("sh") or "/bin/sh"
+            install_dir = tmp_path / "local-bin"
+            fake_home = tmp_path / "home"
+            fake_home.mkdir()
+            shadow_dir = tmp_path / "shadow"
+            shadow_dir.mkdir()
+            shadow_bsf = shadow_dir / "bsf"
+            shadow_bsf.write_text("#!/bin/sh\necho 'bsf 0.0.1'\n", encoding="utf-8")
+            shadow_bsf.chmod(0o755)
+
+            base_env = dict(
+                os.environ,
+                HOME=str(fake_home),
+                BSF_API_URL=f"http://127.0.0.1:{port}/releases",
+                BSF_RELEASE_BASE_URL=f"http://127.0.0.1:{port}/download",
+                BSF_INSTALL_DIR=str(install_dir),
+                PATH=f"{shadow_dir}:{os.environ.get('PATH', '')}",
+            )
+
+            state["tamper"] = True
+            bad = subprocess.run([sh_bin, str(repo_root / "ops/install/install.sh")], env=base_env, text=True, capture_output=True, timeout=60)
+            assert bad.returncode != 0
+            assert not (install_dir / "bsf").exists()
+
+            state["tamper"] = False
+            ok = subprocess.run([sh_bin, str(repo_root / "ops/install/install.sh")], env=base_env, text=True, capture_output=True, timeout=60)
+            assert ok.returncode == 0, f"install.sh failed: {ok.stdout}\n{ok.stderr}"
+            assert (install_dir / "bsf").is_file()
+            assert "Installed bsf 0.3.0" in ok.stdout
+            assert "shadow" in ok.stderr.lower()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+

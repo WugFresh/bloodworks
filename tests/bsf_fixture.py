@@ -249,6 +249,34 @@ def main():
         cfg[k] = parsed
     url = urlsplit(cfg["url"])
     assert url.scheme == "https"
+    if url.netloc in ("api.github.com", "github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"):
+        def respond_update(raw_bytes, status=200, redirect=""):
+            if "output" in cfg and raw_bytes:
+                Path(cfg["output"]).write_bytes(raw_bytes)
+            sys.stdout.buffer.write(f"\n{redirect}\n{status}".encode("ascii"))
+            sys.stdout.buffer.flush()
+            sys.exit(0)
+
+        trace(f"github:{url.netloc}{url.path}")
+        if url.netloc == "api.github.com" and url.path == "/repos/WugFresh/bloodworks/releases":
+            releases = [
+                dict(tag_name="otherapp-v99.9.9", draft=False, prerelease=False),
+                dict(tag_name="bsf-v99.1.0", draft=False, prerelease=False),
+            ]
+            respond_update(json.dumps(releases).encode("utf-8"), 200)
+        if url.netloc == "github.com" and url.path.endswith("/SHA256SUMS.txt"):
+            if mode == "update-evil-redirect":
+                respond_update(b"", 302, "https://evil.example/SHA256SUMS.txt")
+            respond_update(b"", 302, "https://release-assets.githubusercontent.com/mock-sums")
+        if url.netloc == "release-assets.githubusercontent.com" and url.path == "/mock-sums":
+            sums_bytes = Path("mock_sums.txt").read_bytes()
+            respond_update(sums_bytes, 200)
+        if url.netloc == "github.com" and "/releases/download/bsf-v" in url.path:
+            respond_update(b"", 302, "https://objects.githubusercontent.com/mock-archive")
+        if url.netloc == "objects.githubusercontent.com" and url.path == "/mock-archive":
+            archive_bytes = Path("mock_archive.bin").read_bytes()
+            respond_update(archive_bytes, 200)
+        respond_update(b"{}", 404)
     if url.path == "/services/oauth2/token":
         assert url.netloc == "test.salesforce.com"
         assert cfg["header"] == "Content-Type: application/x-www-form-urlencoded"

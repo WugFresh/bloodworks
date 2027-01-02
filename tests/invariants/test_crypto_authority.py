@@ -62,13 +62,36 @@ def check_authority(root: Path, allowed=ALLOWED_AUTHORITY) -> None:
 def check_crypto(root: Path) -> None:
     graph = dependency_graph(root)
     adapter = root / "pkg/sfdc_core/src/transport.blood"
+    updater = root / "apps/bsf/src/update.blood"
+    allowed_update_prefixes = (
+        "https://api.github.com/repos/WugFresh/bloodworks/",
+        "https://github.com/WugFresh/bloodworks/releases/download/",
+        "https://objects.githubusercontent.com/",
+        "https://release-assets.githubusercontent.com/",
+    )
     if adapter.exists():
         # Bundles can be provided only at a root. Verify the actual bindings
         # before giving downstream apps credit for using the named bundle.
-        bindings = re.sub(r"\s+", "", blood_text(adapter))
+        raw_adapter = blood_text(adapter)
+        assert "github" not in raw_adapter.lower(), (
+            f"{adapter}: keep sfdc_core transport Salesforce-only"
+        )
+        bindings = re.sub(r"\s+", "", raw_adapter)
         assert "layerAwsLc={crypto.awslc.Sys,crypto.awslc.Live,tls.awslc.Sys,tls.awslc.Live}" in bindings
         assert "layerNative={AwsLc,http.DnsLookup,std.tasks.PoolTasks,http.Client.Live}" in bindings
         assert "http.Client.Decompress(MAX_RESPONSE)" in bindings
+    if updater.exists():
+        raw_updater = Path(updater).read_text(encoding="utf-8")
+        stripped_updater = blood_text(updater)
+        assert not re.search(
+            r"\bRedirects\b|\bexecute_with_redirects\b|\bexecute_with_retry_and_redirects\b",
+            stripped_updater,
+        ), f"{updater}: automatic HTTP redirect middleware forbidden; verify single-hop CDN target explicitly"
+        for url_match in re.finditer(r"https?://[^\s\"'`]+", raw_updater):
+            literal = url_match.group(0)
+            assert any(
+                literal.startswith(prefix) for prefix in allowed_update_prefixes
+            ), f"{updater}: unapproved update URL origin {literal!r}"
     required = {name: set() for name in graph}
     providers = {name: set() for name in graph}
     for path in sources(root):
@@ -84,14 +107,14 @@ def check_crypto(root: Path) -> None:
                 re.findall(r'\bname\s*:\s*"(crypto|tls)(?:\.awslc)?"', text)
             )
             continue
-        if path != adapter:
+        if path not in (adapter, updater):
             assert not re.search(r"\bhttp\s*\.|\btls\s*\.(?!\s*awslc\b)", text), (
                 f"{path}: isolate HTTP and TLS in the transport adapter"
             )
-            if name == "bsf" and adapter.exists():
-                assert not re.search(r"\b(?:tls|crypto)\s*\.\s*awslc\b", text), (
-                    f"{path}: consume AWS-LC through the transport adapter"
-                )
+        if path != adapter and name == "bsf" and adapter.exists():
+            assert not re.search(r"\b(?:tls|crypto)\s*\.\s*awslc\b", text), (
+                f"{path}: consume AWS-LC through the transport adapter"
+            )
         for block in re.findall(r"\bprovide\s*\{([^}]*)}", text):
             providers[name].update(re.findall(r"\b(crypto|tls)\.awslc\.Live\b", block))
             if adapter.exists() and re.search(r"\bsfdc_core\.(Native|AwsLc)\b", block):

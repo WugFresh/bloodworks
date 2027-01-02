@@ -1,0 +1,240 @@
+namespace bsf
+
+priv fn make_fake_pe(marker: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(128)
+    out.push(0x4D)
+    out.push(0x5A)
+    for i in 2u64..128 {
+        out.push(if i == 64 { marker } else { 0x90 })
+    }
+    out
+}
+
+priv fn make_fake_elf(marker: u8) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(128)
+    out.push(0x7F)
+    out.push(0x45)
+    out.push(0x4C)
+    out.push(0x46)
+    for i in 4u64..128 {
+        out.push(if i == 64 { marker } else { 0x00 })
+    }
+    out
+}
+
+priv fn build_test_zip(exe_bytes: [u8]) -> Vec<u8> fails { zip.Error } {
+    let archive = zip.Archive.new()
+    archive.put("bsf.exe", exe_bytes, .Deflated)?
+    archive.put("LICENSE", std.bytes.of_str("Apache-2.0\n"), .Stored)?
+    archive.to_bytes()
+}
+
+priv fn build_test_targz(bin_bytes: [u8]) -> Vec<u8> fails { tar.Error } {
+    let writer = tar.Writer.new()
+    let raw_tar = Vec.new<u8>()
+    let hdr = tar.Header.file("bsf", bin_bytes.len())
+    hdr.mode = 0o755
+    writer.write_entry(hdr, bin_bytes, mut raw_tar)?
+    writer.finish(mut raw_tar)?
+    std.compress.gzip.compress(raw_tar)
+}
+
+test "update version helpers, release tag selection, and URL allowlist" {
+    let cur = current_bsf_version()
+    assert cur == "0.3.0"
+    assert parse_semver_triple(cur).is_some()
+    assert normalize_requested_version("0.3.0") == .Some("0.3.0")
+    assert normalize_requested_version("v0.3.0") == .Some("0.3.0")
+    assert normalize_requested_version("bsf-v0.3.0") == .Some("0.3.0")
+    assert normalize_requested_version("../0.3.0").is_none()
+    assert normalize_requested_version("0.3.0-rc1").is_none()
+
+    assert valid_allowlisted_url(
+        "https://api.github.com/repos/WugFresh/bloodworks/releases?per_page=30",
+        [GITHUB_API_RELEASES_PREFIX],
+    )
+    assert !valid_allowlisted_url(
+        "https://api.github.com/repos/WugFresh/bloodworks/../evil",
+        [GITHUB_API_RELEASES_PREFIX],
+    )
+    assert !valid_allowlisted_url(
+        "https://evil.example/repos/WugFresh/bloodworks/releases",
+        [GITHUB_API_RELEASES_PREFIX],
+    )
+
+    let releases_json = r#"[
+        {"tag_name": "otherapp-v99.0.0", "draft": false, "prerelease": false},
+        {"tag_name": "bsf-v99.9.0", "draft": true, "prerelease": false},
+        {"tag_name": "bsf-v99.8.0", "draft": false, "prerelease": true},
+        {"tag_name": "bsf-v0.2.1", "draft": false, "prerelease": false},
+        {"tag_name": "bsf-v9.4.2", "draft": false, "prerelease": false}
+    ]"#
+    assert select_latest_bsf_version_from_json(releases_json) is .Ok("9.4.2")
+
+    assert parse_cli_action(["self-update", "--check"]).is_some()
+    if parse_cli_action(["self-update", "--help"]) is .Some(.Help(help_txt)) {
+        assert help_txt.contains("bsf update")
+    } else {
+        assert false
+    }
+    if parse_cli_action(["help", "self-update"]) is .Some(.Help(help_txt2)) {
+        assert help_txt2.contains("bsf update")
+    } else {
+        assert false
+    }
+}
+
+test "update blocks in-place overwrite of Homebrew, Scoop, and WinGet managed paths" {
+    provide { Harness, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: GITHUB_RELEASES_LIST_URL },
+            200,
+            r#"[{"tag_name":"bsf-v99.0.0","draft":false,"prerelease":false}]"#,
+        )
+        let .Some(update_call) = parse_cli(["update"]) else { assert false; return }
+
+        let brew_res = update_command(update_call, "macos-arm64", "/opt/homebrew/Cellar/bsf/0.3.0/bin/bsf")
+        assert brew_res.exit_code() == 2
+        assert brew_res.compact().contains("E_MANAGED_INSTALL")
+        assert brew_res.compact().contains("brew upgrade bsf")
+
+        let scoop_res = update_command(update_call, "windows-x64", "C:\\Users\\dev\\scoop\\apps\\bsf\\current\\bsf.exe")
+        assert scoop_res.exit_code() == 2
+        assert scoop_res.compact().contains("scoop update bsf")
+
+        let winget_res = update_command(update_call, "windows-x64", "C:\\Users\\dev\\AppData\\Local\\Microsoft\\WinGet\\Packages\\WugFresh.Bloodforce\\bsf.exe")
+        assert winget_res.exit_code() == 2
+        assert winget_res.compact().contains("winget upgrade WugFresh.Bloodforce")
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let .Some(check_call) = parse_cli(["update", "--check"]) else { assert false; return }
+        let check_res = update_command(check_call, "macos-arm64", "/opt/homebrew/Cellar/bsf/0.3.0/bin/bsf")
+        assert check_res.exit_code() == 0
+        assert check_res.compact().contains("\"status\":\"update_available\"")
+        assert check_res.compact().contains("\"managedBy\":\"homebrew\"")
+        assert check_res.compact().contains("\"upgradeCommand\":\"brew upgrade bsf\"")
+    }
+}
+
+test "update verifies SHA256SUMS over single-hop GitHub CDN redirect and swaps Windows zip + Unix tar.gz" {
+    provide { Harness, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/install")?
+        let old_pe = make_fake_pe(0x01)
+        let new_pe = make_fake_pe(0x42)
+        std.sys.Fs.write("/install/bsf.exe", old_pe)?
+
+        let zip_bytes = build_test_zip(new_pe)?
+        let zip_sha = std.enc.hex_32(std.crypto.sha256(zip_bytes))
+
+        let new_elf = make_fake_elf(0x77)
+        std.sys.Fs.write("/install/bsf", make_fake_elf(0x01))?
+        let tgz_bytes = build_test_targz(new_elf)?
+        let tgz_sha = std.enc.hex_32(std.crypto.sha256(tgz_bytes))
+
+        let sums_body = "$zip_sha  bsf-99.1.0-windows-x64.zip\n$tgz_sha  bsf-99.1.0-linux-x64.tar.gz\n"
+
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: GITHUB_RELEASES_LIST_URL },
+            200,
+            r#"[{"tag_name":"bsf-v99.1.0","draft":false,"prerelease":false}]"#,
+        )
+
+        let sums_hdrs = http.ClientHeaders.new()
+        sums_hdrs.set("Location", "https://release-assets.githubusercontent.com/sums-99-1-0")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.1.0/SHA256SUMS.txt" },
+            302,
+            move sums_hdrs,
+            [],
+        ))
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://release-assets.githubusercontent.com/sums-99-1-0" },
+            200,
+            sums_body,
+        )
+
+        let zip_hdrs = http.ClientHeaders.new()
+        zip_hdrs.set("Location", "https://objects.githubusercontent.com/bsf-99-1-0-win.zip")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.1.0/bsf-99.1.0-windows-x64.zip" },
+            302,
+            move zip_hdrs,
+            [],
+        ))
+        http.ClientStubCtrl.on_bytes(
+            .Get,
+            .Url { url: "https://objects.githubusercontent.com/bsf-99-1-0-win.zip" },
+            200,
+            zip_bytes,
+        )
+        http.ClientStubCtrl.on_bytes(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.1.0/bsf-99.1.0-linux-x64.tar.gz" },
+            200,
+            tgz_bytes,
+        )
+
+        let .Some(win_call) = parse_cli(["self-update"]) else { assert false; return }
+        let win_res = update_command(win_call, "windows-x64", "/install/bsf.exe")
+        assert win_res.exit_code() == 0
+        assert win_res.compact().contains("\"status\":\"updated\"")
+        assert win_res.compact().contains("\"targetVersion\":\"99.1.0\"")
+        assert std.sys.Fs.read("/install/bsf.exe")? == new_pe
+
+        let .Some(nix_call) = parse_cli(["update"]) else { assert false; return }
+        let nix_res = update_command(nix_call, "linux-x64", "/install/bsf")
+        assert nix_res.exit_code() == 0
+        assert nix_res.compact().contains("\"status\":\"updated\"")
+        assert std.sys.Fs.read("/install/bsf")? == new_elf
+    }
+}
+
+test "update rejects tampered archive checksum and blocks untrusted redirect origins" {
+    provide { Harness, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        std.sys.Fs.make_dir_all("/install")?
+        let original_pe = make_fake_pe(0x11)
+        std.sys.Fs.write("/install/bsf.exe", original_pe)?
+
+        let tampered_zip = build_test_zip(make_fake_pe(0x99))?
+        let expected_other_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+
+        http.ClientStubCtrl.on(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.2.0/SHA256SUMS.txt" },
+            200,
+            "$expected_other_sha  bsf-99.2.0-windows-x64.zip\n",
+        )
+        http.ClientStubCtrl.on_bytes(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.2.0/bsf-99.2.0-windows-x64.zip" },
+            200,
+            tampered_zip,
+        )
+
+        let .Some(bad_sha_call) = parse_cli(["update", "--version", "99.2.0"]) else { assert false; return }
+        let bad_sha_res = update_command(bad_sha_call, "windows-x64", "/install/bsf.exe")
+        assert bad_sha_res.exit_code() == 4
+        assert bad_sha_res.compact().contains("E_CHECKSUM_MISMATCH")
+        assert std.sys.Fs.read("/install/bsf.exe")? == original_pe
+
+        let evil_hdrs = http.ClientHeaders.new()
+        evil_hdrs.set("Location", "https://evil.example/bsf-99.3.0-windows-x64.zip")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get,
+            .Url { url: "https://github.com/WugFresh/bloodworks/releases/download/bsf-v99.3.0/SHA256SUMS.txt" },
+            302,
+            move evil_hdrs,
+            [],
+        ))
+        let .Some(evil_call) = parse_cli(["update", "--version", "99.3.0"]) else { assert false; return }
+        let evil_res = update_command(evil_call, "windows-x64", "/install/bsf.exe")
+        assert evil_res.exit_code() == 4
+        assert evil_res.compact().contains("E_UPDATE_REDIRECT_BLOCKED")
+        assert std.sys.Fs.read("/install/bsf.exe")? == original_pe
+    }
+}

@@ -340,7 +340,8 @@ fn parse_cli_action(args: [str]) -> Option<CliAction> {
             }
             return .Some(.Run(route_extended_cli(specs[0].clone(), pre_args, flags)?))
         }
-        let topic = std.text.join(words, " ")
+        let raw_topic = std.text.join(words, " ")
+        let topic = if raw_topic == "self-update" { "update" } else { raw_topic }
         for spec in specs {
             if spec.name == topic {
                 let (fmt, ascii) = validate_help_flags(specs[0], pre_args, flags)?
@@ -349,7 +350,16 @@ fn parse_cli_action(args: [str]) -> Option<CliAction> {
         }
         return .None
     }
-    let idx = wug_cli.match_longest_command(specs, args[pos..args.len()])?
+    let idx_opt: Option<u64> = if args[pos] == "self-update" {
+        for k in 0..specs.len() {
+            if specs[k].name == "update" { break .Some(k) }
+        } else {
+            .None
+        }
+    } else {
+        wug_cli.match_longest_command(specs, args[pos..args.len()])
+    }
+    let idx = idx_opt?
     let word_count = specs[idx].name.split(" ").len()
     let rest = args[pos + word_count .. args.len()]
     let tail_has_help = false

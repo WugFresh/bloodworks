@@ -51,6 +51,7 @@ Usage: bsf <command> [args] [--json]
   init
   auth login
   auth logout
+  update
 See bsf help --json for flags, --version for version and --licenses for notices.
 "#
 
@@ -131,6 +132,9 @@ pub fn main() -> u8
         }
     }
     provide { std.sys.Host, sfdc_core.Native, sfdc_core.SalesCloud, wug_vault.SystemKeyring } {
+        if call.spec.name == "update" {
+            return update_command(call).emit(call.format())?
+        }
         let provider = wug_vault.SessionProvider.new()
         if call.spec.name == "mcp" {
             let status = serve(mut provider, call)

@@ -226,6 +226,29 @@ def test_transitive_backend(repo):
     check_crypto(repo)
 
 
+def test_update_adapter_origin_and_redirect_guard(repo):
+    write(
+        repo,
+        "apps/bsf/src/update.blood",
+        'namespace bsf\nconst U: str = "https://api.github.com/repos/WugFresh/bloodworks/releases"\nfn f() { let _ = http.ClientRequest.get(U) }\n',
+    )
+    check_crypto(repo)
+    write(
+        repo,
+        "apps/bsf/src/update.blood",
+        'namespace bsf\nfn f() { provide { http.Client.Redirects(cfg) } {} }\n',
+    )
+    with pytest.raises(AssertionError, match="redirect"):
+        check_crypto(repo)
+    write(
+        repo,
+        "apps/bsf/src/update.blood",
+        'namespace bsf\nconst BAD: str = "https://evil.example/payload.zip"\n',
+    )
+    with pytest.raises(AssertionError, match="unapproved update URL"):
+        check_crypto(repo)
+
+
 def test_ffi_scope_and_source(repo):
     dep = 'Dep { name: "crypto.awslc", source: .Blood, caps: [.Random], allow_ffi: true }'
     path = "pkg/sfdc_core/package.blood"
