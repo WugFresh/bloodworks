@@ -16,6 +16,9 @@ Package {
         Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
         Dep { name: "mcp", source: .Blood }
         Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "zip", source: .Blood }
+        Dep { name: "tar", source: .Blood }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]

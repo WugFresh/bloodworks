@@ -203,7 +203,9 @@ jobs:
             extension=tar.gz
             if [[ $target == windows-x64 ]]; then extension=zip; fi
             stem="$APP-$VERSION-$target"
-            assets+=("$stem.$extension" "$stem.latency.json")
+            alias_archive="$APP-$target.$extension"
+            cp -f "$stem.$extension" "$alias_archive"
+            assets+=("$stem.$extension" "$alias_archive" "$stem.latency.json")
           done
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           tag="$APP-v$VERSION"
@@ -242,7 +244,8 @@ jobs:
             extension=tar.gz
             if [[ $target == windows-x64 ]]; then extension=zip; fi
             stem="$APP-$VERSION-$target"
-            assets+=("$stem.$extension" "$stem.latency.json")
+            alias_archive="$APP-$target.$extension"
+            assets+=("$stem.$extension" "$alias_archive" "$stem.latency.json")
           done
           tag="$APP-v$VERSION"
           if [[ $GITHUB_REF_TYPE == tag ]]; then
@@ -250,5 +253,9 @@ jobs:
           else
             mode=(--target "$GITHUB_SHA")
           fi
-          gh release create "$tag" "${mode[@]}" --title "$tag" \
+          latest_flag=(--latest)
+          if [[ $APP != bsf ]]; then
+            latest_flag=(--latest=false)
+          fi
+          gh release create "$tag" "${mode[@]}" "${latest_flag[@]}" --title "$tag" \
             --generate-notes SHA256SUMS.txt "${assets[@]}"

@@ -142,6 +142,11 @@ fn extended_command_specs() -> Vec<wug_cli.CommandSpec> {
             name: "auth logout", effect: .Read,
             switches: fmt_sw, options: ["--target-org"],
         },
+        .{
+            name: "update", effect: .Read,
+            switches: ["--check", "--force", "--compact", "--json", "--jsonl", "--csv", "--tsv", "--csv-safe", "--ascii", "--allow-truncated"],
+            options: ["--version"],
+        },
     ]
     for extra in move extras {
         if !specs.any({ s => s.name == extra.name }) {
@@ -268,6 +273,10 @@ priv fn extended_summary(name: str) -> (str, str) {
         "auth logout" => (
             "Clear cached keyring/DPAPI sessions, local verified identity files, and sf login.",
             "bsf auth logout -o dev"
+        ),
+        "update" => (
+            "Check for or install a verified Bloodforce release in place (alias: bsf self-update).",
+            "bsf update --check"
         ),
         _ => {
             if wug_cli.command_help_json(name) is .Some(raw) {

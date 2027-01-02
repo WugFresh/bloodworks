@@ -71,78 +71,65 @@ Prebuilt native archives include `bsf` (`bsf.exe`), `LICENSE`, `NOTICE`, and `TH
 ### Windows x64 (PowerShell)
 
 ```powershell
+irm https://raw.githubusercontent.com/WugFresh/bloodworks/main/ops/install/install.ps1 | iex
+```
+
+<sub>Resolves the latest `bsf-v*` release (or `$env:BSF_VERSION`), verifies `SHA256SUMS.txt` before extracting, runs `Unblock-File`, installs into `%LOCALAPPDATA%\Bloodforce\bin\bsf.exe` (performing a live-MCP-safe `bsf.exe.old` swap), deduplicates and prepends `%LOCALAPPDATA%\Bloodforce\bin` to `PATH`, warns on any shadowed `bsf` binary, and verifies `bsf --version`.</sub>
+
+### macOS (`arm64`) & Linux (`x64` / `arm64`)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/WugFresh/bloodworks/main/ops/install/install.sh | sh
+```
+
+<sub>Verifies `SHA256SUMS.txt` before unpacking, atomically installs `~/.local/bin/bsf` (override via `BSF_INSTALL_DIR` or `BSF_VERSION`), prepends `~/.local/bin` to `PATH`, and verifies `bsf --version`. On older Linux x86-64 CPUs without AVX2, `install.sh` automatically selects `linux-x64-baseline`.</sub>
+
+### Self-Update (`bsf update`)
+
+Once installed, check for or install verified releases in place over AWS-LC TLS 1.3 (validating `SHA256SUMS.txt` before replacing the executable, and refusing to clobber Homebrew/Scoop/WinGet-managed installs):
+
+```sh
+bsf update --check
+bsf update
+```
+
+<details>
+<summary><b>SLSA provenance &amp; offline archive verification (<code>gh release download</code> + <code>gh attestation verify</code>)</b></summary>
+
+<br>
+
+Every release attaches stable versionless aliases (`bsf-windows-x64.zip`, `bsf-macos-arm64.tar.gz`, `bsf-linux-x64.tar.gz`, `bsf-linux-arm64.tar.gz`) alongside versioned archives, `SHA256SUMS.txt`, and GitHub SLSA build provenance:
+
+```sh
+# Download + verify GitHub Actions SLSA build provenance with gh CLI
+gh release download --repo WugFresh/bloodworks --pattern "bsf-*" --pattern "SHA256SUMS.txt"
+gh attestation verify bsf-macos-arm64.tar.gz --repo WugFresh/bloodworks
+```
+
+```powershell
+# Manual Windows PowerShell verification without running remote scripts
 & {
     $ErrorActionPreference = 'Stop'
-    $ver = '0.3.0'
     $base = 'https://github.com/WugFresh/bloodworks/releases/latest/download'
+    $bin = "$env:LOCALAPPDATA\Bloodforce\bin"
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "bsf-install-$PID"
-    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    New-Item -ItemType Directory -Force -Path $tmp, $bin | Out-Null
     try {
-        $zip = Join-Path $tmp "bsf-$ver-windows-x64.zip"
-        $sums = Join-Path $tmp 'SHA256SUMS.txt'
-
-        & curl.exe -fL -C - --retry 5 --retry-all-errors -o $zip "$base/bsf-$ver-windows-x64.zip"
-        if ($LASTEXITCODE -ne 0) { throw "Failed to download bsf-$ver-windows-x64.zip" }
-        & curl.exe -fL -C - --retry 5 --retry-all-errors -o $sums "$base/SHA256SUMS.txt"
-        if ($LASTEXITCODE -ne 0) { throw 'Failed to download SHA256SUMS.txt' }
-
-        $expected = ((Select-String -LiteralPath $sums -Pattern "bsf-$ver-windows-x64\.zip$").Line -split '\s+')[0]
-        $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-        if (!$expected -or $actual -ne $expected) {
-            throw "SHA-256 mismatch for bsf-$ver-windows-x64.zip (expected $expected, got $actual)"
-        }
-
-        Unblock-File -LiteralPath $zip -ErrorAction SilentlyContinue
-        $bin = "$env:LOCALAPPDATA\Programs\bloodworks\bin"
-        New-Item -ItemType Directory -Force -Path $bin | Out-Null
-        Expand-Archive -LiteralPath $zip -DestinationPath $bin -Force
+        & curl.exe -fL -C - --retry 5 --retry-all-errors -o "$tmp\bsf-windows-x64.zip" "$base/bsf-windows-x64.zip"
+        & curl.exe -fL -C - --retry 5 --retry-all-errors -o "$tmp\SHA256SUMS.txt" "$base/SHA256SUMS.txt"
+        $expected = ((Select-String -LiteralPath "$tmp\SHA256SUMS.txt" -Pattern '  bsf-windows-x64\.zip$').Line -split '\s+')[0]
+        $actual = (Get-FileHash -LiteralPath "$tmp\bsf-windows-x64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (!$expected -or $actual -ne $expected) { throw "SHA-256 mismatch ($actual)" }
+        Unblock-File -LiteralPath "$tmp\bsf-windows-x64.zip" -ErrorAction SilentlyContinue
+        Expand-Archive -LiteralPath "$tmp\bsf-windows-x64.zip" -DestinationPath $bin -Force
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
     }
-
-    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (($userPath -split ';') -notcontains $bin) {
-        [Environment]::SetEnvironmentVariable('Path', "$bin;$userPath", 'User')
-    }
-    if (($env:Path -split ';') -notcontains $bin) { $env:Path = "$bin;$env:Path" }
-
     & "$bin\bsf.exe" --version
-    & "$bin\bsf.exe" doctor --json
 }
 ```
 
-### Linux (`x64` / `arm64`) & macOS (`arm64`)
-
-```sh
-(
-  set -eu
-  ver="0.3.0"
-  case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64)                target="linux-x64" ;;
-    Linux-aarch64|Linux-arm64)   target="linux-arm64" ;;
-    Darwin-arm64)                target="macos-arm64" ;;
-    *) echo "Unsupported platform: $(uname -sm)" >&2; exit 1 ;;
-  esac
-
-  tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' EXIT
-  cd "$tmp"
-  curl -fsSL -C - --retry 5 --retry-all-errors -O "https://github.com/WugFresh/bloodworks/releases/latest/download/bsf-${ver}-${target}.tar.gz"
-  curl -fsSL -C - --retry 5 --retry-all-errors -O "https://github.com/WugFresh/bloodworks/releases/latest/download/SHA256SUMS.txt"
-  if command -v sha256sum >/dev/null 2>&1; then
-    grep "  bsf-${ver}-${target}\.tar\.gz$" SHA256SUMS.txt | sha256sum -c -
-  else
-    grep "  bsf-${ver}-${target}\.tar\.gz$" SHA256SUMS.txt | shasum -a 256 -c -
-  fi
-  mkdir -p "$HOME/.local/bin"
-  tar -xzf "bsf-${ver}-${target}.tar.gz" -C "$HOME/.local/bin" bsf
-)
-export PATH="$HOME/.local/bin:$PATH"
-bsf --version
-bsf doctor --json
-```
-
-<sub>On older x86-64 CPUs or VMs without AVX2 on `v0.1.0`, set `target="linux-x64-baseline"` (subsequent releases build `linux-x64` with the portable `x86-64` baseline by default). When GitHub build provenance is attached, verify with `gh attestation verify bsf-${ver}-${target}.tar.gz --repo WugFresh/bloodworks`.</sub>
+</details>
 
 ### 5-Command First Spin
 
@@ -175,7 +162,7 @@ bsf apex run --file check.apex --rollback --log-filter smart --target-org my-san
 
 | Category | Commands | Notes |
 | --- | --- | --- |
-| **Context, Auth & Cartographer** | `bsf ctx`, `bsf org map`, `bsf doctor [--probe]`, `bsf init [--mcp cursor\|claude]`, `bsf auth login\|logout`, `bsf org list\|display\|limits`, `bsf intents` | `<5 ms` offline `doctor`, working-set `org map` DAG + glossary, `bloodforce.toml` + MCP setup, org identity/tier/edition, API quota |
+| **Context, Auth & Cartographer** | `bsf ctx`, `bsf org map`, `bsf doctor [--probe]`, `bsf init [--mcp cursor\|claude]`, `bsf auth login\|logout`, `bsf org list\|display\|limits`, `bsf intents`, `bsf update [--check]` | `<5 ms` offline `doctor`, working-set `org map` DAG + glossary, `bloodforce.toml` + MCP setup, org identity/tier/edition, API quota, verified in-place self-update |
 | **Schema, Find & SOQL (Read)** | `bsf schema objects\|fields\|field\|rels\|path\|contract\|rules`, `bsf find <query>`, `bsf q [--shape tuples \| --csv \| --tsv \| --all --out <file>]`, `bsf data get` | 15-min warm SQLite `schema_v2` cache, universal create/update contracts, SOSL+fuzzy entity triangulation, `SELECT COUNT()` & `GROUP BY`, `--csv`/`--tsv`/`--csv-safe`, atomic `--all --out` streaming |
 | **Native Analytics Reports** | `bsf report list\|types\|columns\|describe\|plan\|run`, `bsf report clone\|create` | `>=10x` `factMap` compaction (`TABULAR`/`SUMMARY`/`MATRIX`), SOQL->report column mapping, transient preview filters, and write-gated `00O` Lightning URLs |
 | **Record CRUD & Atomic Plans (Write)** | `bsf data create`, `bsf data update`, `bsf data upsert`, `bsf data delete`, `bsf record plan\|apply\|reconcile` | Single JSON / `200`-row batches, plus multi-record `record plan` -> `WriteTicket`-bound `allOrNone` Composite `record apply` (with XHTML `ContentNote`s) & `reconcile` |
