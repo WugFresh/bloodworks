@@ -60,6 +60,14 @@ pub fn bsf_flatten_factmap(input: [u8], mut out: [u8]) -> i32 {
 pub fn bsf_verify_license(input: [u8], mut out: [u8]) -> i32 {
     let .Ok(text) = try std.bytes.to_str(input) else { return -1 }
     let .Ok(req) = try std.json.decode<LicenseVerifyInput>(text) else { return -1 }
-    let res = verify_bsf1_license(req.license, req.public_key, req.now_unix_s, req.required_feature, req.expected_org_id)
+    let res = verify_license(req.license, req.public_key, req.now_unix_s, req.required_feature, req.expected_org_id)
+    write_json_slice(std.json.encode(res), mut out)
+}
+
+@export("bsf_verify_manifest")
+pub fn bsf_verify_manifest(input: [u8], mut out: [u8]) -> i32 {
+    let .Ok(text) = try std.bytes.to_str(input) else { return -1 }
+    let .Ok(req) = try std.json.decode<ManifestVerifyInput>(text) else { return -1 }
+    let res = verify_manifest_hybrid_encoded(std.bytes.of_str(req.manifest), req.signature, req.public_key)
     write_json_slice(std.json.encode(res), mut out)
 }

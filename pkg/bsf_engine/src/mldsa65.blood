@@ -1,0 +1,575 @@
+namespace bsf_engine
+
+// Pure-Blood NIST FIPS 204 ML-DSA-65 (Security Category 3) implementation.
+// Parameters (FIPS 204 Table 1, ML-DSA-65):
+//   q = 8,380,417, n = 256, d = 13, (k, l) = (6, 5), eta = 4,
+//   tau = 49, beta = 196, gamma1 = 2^19, gamma2 = (q - 1) / 32 = 261,888,
+//   omega = 55, c_tilde = 48 B, pk = 1,952 B, sig = 3,309 B.
+
+pub const MLDSA65_SEED_BYTES: u64 = 32
+pub const MLDSA65_PK_BYTES: u64 = 1952
+pub const MLDSA65_SIG_BYTES: u64 = 3309
+
+priv const MLDSA_Q: i64 = 8_380_417
+priv const MLDSA_N: u64 = 256
+priv const MLDSA_D: i64 = 13
+priv const MLDSA_K: u64 = 6
+priv const MLDSA_L: u64 = 5
+priv const MLDSA_ETA: i64 = 4
+priv const MLDSA_TAU: u64 = 49
+priv const MLDSA_BETA: i64 = 196
+priv const MLDSA_GAMMA1: i64 = 524_288
+priv const MLDSA_GAMMA2: i64 = 261_888
+priv const MLDSA_OMEGA: u64 = 55
+priv const MLDSA_CTILDE_BYTES: u64 = 48
+priv const MLDSA_INV256: i64 = 8_347_681
+
+priv struct MldsaPoly {
+    c: [i64; 256],
+}
+
+@inline
+priv fn mod_q(x: i64) -> i64 {
+    let r = x % MLDSA_Q
+    if r < 0 { r + MLDSA_Q } else { r }
+}
+
+@inline
+priv fn mod_pm_q(x: i64) -> i64 {
+    let r = mod_q(x)
+    if r > (MLDSA_Q / 2) { r - MLDSA_Q } else { r }
+}
+
+@inline
+priv fn abs_i64(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+priv fn bitrev8(x: u64) -> u64 {
+    let v = x
+    let r = 0u64
+    for _ in 0u64..8u64 {
+        r = (r << 1) | (v & 1u64)
+        v = v >> 1
+    }
+    r
+}
+
+// FIPS 204 §7.5: zetas[m] = 1753^bitrev8(m) mod q via bijection zetas[bitrev8(e)] = 1753^e mod q.
+priv fn mldsa_zetas() -> [i64; 256] {
+    let z = [0i64; 256]
+    let cur = 1i64
+    for e in 0u64..256u64 {
+        z[bitrev8(e)] = cur
+        cur = (cur * 1753i64) % MLDSA_Q
+    }
+    z
+}
+
+// FIPS 204 Algorithm 41: NTT(w).
+priv fn poly_ntt(p: MldsaPoly, zetas: [i64; 256]) -> MldsaPoly {
+    let w = p.c
+    let m = 0u64
+    let len = 128u64
+    while len >= 1u64 {
+        let start = 0u64
+        while start < MLDSA_N {
+            m += 1
+            let z = zetas[m]
+            for j in start..(start + len) {
+                let t = mod_q(z * w[j + len])
+                w[j + len] = mod_q(w[j] - t)
+                w[j] = mod_q(w[j] + t)
+            }
+            start += 2 * len
+        }
+        len = len >> 1
+    }
+    MldsaPoly { c: w }
+}
+
+// FIPS 204 Algorithm 42: NTT^-1(w_hat).
+priv fn poly_inv_ntt(p: MldsaPoly, zetas: [i64; 256]) -> MldsaPoly {
+    let w = p.c
+    let m = 256u64
+    let len = 1u64
+    while len < 256u64 {
+        let start = 0u64
+        while start < MLDSA_N {
+            m -= 1
+            let z = MLDSA_Q - zetas[m]
+            for j in start..(start + len) {
+                let t = w[j]
+                w[j] = mod_q(t + w[j + len])
+                w[j + len] = mod_q(z * (t - w[j + len]))
+            }
+            start += 2 * len
+        }
+        len = len << 1
+    }
+    for j in 0u64..MLDSA_N {
+        w[j] = mod_q(w[j] * MLDSA_INV256)
+    }
+    MldsaPoly { c: w }
+}
+
+// FIPS 204 Algorithm 35: Power2Round(r) -> (r1, r0).
+priv fn power2round(r_in: i64) -> (i64, i64) {
+    let r = mod_q(r_in)
+    let two_d = (1i64 << MLDSA_D)
+    let r0 = r % two_d
+    if r0 > (two_d / 2) {
+        r0 -= two_d
+    }
+    ((r - r0) >> MLDSA_D, r0)
+}
+
+// FIPS 204 Algorithm 36: Decompose(r) -> (r1, r0).
+priv fn decompose(r_in: i64) -> (i64, i64) {
+    let r = mod_q(r_in)
+    let alpha = 2 * MLDSA_GAMMA2
+    let r0 = r % alpha
+    if r0 > MLDSA_GAMMA2 {
+        r0 -= alpha
+    }
+    if r - r0 == MLDSA_Q - 1 {
+        (0i64, r0 - 1i64)
+    } else {
+        ((r - r0) / alpha, r0)
+    }
+}
+
+// FIPS 204 Algorithm 39: MakeHint(z, r).
+priv fn make_hint(z: i64, r: i64) -> u8 {
+    let (r1, _) = decompose(r)
+    let (v1, _) = decompose(mod_q(r + z))
+    if r1 != v1 { 1u8 } else { 0u8 }
+}
+
+// FIPS 204 Algorithm 40: UseHint(h, r).
+priv fn use_hint(h: u8, r: i64) -> i64 {
+    let (r1, r0) = decompose(r)
+    if h == 1u8 {
+        if r0 > 0 {
+            (r1 + 1) & 15i64
+        } else {
+            (r1 + 15) & 15i64
+        }
+    } else {
+        r1
+    }
+}
+
+// FIPS 204 Algorithm 30: RejNTTPoly(rho || j || i).
+priv fn rej_ntt_poly(rho: [u8], j: u64, i: u64) -> MldsaPoly {
+    let xof = ShakeXof.shake128()
+    xof.absorb(rho)
+    xof.absorb([j.to_u8(), i.to_u8()])
+    let out = [0i64; 256]
+    let ctr = 0u64
+    while ctr < MLDSA_N {
+        let b0 = xof.squeeze_byte().to_i64()
+        let b1 = xof.squeeze_byte().to_i64()
+        let b2 = xof.squeeze_byte().to_i64()
+        let v = b0 | (b1 << 8) | ((b2 & 0x7fi64) << 16)
+        if v < MLDSA_Q {
+            out[ctr] = v
+            ctr += 1
+        }
+    }
+    MldsaPoly { c: out }
+}
+
+// FIPS 204 Algorithm 31: RejBoundedPoly(rhop || IntegerToBytes(nonce, 2)) for eta = 4.
+priv fn rej_bounded_poly(rhop: [u8], nonce: u64) -> MldsaPoly {
+    let xof = ShakeXof.shake256()
+    xof.absorb(rhop)
+    xof.absorb([(nonce & 0xff).to_u8(), ((nonce >> 8) & 0xff).to_u8()])
+    let out = [0i64; 256]
+    let ctr = 0u64
+    while ctr < MLDSA_N {
+        let b = xof.squeeze_byte()
+        let z0 = (b & 0x0fu8).to_i64()
+        let z1 = (b >> 4).to_i64()
+        if z0 < 9 {
+            out[ctr] = mod_q(MLDSA_ETA - z0)
+            ctr += 1
+        }
+        if z1 < 9 && ctr < MLDSA_N {
+            out[ctr] = mod_q(MLDSA_ETA - z1)
+            ctr += 1
+        }
+    }
+    MldsaPoly { c: out }
+}
+
+// FIPS 204 Algorithm 29: SampleInBall(c_tilde) for tau = 49.
+priv fn sample_in_ball(c_tilde: [u8]) -> MldsaPoly {
+    let xof = ShakeXof.shake256()
+    xof.absorb(c_tilde)
+    let signs = 0u64
+    for i in 0u64..8u64 {
+        signs = signs | (xof.squeeze_byte().to_u64() << (i * 8))
+    }
+    let c = [0i64; 256]
+    for i in (MLDSA_N - MLDSA_TAU)..MLDSA_N {
+        let j = 256u64
+        while j > i {
+            j = xof.squeeze_byte().to_u64()
+        }
+        c[i] = c[j]
+        c[j] = if (signs & 1u64) == 1u64 { MLDSA_Q - 1 } else { 1i64 }
+        signs = signs >> 1
+    }
+    MldsaPoly { c }
+}
+
+priv fn pack_t1_poly(t1: [i64; 256], mut dst: Vec<u8>) {
+    for j in 0u64..64u64 {
+        let base = j * 4
+        let v = (t1[base] & 0x3ff)
+            | ((t1[base + 1] & 0x3ff) << 10)
+            | ((t1[base + 2] & 0x3ff) << 20)
+            | ((t1[base + 3] & 0x3ff) << 30)
+        for b in 0i64..5i64 {
+            dst.push(((v >> (b * 8)) & 0xff).to_u8())
+        }
+    }
+}
+
+priv fn compute_mu(pk: [u8], msg: [u8], ctx: [u8]) -> Vec<u8> {
+    let tr = shake256(pk, 64)
+    let xof = ShakeXof.shake256()
+    xof.absorb(tr)
+    xof.absorb([0u8, ctx.len().to_u8()])
+    xof.absorb(ctx)
+    xof.absorb(msg)
+    xof.squeeze(64)
+}
+
+/// Derive a 1,952-byte FIPS 204 `ML-DSA-65` public key from a 32-byte seed `xi`.
+pub fn mldsa65_public_key(seed32: [u8]) -> Option<Vec<u8>> {
+    if seed32.len() != MLDSA65_SEED_BYTES { return .None }
+    let zetas = mldsa_zetas()
+    let seed_in = Vec.with_capacity<u8>(34)
+    seed_in.push_bytes(seed32)
+    seed_in.push(MLDSA_K.to_u8())
+    seed_in.push(MLDSA_L.to_u8())
+    let expanded = shake256(seed_in, 128)
+    let rho = expanded[0..32]
+    let rhop = expanded[32..96]
+
+    let s1_hat = Vec.with_capacity<MldsaPoly>(MLDSA_L)
+    for r in 0u64..MLDSA_L {
+        s1_hat.push(poly_ntt(rej_bounded_poly(rhop, r), zetas))
+    }
+
+    let pk = Vec.with_capacity<u8>(MLDSA65_PK_BYTES)
+    pk.push_bytes(rho)
+    for i in 0u64..MLDSA_K {
+        let acc = [0i64; 256]
+        for j in 0u64..MLDSA_L {
+            let a_ij = rej_ntt_poly(rho, j, i)
+            for n in 0u64..MLDSA_N {
+                acc[n] = mod_q(acc[n] + a_ij.c[n] * s1_hat[j].c[n])
+            }
+        }
+        let as1 = poly_inv_ntt(MldsaPoly { c: acc }, zetas)
+        let s2_i = rej_bounded_poly(rhop, MLDSA_L + i)
+        let t1 = [0i64; 256]
+        for n in 0u64..MLDSA_N {
+            let (hi, _) = power2round(as1.c[n] + s2_i.c[n])
+            t1[n] = hi
+        }
+        pack_t1_poly(t1, mut pk)
+    }
+    .Some(pk)
+}
+
+/// Deterministic FIPS 204 `ML-DSA-65` signature (`3,309` bytes, `rnd = 0^32`).
+pub fn mldsa65_sign(seed32: [u8], msg: [u8], ctx: [u8] = []) -> Option<Vec<u8>> {
+    if seed32.len() != MLDSA65_SEED_BYTES || ctx.len() > 255 { return .None }
+    let zetas = mldsa_zetas()
+    let seed_in = Vec.with_capacity<u8>(34)
+    seed_in.push_bytes(seed32)
+    seed_in.push(MLDSA_K.to_u8())
+    seed_in.push(MLDSA_L.to_u8())
+    let expanded = shake256(seed_in, 128)
+    let rho = expanded[0..32]
+    let rhop = expanded[32..96]
+    let key_k = expanded[96..128]
+
+    let a_mat = Vec.with_capacity<MldsaPoly>(MLDSA_K * MLDSA_L)
+    for i in 0u64..MLDSA_K {
+        for j in 0u64..MLDSA_L {
+            a_mat.push(rej_ntt_poly(rho, j, i))
+        }
+    }
+    let s1_hat = Vec.with_capacity<MldsaPoly>(MLDSA_L)
+    for r in 0u64..MLDSA_L {
+        s1_hat.push(poly_ntt(rej_bounded_poly(rhop, r), zetas))
+    }
+    let s2_hat = Vec.with_capacity<MldsaPoly>(MLDSA_K)
+    let t0_hat = Vec.with_capacity<MldsaPoly>(MLDSA_K)
+    let pk = Vec.with_capacity<u8>(MLDSA65_PK_BYTES)
+    pk.push_bytes(rho)
+
+    for i in 0u64..MLDSA_K {
+        let acc = [0i64; 256]
+        for j in 0u64..MLDSA_L {
+            let a_ij = a_mat[i * MLDSA_L + j]
+            for n in 0u64..MLDSA_N {
+                acc[n] = mod_q(acc[n] + a_ij.c[n] * s1_hat[j].c[n])
+            }
+        }
+        let as1 = poly_inv_ntt(MldsaPoly { c: acc }, zetas)
+        let s2_i = rej_bounded_poly(rhop, MLDSA_L + i)
+        let t1 = [0i64; 256]
+        let t0 = [0i64; 256]
+        for n in 0u64..MLDSA_N {
+            let (hi, lo) = power2round(as1.c[n] + s2_i.c[n])
+            t1[n] = hi
+            t0[n] = mod_q(lo)
+        }
+        pack_t1_poly(t1, mut pk)
+        s2_hat.push(poly_ntt(s2_i, zetas))
+        t0_hat.push(poly_ntt(MldsaPoly { c: t0 }, zetas))
+    }
+
+    let mu = compute_mu(pk, msg, ctx)
+    let rhopp_xof = ShakeXof.shake256()
+    rhopp_xof.absorb(key_k)
+    rhopp_xof.absorb([0u8; 32])
+    rhopp_xof.absorb(mu)
+    let rhopp = rhopp_xof.squeeze(64)
+
+    let kappa = 0u64
+    for _ in 0u64..1024u64 {
+        let y = Vec.with_capacity<MldsaPoly>(MLDSA_L)
+        let y_hat = Vec.with_capacity<MldsaPoly>(MLDSA_L)
+        for r in 0u64..MLDSA_L {
+            let nonce = kappa + r
+            let mask_xof = ShakeXof.shake256()
+            mask_xof.absorb(rhopp)
+            mask_xof.absorb([(nonce & 0xff).to_u8(), ((nonce >> 8) & 0xff).to_u8()])
+            let vbuf = mask_xof.squeeze(640)
+            let yp = [0i64; 256]
+            for j in 0u64..128u64 {
+                let off = j * 5
+                let raw = vbuf[off].to_i64()
+                    | (vbuf[off + 1].to_i64() << 8)
+                    | (vbuf[off + 2].to_i64() << 16)
+                    | (vbuf[off + 3].to_i64() << 24)
+                    | (vbuf[off + 4].to_i64() << 32)
+                yp[2 * j] = mod_q(MLDSA_GAMMA1 - (raw & 0xfffff))
+                yp[2 * j + 1] = mod_q(MLDSA_GAMMA1 - ((raw >> 20) & 0xfffff))
+            }
+            let poly = MldsaPoly { c: yp }
+            y_hat.push(poly_ntt(poly.clone(), zetas))
+            y.push(poly)
+        }
+        kappa += MLDSA_L
+
+        let w = Vec.with_capacity<MldsaPoly>(MLDSA_K)
+        let w1_bytes = Vec.with_capacity<u8>(MLDSA_K * 128)
+        for i in 0u64..MLDSA_K {
+            let acc = [0i64; 256]
+            for j in 0u64..MLDSA_L {
+                let a_ij = a_mat[i * MLDSA_L + j]
+                for n in 0u64..MLDSA_N {
+                    acc[n] = mod_q(acc[n] + a_ij.c[n] * y_hat[j].c[n])
+                }
+            }
+            let wi = poly_inv_ntt(MldsaPoly { c: acc }, zetas)
+            for n in 0u64..128u64 {
+                let (h0, _) = decompose(wi.c[2 * n])
+                let (h1, _) = decompose(wi.c[2 * n + 1])
+                w1_bytes.push((h0 | (h1 << 4)).to_u8())
+            }
+            w.push(wi)
+        }
+
+        let ct_xof = ShakeXof.shake256()
+        ct_xof.absorb(mu)
+        ct_xof.absorb(w1_bytes)
+        let c_tilde = ct_xof.squeeze(MLDSA_CTILDE_BYTES)
+        let c_hat = poly_ntt(sample_in_ball(c_tilde), zetas)
+
+        let z_vec = Vec.with_capacity<MldsaPoly>(MLDSA_L)
+        let z_ok = true
+        for j in 0u64..MLDSA_L {
+            let prod = [0i64; 256]
+            for n in 0u64..MLDSA_N { prod[n] = mod_q(c_hat.c[n] * s1_hat[j].c[n]) }
+            let cs1 = poly_inv_ntt(MldsaPoly { c: prod }, zetas)
+            let zc = [0i64; 256]
+            for n in 0u64..MLDSA_N {
+                zc[n] = mod_q(y[j].c[n] + cs1.c[n])
+                if abs_i64(mod_pm_q(zc[n])) >= MLDSA_GAMMA1 - MLDSA_BETA {
+                    z_ok = false
+                }
+            }
+            z_vec.push(MldsaPoly { c: zc })
+        }
+        if !z_ok { continue }
+
+        let w_cs2 = Vec.with_capacity<MldsaPoly>(MLDSA_K)
+        let r0_ok = true
+        for i in 0u64..MLDSA_K {
+            let prod = [0i64; 256]
+            for n in 0u64..MLDSA_N { prod[n] = mod_q(c_hat.c[n] * s2_hat[i].c[n]) }
+            let cs2 = poly_inv_ntt(MldsaPoly { c: prod }, zetas)
+            let rc = [0i64; 256]
+            for n in 0u64..MLDSA_N {
+                rc[n] = mod_q(w[i].c[n] - cs2.c[n])
+                let (_, lo) = decompose(rc[n])
+                if abs_i64(lo) >= MLDSA_GAMMA2 - MLDSA_BETA {
+                    r0_ok = false
+                }
+            }
+            w_cs2.push(MldsaPoly { c: rc })
+        }
+        if !r0_ok { continue }
+
+        let h_buf = Vec.filled<u8>(MLDSA_OMEGA + MLDSA_K, 0u8)
+        let h_idx = 0u64
+        let h_ok = true
+        for i in 0u64..MLDSA_K {
+            let prod = [0i64; 256]
+            for n in 0u64..MLDSA_N { prod[n] = mod_q(c_hat.c[n] * t0_hat[i].c[n]) }
+            let ct0 = poly_inv_ntt(MldsaPoly { c: prod }, zetas)
+            for n in 0u64..MLDSA_N {
+                if abs_i64(mod_pm_q(ct0.c[n])) >= MLDSA_GAMMA2 {
+                    h_ok = false
+                }
+                let hb = make_hint(mod_q(-ct0.c[n]), mod_q(w_cs2[i].c[n] + ct0.c[n]))
+                if hb == 1u8 {
+                    if h_idx >= MLDSA_OMEGA {
+                        h_ok = false
+                    } else {
+                        h_buf[h_idx] = n.to_u8()
+                        h_idx += 1
+                    }
+                }
+            }
+            h_buf[MLDSA_OMEGA + i] = h_idx.to_u8()
+        }
+        if !h_ok { continue }
+
+        let sig = Vec.with_capacity<u8>(MLDSA65_SIG_BYTES)
+        sig.push_bytes(c_tilde)
+        for j in 0u64..MLDSA_L {
+            for n in 0u64..128u64 {
+                let u0 = (MLDSA_GAMMA1 - mod_pm_q(z_vec[j].c[2 * n])) & 0xfffff
+                let u1 = (MLDSA_GAMMA1 - mod_pm_q(z_vec[j].c[2 * n + 1])) & 0xfffff
+                let packed = u0 | (u1 << 20)
+                for b in 0i64..5i64 {
+                    sig.push(((packed >> (b * 8)) & 0xff).to_u8())
+                }
+            }
+        }
+        sig.push_bytes(h_buf)
+        return .Some(sig)
+    }
+    .None
+}
+
+/// Strict NIST FIPS 204 `ML-DSA-65` signature verification (`pubkey`: 1,952 B, `sig`: 3,309 B).
+/// Enforces `||z||_inf < gamma1 - beta`, canonical hint ordering/zero-fill, and constant-time `c_tilde` match.
+pub fn mldsa65_verify(pubkey: [u8], msg: [u8], sig: [u8], ctx: [u8] = []) -> bool {
+    if pubkey.len() != MLDSA65_PK_BYTES || sig.len() != MLDSA65_SIG_BYTES || ctx.len() > 255 {
+        return false
+    }
+    let zetas = mldsa_zetas()
+    let rho = pubkey[0..32]
+
+    // Decode z (5 polynomials, 20 bits/coeff) and enforce ||z||_inf < gamma1 - beta.
+    let z_hat = Vec.with_capacity<MldsaPoly>(MLDSA_L)
+    let z_pos = MLDSA_CTILDE_BYTES
+    for _ in 0u64..MLDSA_L {
+        let zp = [0i64; 256]
+        for j in 0u64..128u64 {
+            let raw = sig[z_pos].to_i64()
+                | (sig[z_pos + 1].to_i64() << 8)
+                | (sig[z_pos + 2].to_i64() << 16)
+                | (sig[z_pos + 3].to_i64() << 24)
+                | (sig[z_pos + 4].to_i64() << 32)
+            z_pos += 5
+            let z0 = MLDSA_GAMMA1 - (raw & 0xfffff)
+            let z1 = MLDSA_GAMMA1 - ((raw >> 20) & 0xfffff)
+            if abs_i64(z0) >= MLDSA_GAMMA1 - MLDSA_BETA || abs_i64(z1) >= MLDSA_GAMMA1 - MLDSA_BETA {
+                return false
+            }
+            zp[2 * j] = mod_q(z0)
+            zp[2 * j + 1] = mod_q(z1)
+        }
+        z_hat.push(poly_ntt(MldsaPoly { c: zp }, zetas))
+    }
+
+    // Decode hints (61 bytes) with strict monotonic index and trailing-zero checks.
+    let h_slice = sig[(MLDSA_CTILDE_BYTES + 3200)..MLDSA65_SIG_BYTES]
+    let hints = Vec.filled<u8>(MLDSA_K * MLDSA_N, 0u8)
+    let idx = 0u64
+    for i in 0u64..MLDSA_K {
+        let lim = h_slice[MLDSA_OMEGA + i].to_u64()
+        if lim < idx || lim > MLDSA_OMEGA { return false }
+        for j in idx..lim {
+            if j > idx && h_slice[j] <= h_slice[j - 1] { return false }
+            hints[i * MLDSA_N + h_slice[j].to_u64()] = 1u8
+        }
+        idx = lim
+    }
+    for j in idx..MLDSA_OMEGA {
+        if h_slice[j] != 0u8 { return false }
+    }
+
+    let mu = compute_mu(pubkey, msg, ctx)
+    let c_tilde = sig[0..MLDSA_CTILDE_BYTES]
+    let c_hat = poly_ntt(sample_in_ball(c_tilde), zetas)
+
+    let w1_bytes = Vec.with_capacity<u8>(MLDSA_K * 128)
+    let pk_pos = 32u64
+    for i in 0u64..MLDSA_K {
+        let t1_shifted = [0i64; 256]
+        for j in 0u64..64u64 {
+            let raw = pubkey[pk_pos].to_i64()
+                | (pubkey[pk_pos + 1].to_i64() << 8)
+                | (pubkey[pk_pos + 2].to_i64() << 16)
+                | (pubkey[pk_pos + 3].to_i64() << 24)
+                | (pubkey[pk_pos + 4].to_i64() << 32)
+            pk_pos += 5
+            t1_shifted[4 * j] = ((raw & 0x3ff) << MLDSA_D) % MLDSA_Q
+            t1_shifted[4 * j + 1] = (((raw >> 10) & 0x3ff) << MLDSA_D) % MLDSA_Q
+            t1_shifted[4 * j + 2] = (((raw >> 20) & 0x3ff) << MLDSA_D) % MLDSA_Q
+            t1_shifted[4 * j + 3] = (((raw >> 30) & 0x3ff) << MLDSA_D) % MLDSA_Q
+        }
+        let t1_hat = poly_ntt(MldsaPoly { c: t1_shifted }, zetas)
+
+        let acc = [0i64; 256]
+        for j in 0u64..MLDSA_L {
+            let a_ij = rej_ntt_poly(rho, j, i)
+            for n in 0u64..MLDSA_N {
+                acc[n] = mod_q(acc[n] + a_ij.c[n] * z_hat[j].c[n])
+            }
+        }
+        for n in 0u64..MLDSA_N {
+            acc[n] = mod_q(acc[n] - c_hat.c[n] * t1_hat.c[n])
+        }
+        let w_approx = poly_inv_ntt(MldsaPoly { c: acc }, zetas)
+        for n in 0u64..128u64 {
+            let u0 = use_hint(hints[i * MLDSA_N + 2 * n], w_approx.c[2 * n])
+            let u1 = use_hint(hints[i * MLDSA_N + 2 * n + 1], w_approx.c[2 * n + 1])
+            w1_bytes.push((u0 | (u1 << 4)).to_u8())
+        }
+    }
+
+    let ct_xof = ShakeXof.shake256()
+    ct_xof.absorb(mu)
+    ct_xof.absorb(w1_bytes)
+    let c_tilde_prime = ct_xof.squeeze(MLDSA_CTILDE_BYTES)
+
+    let diff = 0u8
+    for i in 0u64..MLDSA_CTILDE_BYTES {
+        diff = diff | (c_tilde[i] ^ c_tilde_prime[i])
+    }
+    diff == 0u8
+}

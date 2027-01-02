@@ -11,6 +11,7 @@ Package {
             "bsf_triangulate_score",
             "bsf_flatten_factmap",
             "bsf_verify_license",
+            "bsf_verify_manifest",
         ]
     }
     deps: [

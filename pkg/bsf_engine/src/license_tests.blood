@@ -60,7 +60,7 @@ test "BSF1 offline Ed25519 license verifier checks signatures, expiry, features,
     let bsf1_wire = sign_bsf1_license(claims, seed) ?? ""
     assert bsf1_wire.starts_with("BSF1.")
 
-    let ok = verify_bsf1_license(bsf1_wire, rfc8032_pub, 1_800_000_000, "voice_spotter", "00Dxx0000001gEREAY")
+    let ok = verify_license(bsf1_wire, rfc8032_pub, 1_800_000_000, "voice_spotter", "00Dxx0000001gEREAY")
     assert ok.valid && ok.code == "OK" && ok.tier == "pro" && ok.seats == 5
 
     // Expired license fails closed
@@ -100,4 +100,102 @@ test "BSF1 offline Ed25519 license verifier checks signatures, expiry, features,
     assert written > 0
     let decoded: LicenseVerdict = std.json.decode<LicenseVerdict>(std.bytes.to_str(buf[0..written.to_u64()])?)?
     assert decoded.valid && decoded.tier == "pro"
+}
+
+test "BSF2 hybrid Ed25519 + ML-DSA-65 Pro license enforces BOTH signature halves and blocks BSF1 downgrade" {
+    let ed_seed = decode_hex_bytes("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb") ?? []
+    let pq_seed = decode_hex_bytes("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20") ?? []
+    let hybrid_pk = hybrid_public_key(ed_seed, pq_seed) ?? []
+    assert hybrid_pk.len() == BSF2_PUBKEY_BYTES
+    let hybrid_pk_b64 = std.enc.base64_str(hybrid_pk, .UrlNoPad)
+
+    let claims = LicenseClaims {
+        tier: "enterprise",
+        seats: 25,
+        iat: 1_790_000_000,
+        exp: 1_860_000_000,
+        features: ["gui_hud", "voice_spotter", "pqc_attestation"],
+        org_id: "00Dxx0000001gEREAY",
+    }
+    let bsf2_wire = sign_bsf2_license(claims, ed_seed, pq_seed) ?? ""
+    assert bsf2_wire.starts_with("BSF2.")
+
+    let ok = verify_license(bsf2_wire, hybrid_pk_b64, 1_800_000_000, "pqc_attestation", "00Dxx0000001gEREAY")
+    assert ok.valid && ok.code == "OK" && ok.tier == "enterprise" && ok.seats == 25
+
+    // Bit-flip on the Ed25519 half ONLY (sig[0..64]) MUST be rejected even when ML-DSA-65 is valid
+    let parts = bsf2_wire.split(".")
+    let raw_sig = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad)?
+    assert raw_sig.len() == BSF2_SIG_BYTES
+
+    let flip_ed = raw_sig.clone()
+    flip_ed[12] = flip_ed[12] ^ 0x04u8
+    let tampered_ed = "BSF2.${parts[1]}.${std.enc.base64_str(flip_ed, .UrlNoPad)}"
+    let res_ed = verify_license(tampered_ed, hybrid_pk_b64, 1_800_000_000)
+    assert !res_ed.valid && res_ed.code == "E_LICENSE_SIGNATURE"
+
+    // Bit-flip on the ML-DSA-65 half ONLY (sig[64..3373]) MUST be rejected even when Ed25519 is valid
+    let flip_pq = raw_sig.clone()
+    flip_pq[64 + 400] = flip_pq[64 + 400] ^ 0x02u8
+    let tampered_pq = "BSF2.${parts[1]}.${std.enc.base64_str(flip_pq, .UrlNoPad)}"
+    let res_pq = verify_license(tampered_pq, hybrid_pk_b64, 1_800_000_000)
+    assert !res_pq.valid && res_pq.code == "E_LICENSE_SIGNATURE"
+
+    // Downgrade guard: a BSF1 token signed by the exact Ed25519 half MUST fail against a 1,984 B BSF2 key
+    let downgrade_bsf1 = sign_bsf1_license(claims, ed_seed) ?? ""
+    let res_downgrade = verify_license(downgrade_bsf1, hybrid_pk_b64, 1_800_000_000)
+    assert !res_downgrade.valid && res_downgrade.code == "E_LICENSE_PUBKEY"
+
+    // Verify `BSF2` also works over `@export("bsf_verify_license")` C-ABI
+    let abi_req = std.json.encode(LicenseVerifyInput {
+        license: bsf2_wire,
+        public_key: hybrid_pk_b64,
+        now_unix_s: 1_800_000_000,
+        required_feature: "pqc_attestation",
+    })
+    let out_buf = Vec.filled<u8>(512, 0u8)
+    let n = bsf_verify_license(std.bytes.of_str(abi_req), mut out_buf)
+    assert n > 0
+    let abi_verdict: LicenseVerdict = std.json.decode<LicenseVerdict>(std.bytes.to_str(out_buf[0..n.to_u64()])?)?
+    assert abi_verdict.valid && abi_verdict.tier == "enterprise"
+}
+
+test "verify_manifest_hybrid validates detached SHA256SUMS.txt.sig and rejects Ed25519 or ML-DSA-65 bit flips" {
+    let ed_seed = decode_hex_bytes("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7") ?? []
+    let pq_seed = decode_hex_bytes("f0e1d2c3b4a5968778695a4b3c2d1e0f00112233445566778899aabbccddeeff") ?? []
+    let pk = hybrid_public_key(ed_seed, pq_seed) ?? []
+
+    let manifest_txt = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  bsf-v0.3.0-x86_64-pc-windows-msvc.zip\na1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00  bsf-v0.3.0-aarch64-apple-darwin.tar.gz\n"
+    let manifest_bytes = std.bytes.of_str(manifest_txt)
+
+    let sig = sign_manifest_hybrid(manifest_bytes, ed_seed, pq_seed) ?? []
+    assert sig.len() == BSF2_SIG_BYTES
+    assert verify_manifest_hybrid(manifest_bytes, sig, pk)
+
+    // Reject 1-bit flip in Ed25519 half
+    let bad_ed = sig.clone()
+    bad_ed[31] = bad_ed[31] ^ 0x01u8
+    assert !verify_manifest_hybrid(manifest_bytes, bad_ed, pk)
+
+    // Reject 1-bit flip in ML-DSA-65 half
+    let bad_pq = sig.clone()
+    bad_pq[64 + 1200] = bad_pq[64 + 1200] ^ 0x80u8
+    assert !verify_manifest_hybrid(manifest_bytes, bad_pq, pk)
+
+    // Reject 1-byte tamper in SHA256SUMS.txt
+    let bad_manifest = manifest_bytes.clone()
+    bad_manifest[0] = 'f'
+    assert !verify_manifest_hybrid(bad_manifest, sig, pk)
+
+    // Verify `@export("bsf_verify_manifest")` C-ABI round-trip with standard Base64 `.sig`
+    let abi_req = std.json.encode(ManifestVerifyInput {
+        manifest: manifest_txt,
+        signature: std.enc.base64_str(sig, .Standard),
+        public_key: std.enc.base64_str(pk, .Standard),
+    })
+    let out_buf = Vec.filled<u8>(128, 0u8)
+    let n = bsf_verify_manifest(std.bytes.of_str(abi_req), mut out_buf)
+    assert n > 0
+    let verdict: ManifestVerdict = std.json.decode<ManifestVerdict>(std.bytes.to_str(out_buf[0..n.to_u64()])?)?
+    assert verdict.valid && verdict.code == "OK"
 }
